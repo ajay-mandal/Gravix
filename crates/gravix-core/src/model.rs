@@ -220,6 +220,23 @@ pub struct ProgressUpdate {
     pub stream_count: u32,
     /// Files only: open connections. `null` for media.
     pub connections: Option<u32>,
+    /// Files only: the segments in file order, for the segment map. `null` for media.
+    pub segments: Option<Vec<SegmentProgress>>,
+}
+
+/// One segment of a file download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SegmentProgress {
+    /// First byte.
+    pub start: u64,
+    /// One past the last byte; `null` while the file's length is unknown.
+    pub end: Option<u64>,
+    /// Bytes on disk from `start`.
+    pub written: u64,
+    /// A connection is downloading it now.
+    pub active: bool,
 }
 
 /// Events pushed by the core. The Tauri layer re-emits each variant under its

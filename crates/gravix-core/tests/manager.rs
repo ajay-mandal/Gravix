@@ -964,6 +964,21 @@ mod files {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn progress_reports_the_segment_map() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+
+        let p = env
+            .wait_for_progress(&d.id, |u| u.segments.as_ref().is_some_and(|s| s.len() > 1))
+            .await;
+
+        let written: u64 = p.segments.unwrap().iter().map(|s| s.written).sum();
+        assert_eq!(written, p.downloaded_bytes);
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn saved_max_segments_applies_after_a_restart() {
         let env = env_with(|s| Settings { max_segments: 1, ..s }).await;
         let mut env = env.reopen().await;

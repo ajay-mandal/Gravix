@@ -204,6 +204,38 @@ async fn connections_never_exceed_max_segments() {
     assert!(most.is_some_and(|m| m <= 3), "{most:?}");
 }
 
+/// Each progress report's bytes, connections and segment map.
+fn progress_maps(events: &[Event]) -> impl Iterator<Item = (u64, u32, &[SegmentProgress])> {
+    events.iter().filter_map(|e| match e {
+        Event::Progress {
+            downloaded,
+            connections,
+            segments,
+            ..
+        } => Some((*downloaded, *connections, segments.as_slice())),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn segment_map_covers_the_file_and_adds_up() {
+    let env = Env::new().await;
+    let len = 8 * MIB as u64;
+    let url = env.server.file("/f.bin", paced(8 * MIB));
+
+    let (_, events) = env.run(&url).await;
+
+    let maps: Vec<_> = progress_maps(&events).collect();
+    assert!(maps.iter().any(|(_, _, s)| s.len() > 1), "never split");
+    for (downloaded, connections, s) in maps {
+        let starts: Vec<u64> = s.iter().map(|x| x.start).collect();
+        let ends: Vec<u64> = s.iter().map(|x| x.end.unwrap()).collect();
+        assert!(starts[0] == 0 && ends.last() == Some(&len) && starts[1..] == ends[..ends.len() - 1]);
+        assert_eq!(s.iter().map(|x| x.written).sum::<u64>(), downloaded);
+        assert_eq!(s.iter().filter(|x| x.active).count(), connections as usize);
+    }
+}
+
 fn downloaded_at_least(bytes: usize) -> impl Fn(&Event) -> bool + Sync {
     move |e| matches!(e, Event::Progress { downloaded, .. } if *downloaded >= bytes as u64)
 }
@@ -298,6 +330,25 @@ async fn chunked_body_of_unknown_length_downloads() {
     let (part, _) = completed(env.run(&url).await.0);
 
     assert!(contents(&part) == body(300 * KIB));
+}
+
+#[tokio::test]
+async fn unknown_length_reports_one_segment_without_an_end() {
+    let env = Env::new().await;
+    let mut r = paced(512 * KIB);
+    r.length = false;
+    r.chunked = true;
+    r.ranges = false;
+    let url = env.server.file("/c.bin", r);
+
+    let (_, events) = env.run(&url).await;
+
+    let maps: Vec<_> = progress_maps(&events).collect();
+    assert!(!maps.is_empty());
+    assert!(
+        maps.iter()
+            .all(|(_, _, s)| s.len() == 1 && s[0].start == 0 && s[0].end.is_none())
+    );
 }
 
 #[tokio::test]

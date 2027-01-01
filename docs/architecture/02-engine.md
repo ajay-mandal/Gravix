@@ -104,7 +104,7 @@ flowchart TD
     END -- "network / status failure" --> SF["segment_failed()<br/>backoff, cap, give-up rule"]
     SF -- "keep going" --> L
     SF -- "give up" --> FAIL
-    SEL -- "250 ms tick" --> TK["emit Progress (bytes, speed over 3 s, connections)<br/>track time of last new byte"]
+    SEL -- "250 ms tick" --> TK["emit Progress (bytes, speed over 3 s, connections, segment map)<br/>track time of last new byte"]
     TK --> CP{"2 s since last save?"}
     CP -- yes --> SAVE["checkpoint(): fsync, then save journal<br/>emit Saved"] --> L
     CP -- no --> L
@@ -176,7 +176,7 @@ since (by absorbing a neighbour); anything short of it is a broken connection.
 | Event | When | Manager does |
 |---|---|---|
 | `Confirmed { name, total, resumable, downloaded }` | after every `prepare` | sets the title, size and resumable flag; state `downloading` |
-| `Progress { downloaded, total, speed, connections }` | every 250 ms | queues a `ProgressUpdate`, coalesced per download, sent every 250 ms |
+| `Progress { downloaded, total, speed, connections, segments }` | every 250 ms | queues a `ProgressUpdate`, coalesced per download, sent every 250 ms |
 | `Saved { downloaded }` | after each checkpoint | writes `downloaded_bytes` to the database |
 
 The database only records bytes the journal can vouch for (`Saved`), so the list after a crash

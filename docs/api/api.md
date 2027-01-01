@@ -95,6 +95,7 @@ Delivery guarantees:
 - Either field is `null` when the size is unknown (some live-like or HLS sources, or a file served without a length).
 - `speed` is in bytes/s, and `eta` in seconds.
 - `connections`: open connections for a file download; `null` for media.
+- `segments`: a file download's segments in file order, for a segment map; `null` for media. Each is `{ start, end, written, active }`: bytes `start` to `end` (exclusive; `end` is `null` while the length is unknown), `written` bytes on disk from `start`, and `active` while a connection is downloading it. The `written` values add up to `downloadedBytes`. A paused download sends no progress, so its map comes only with the next run.
 
 ## Download lifecycle
 

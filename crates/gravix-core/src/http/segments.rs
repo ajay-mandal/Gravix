@@ -19,6 +19,8 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::SegmentProgress;
+
 /// End of the single segment of a download whose length is unknown.
 pub(crate) const UNKNOWN_END: u64 = u64::MAX;
 
@@ -116,6 +118,20 @@ impl SegmentTable {
                 start: s.start,
                 end: s.end,
                 written: s.written - s.start,
+            })
+            .collect()
+    }
+
+    /// The progress window's view: the journal's plus which segments are active.
+    pub(crate) fn progress(&self) -> Vec<SegmentProgress> {
+        self.records()
+            .into_iter()
+            .zip(&self.segments)
+            .map(|(r, s)| SegmentProgress {
+                start: r.start,
+                end: (r.end != UNKNOWN_END).then_some(r.end),
+                written: r.written,
+                active: s.active,
             })
             .collect()
     }
@@ -605,6 +621,25 @@ mod tests {
         t.commit(0, 42);
         t.finish_unknown(0);
         assert!(t.all_finished());
+    }
+
+    /// A resumed table has more segments than connections: only the running
+    /// ones are active.
+    #[rstest::rstest]
+    #[case::one_running(1, [true, false, false])]
+    #[case::two_running(2, [true, true, false])]
+    fn progress_marks_only_running_segments(#[case] max: usize, #[case] active: [bool; 3]) {
+        let records = [0, 1, 2].map(|i| SegmentRecord {
+            start: i * MIN,
+            end: (i + 1) * MIN,
+            written: 1,
+        });
+        let mut t = SegmentTable::from_records(&records);
+        t.plan(max, MIN, true, now());
+
+        let got: Vec<bool> = t.progress().iter().map(|s| s.active).collect();
+
+        assert_eq!(got, active);
     }
 
     #[test]

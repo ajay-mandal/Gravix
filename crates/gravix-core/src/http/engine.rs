@@ -32,6 +32,7 @@ use super::probe::{Probe, Target};
 use super::segments::{SegmentRecord, SegmentTable, UNKNOWN_END, backoff};
 use super::{parse_content_range, retryable_status, status_error, transport_error};
 use crate::error::{CoreError, ErrorCode, Result};
+use crate::model::SegmentProgress;
 use crate::store::Store;
 
 /// XDM's `minSegmentSize`: a remainder smaller than this is not split.
@@ -94,6 +95,7 @@ pub(crate) enum Event {
         total: Option<u64>,
         speed: Option<f64>,
         connections: u32,
+        segments: Vec<SegmentProgress>,
     },
     /// The journal was saved with this many bytes on disk.
     Saved { downloaded: u64 },
@@ -601,9 +603,9 @@ where
                 }
             }
             _ = tick.tick() => {
-                let (downloaded, connections) = {
+                let (downloaded, connections, segments) = {
                     let t = shared.table();
-                    (t.written_total(), u32::try_from(t.active_count()).unwrap_or(u32::MAX))
+                    (t.written_total(), u32::try_from(t.active_count()).unwrap_or(u32::MAX), t.progress())
                 };
                 if downloaded != last_bytes {
                     (last_data, last_bytes) = (Instant::now(), downloaded);
@@ -613,6 +615,7 @@ where
                     total: journal.total,
                     speed: speed.update(Instant::now(), downloaded),
                     connections,
+                    segments,
                 });
                 if last_save.elapsed() >= SAVE_INTERVAL {
                     match checkpoint(job, &shared, &mut journal).await {

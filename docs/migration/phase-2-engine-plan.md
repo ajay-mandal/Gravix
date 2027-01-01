@@ -332,10 +332,10 @@ Fixed after the final review (each with tests for its class):
 
 Verified:
 - **clippy and fmt.** `cargo clippy --all-targets --all-features --locked -D warnings` is clean.
-- **693 tests pass.**
-  - 604 core unit tests: the engine against the fault server (§10), the `check` table (every
+- **716 tests pass** (693 when the phase was built; the rest came with the follow-ups below).
+  - 618 core unit tests: the engine against the fault server (§10), the `check` table (every
     status and header case), give-up rules, the segment-table property test
-  - 67 Manager integration tests (25 of them for files)
+  - 76 Manager integration tests (34 of them for files)
   - 17 IPC tests
   - 3 CLI unit tests
   - the CLI `kill -9` test
@@ -401,5 +401,6 @@ Follow-ups (not in this phase):
 - **Outage at the start.** Done: a probe that gets no response (at a resume, or the check
   after a mismatch) is repeated with the segments' backoff for up to 5 minutes, the rule a
   run follows for an outage. Pausing stops the wait; giving up keeps the part file.
-- **Progress detail.** Segment details (per-connection bars) aren't exposed; only the
-  connection count is.
+- **Progress detail.** Done: every file progress update carries the segment map (start, end,
+  written, active), read under the same lock as the byte count. A paused download sends no
+  progress, so WP 6.4's window has no map for it until it runs again.

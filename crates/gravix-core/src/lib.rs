@@ -40,7 +40,8 @@ pub use error::{CoreError, ErrorCode, Result};
 pub use manager::{Manager, read_downloads};
 pub use model::{
     AudioFormat, CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo, FormatChoice,
-    MediaFormat, MediaInfo, MediaKind, PlaylistEntry, ProgressUpdate, Settings, ToolInfo, ToolsStatus,
+    MediaFormat, MediaInfo, MediaKind, PlaylistEntry, ProgressUpdate, SegmentProgress, Settings, ToolInfo,
+    ToolsStatus,
 };
 
 /// Event names the desktop app emits to the frontend, one per [`CoreEvent`] variant.

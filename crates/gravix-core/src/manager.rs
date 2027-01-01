@@ -24,7 +24,7 @@ use crate::http::{self, Limiter, Probe, Target};
 use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
     CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo, FormatChoice, MediaInfo,
-    MediaKind, ProgressUpdate, Settings, ToolsStatus,
+    MediaKind, ProgressUpdate, SegmentProgress, Settings, ToolsStatus,
 };
 use crate::process;
 use crate::progress::ProgressTracker;
@@ -709,10 +709,12 @@ impl Inner {
                 total,
                 speed,
                 connections,
+                segments,
             } => {
                 d.downloaded_bytes = downloaded;
                 d.total_bytes = total;
-                self.push_progress(file_progress(&d.id, downloaded, total, speed, connections));
+                let update = file_progress(&d.id, downloaded, total, speed, connections, segments);
+                self.push_progress(update);
             }
             engine::Event::Saved { downloaded } => {
                 d.downloaded_bytes = downloaded;
@@ -1067,6 +1069,7 @@ fn file_progress(
     total: Option<u64>,
     speed: Option<f64>,
     connections: u32,
+    segments: Vec<SegmentProgress>,
 ) -> ProgressUpdate {
     let percent = total
         .filter(|t| *t > 0)
@@ -1086,6 +1089,7 @@ fn file_progress(
         stream_index: 1,
         stream_count: 1,
         connections: Some(connections),
+        segments: Some(segments),
     }
 }
 
@@ -1107,7 +1111,10 @@ mod tests {
         #[case] total: Option<u64>,
         #[case] percent: Option<f64>,
     ) {
-        assert_eq!(file_progress("d", downloaded, total, None, 1).percent, percent);
+        assert_eq!(
+            file_progress("d", downloaded, total, None, 1, Vec::new()).percent,
+            percent
+        );
     }
 
     #[rstest::rstest]
@@ -1121,7 +1128,10 @@ mod tests {
         #[case] speed: Option<f64>,
         #[case] eta: Option<u64>,
     ) {
-        assert_eq!(file_progress("d", downloaded, total, speed, 1).eta, eta);
+        assert_eq!(
+            file_progress("d", downloaded, total, speed, 1, Vec::new()).eta,
+            eta
+        );
     }
 
     mod move_to_destination {
