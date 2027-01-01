@@ -395,7 +395,9 @@ Follow-ups (not in this phase):
   - per-download TLS opt-out
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
-- **Live `maxSegments` changes.** A changed `maxSegments` applies from the next start.
+- **Live `maxSegments` changes.** Done: running downloads read it on every planning pass, kept
+  apart from the cap learned from refusals (the smaller one wins). Lowering it starts no new
+  connections and stops none.
 - **Outage at the start.** Done: a probe that gets no response (at a resume, or the check
   after a mismatch) is repeated with the segments' backoff for up to 5 minutes, the rule a
   run follows for an outage. Pausing stops the wait; giving up keeps the part file.

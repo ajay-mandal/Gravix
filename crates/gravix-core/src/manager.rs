@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -76,6 +76,8 @@ struct Inner {
     client: reqwest::Client,
     /// Global speed limit for file downloads.
     limiter: Arc<Limiter>,
+    /// `maxSegments`, read live by running file downloads.
+    max_segments: AtomicUsize,
     registry: Mutex<Registry>,
     events: broadcast::Sender<CoreEvent>,
     /// Latest progress per download since the last batch.
@@ -154,6 +156,7 @@ impl Manager {
         let tools = ToolPaths::resolve(&settings, &data_dir.join(BIN_DIR));
         let client = http::client()?;
         let limiter = Arc::new(Limiter::new(settings.speed_limit.saturating_mul(1024)));
+        let max_segments = AtomicUsize::new(segments_setting(&settings));
         recover(&store).await?;
 
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
@@ -165,6 +168,7 @@ impl Manager {
             tools: RwLock::new(tools),
             client,
             limiter,
+            max_segments,
             registry: Mutex::new(Registry::default()),
             events,
             pending: StdMutex::new(BTreeMap::new()),
@@ -415,6 +419,9 @@ impl Manager {
         inner.store.save_settings(&settings)?;
         *inner.tools.write().await = ToolPaths::resolve(&settings, &inner.data_dir.join(BIN_DIR));
         inner.limiter.set_rate(settings.speed_limit.saturating_mul(1024));
+        inner
+            .max_segments
+            .store(segments_setting(&settings), Ordering::Relaxed);
         *inner.settings.write().await = settings.clone();
         inner.kick.notify_one();
         Ok(settings)
@@ -672,7 +679,6 @@ impl Inner {
             d.kind = Some(DownloadKind::File);
             self.save_progress(d);
         }
-        let max_segments = self.settings.read().await.max_segments.clamp(1, 32) as usize;
         let output_dir = PathBuf::from(&d.output_dir);
         let stem = d.filename.clone();
         let job = FileJob {
@@ -680,7 +686,7 @@ impl Inner {
             url: &url,
             output_dir: &output_dir,
             stem: stem.as_deref(),
-            max_segments,
+            max_segments: &self.max_segments,
             client: &self.client,
             limiter: &self.limiter,
             store: &self.store,
@@ -934,6 +940,13 @@ async fn wait_done(mut done: watch::Receiver<bool>) {
 fn route(probe: &Result<Probe>, format: &FormatChoice) -> Option<Target> {
     let audio_only = matches!(format, FormatChoice::AudioOnly { .. });
     probe.as_ref().ok().and_then(|p| p.target(audio_only))
+}
+
+/// `maxSegments` within its range (a stored value is not validated again).
+fn segments_setting(settings: &Settings) -> usize {
+    settings
+        .max_segments
+        .clamp(*MAX_SEGMENTS_RANGE.start(), *MAX_SEGMENTS_RANGE.end()) as usize
 }
 
 /// yt-dlp must exist, and ffmpeg too when the format merges or converts.

@@ -78,7 +78,9 @@ sequenceDiagram
     Note over S: the 6 waiting ranges are picked up<br/>by the 2 working connections<br/>(merge and retry), never more than 2 at once
 ```
 
-The cap only goes down during a run; it resets to `maxSegments` on the next start. In a test
+The cap only goes down during a run and is forgotten on the next start. It is kept apart from
+the user's `maxSegments`, which is read on every planning pass: the engine uses the smaller of
+the two, so raising the setting mid-run never goes past what the server accepts. In a test
 against a 2-connection server, a 4 MiB file took 14 requests with the cap, against over 100
 without it.
 

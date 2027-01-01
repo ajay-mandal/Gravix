@@ -149,7 +149,7 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 |---|---|---|
 | `downloadDir` | `~/Downloads` | absolute path |
 | `maxConcurrent` | `3` | 1–10; raising it starts queued downloads at once |
-| `maxSegments` | `8` | 1–32 connections per file download; applies from the next start |
+| `maxSegments` | `8` | 1–32 connections per file download; applies to running downloads too (lowering it starts no new connections and stops none) |
 | `speedLimit` | `0` | KiB/s across all file downloads together, `0` = no limit; applies at once. yt-dlp downloads are not limited |
 | `defaultFormat` | `{ kind: "default" }` | used when `start_download` gets no format |
 | `cookiesFromBrowser` | `null` | `"chrome"`, `"firefox"`, `"safari"`, … for sites that need a login |

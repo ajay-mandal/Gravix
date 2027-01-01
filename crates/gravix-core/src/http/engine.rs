@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -69,7 +70,9 @@ pub(crate) struct FileJob<'a> {
     pub output_dir: &'a Path,
     /// The user's file name without extension.
     pub stem: Option<&'a str>,
-    pub max_segments: usize,
+    /// The user's `maxSegments`, read on every planning pass, so a change
+    /// applies to a running download.
+    pub max_segments: &'a AtomicUsize,
     pub client: &'a Client,
     pub limiter: &'a Arc<Limiter>,
     pub store: &'a Store,
@@ -533,7 +536,9 @@ where
         final_url,
     } = prepared;
     let split = journal.resumable && journal.total.is_some();
-    let mut cap = if split { job.max_segments.max(1) } else { 1 };
+    // The connections the server accepts, learned from refusals; the user's
+    // `maxSegments` limits it further on each pass.
+    let mut cap = if split { usize::MAX } else { 1 };
     let shared = Arc::new(Shared {
         table: Mutex::new(table),
         file,
@@ -557,7 +562,8 @@ where
         if shared.table().all_finished() {
             break Transfer::Done(journal.clone());
         }
-        let planned = shared.table().plan(cap, MIN_SEGMENT, split, Instant::now());
+        let max = cap.min(job.max_segments.load(Ordering::Relaxed).max(1));
+        let planned = shared.table().plan(max, MIN_SEGMENT, split, Instant::now());
         for id in planned {
             let stream = if id == 0 { first.take() } else { None };
             workers.spawn(worker(Arc::clone(&shared), id, stream, cancel_rx.clone()));

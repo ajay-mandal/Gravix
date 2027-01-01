@@ -702,13 +702,20 @@ mod files {
 
         /// Wait for a progress row for `id` with at least `bytes` downloaded.
         async fn wait_for_bytes(&mut self, id: &str, bytes: u64) -> gravix_core::ProgressUpdate {
+            self.wait_for_progress(id, |u| u.downloaded_bytes >= bytes).await
+        }
+
+        /// Wait for a progress row for `id` that `ok` accepts.
+        async fn wait_for_progress(
+            &mut self,
+            id: &str,
+            ok: impl Fn(&gravix_core::ProgressUpdate) -> bool,
+        ) -> gravix_core::ProgressUpdate {
             let events = &mut self.events;
             tokio::time::timeout(WAIT, async {
                 loop {
                     if let Ok(CoreEvent::Progress { updates }) = events.recv().await
-                        && let Some(u) = updates
-                            .into_iter()
-                            .find(|u| u.id == id && u.downloaded_bytes >= bytes)
+                        && let Some(u) = updates.into_iter().find(|u| u.id == id && ok(u))
                     {
                         return u;
                     }
@@ -929,6 +936,26 @@ mod files {
         let p = env.wait_for_bytes(&d.id, 1).await;
 
         assert!(p.connections.is_some_and(|c| c >= 1));
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn raised_max_segments_applies_to_a_running_download() {
+        let mut env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        let before = env.wait_for_bytes(&d.id, 256 * 1024).await;
+        let s = env.manager.settings().await;
+
+        env.manager
+            .update_settings(Settings { max_segments: 4, ..s })
+            .await
+            .unwrap();
+
+        let after = env
+            .wait_for_progress(&d.id, |u| u.connections.is_some_and(|c| c > 1))
+            .await;
+        assert_eq!((before.connections, after.connections.is_some()), (Some(1), true));
         env.manager.cancel(&d.id).await.unwrap();
     }
 
