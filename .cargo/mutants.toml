@@ -1,2 +1,10 @@
 # cargo-mutants settings (see CLAUDE.md, "Checking the tests").
 test_tool = "nextest"
+
+# Mutants that change nothing, each with its reason.
+exclude_re = [
+    # The offline limit is timed on the real monotonic clock (std Instant):
+    # `<` and `<=` differ only when the elapsed time equals the limit to the
+    # nanosecond, which no run or test can arrange.
+    "replace < with <= in wait_for_an_answer",
+]
