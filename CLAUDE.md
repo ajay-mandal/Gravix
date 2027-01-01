@@ -38,8 +38,8 @@ Dedicated tools, no hand-written mutation scripts. Install once:
 { git diff HEAD -- '*.rs'; git ls-files -o --exclude-standard -- '*.rs' | while read f; do git diff --no-index -- /dev/null "$f"; done; } > /tmp/gravix.diff
 ```
 1. **Every change** (about 1.5 min): `cargo llvm-cov nextest --workspace --json --output-path /tmp/gravix-cov.json`, then `covgate check --diff-file /tmp/gravix.diff /tmp/gravix-cov.json` (config: `covgate.toml`). Every changed line it lists gets a test, or a stated reason (for example an I/O error branch).
-2. **Before each task's commit**: `cargo mutants --in-diff /tmp/gravix.diff -j 4` (config: `.cargo/mutants.toml`, output in `mutants.out/`). Each missed mutant gets tests for its whole class, or a stated reason it changes nothing (Windows-only code is reported missed on macOS).
-3. **Last, by hand**: cargo-mutants has no mutant for dropping one alternative of a `|` pattern, deleting a statement, changing a literal or argument, or forcing an `if`. On changed lines where `cargo mutants --in-diff /tmp/gravix.diff --list --json` has no mutant on that line (only a whole-function replacement), check those cases: a table test covering every alternative, or a mutant run in a copy of the tree, never in place.
+2. **Only when the user asks** (mutation testing is heavy on CPU, so it is not part of the routine): `cargo mutants --in-diff /tmp/gravix.diff -j 4` (config: `.cargo/mutants.toml`, output in `mutants.out/`). Each missed mutant gets tests for its whole class, or a stated reason it changes nothing (Windows-only code is reported missed on macOS).
+3. **With step 2, last, by hand**: cargo-mutants has no mutant for dropping one alternative of a `|` pattern, deleting a statement, changing a literal or argument, or forcing an `if`. On changed lines where `cargo mutants --in-diff /tmp/gravix.diff --list --json` has no mutant on that line (only a whole-function replacement), check those cases: a table test covering every alternative, or a mutant run in a copy of the tree, never in place.
 
 Tests run with shortened timers (`cfg!(test)`: backoff a tenth, offline limit 6 s). Keep new timer-based tests on those constants rather than real durations.
 
@@ -53,5 +53,5 @@ Tests run with shortened timers (`cfg!(test)`: backoff a tenth, offline limit 6 
 - Never store expiring media URLs; store the page URL and the resolved format IDs. The engine's redirected URL lives in memory for one run only.
 - yt-dlp, ffmpeg and Deno come from the developer's machine for now (Homebrew). Bundling them is a later phase.
 - Keep each change to its task; note wider ideas in the plan docs instead of implementing them.
-- Work on `development`. One task, one commit: when a task is done and checked ("Checking the tests"), commit it before starting the next, so each diff and its mutation check stay small. Push only when asked.
+- Work on `development`. One task, one commit: when a task is done and checked ("Checking the tests"), commit it before starting the next, so each diff stays small. Push only when asked.
 - Licence: GPL-3.0-or-later, as a derivative of XDM, whose GPL has no version limit; version 3 is the one compatible with the Apache-2.0 dependencies (migration plan D1, `LICENSE`, README "Origin and licence"). `cargo deny check licenses` (`deny.toml`) must pass for every new dependency. Files ported from XDM start with an SPDX line and a "Ported from XDM" header naming the XDM files; keep them, and add one to any file newly ported from XDM.
