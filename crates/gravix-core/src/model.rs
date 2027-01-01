@@ -87,6 +87,17 @@ pub enum FormatChoice {
     },
 }
 
+/// Which downloader handles a download, decided by the first request to the URL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum DownloadKind {
+    /// A page or stream, downloaded by yt-dlp.
+    Media,
+    /// A plain file, downloaded by Gravix's segmented engine.
+    File,
+}
+
 /// Optional parameters for `start_download`. Everything has a sensible default.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", default)]
@@ -98,7 +109,8 @@ pub struct DownloadOptions {
     /// Destination folder. Defaults to `Settings::download_dir`.
     #[ts(optional)]
     pub output_dir: Option<String>,
-    /// File name without extension. Defaults to `"<title> [<id>]"`.
+    /// File name without extension. Defaults to `"<title> [<id>]"` for media,
+    /// and to the server's name for files (whose extension is kept).
     #[ts(optional)]
     pub filename: Option<String>,
 }
@@ -110,8 +122,10 @@ pub struct DownloadOptions {
 pub struct Download {
     /// Gravix's own id (UUID v4).
     pub id: String,
-    /// The page URL the user pasted (never the expiring media URL).
+    /// The URL the user pasted (never an expiring media or redirect URL).
     pub url: String,
+    /// `null` until the first start has probed the URL.
+    pub kind: Option<DownloadKind>,
     /// Media title, known once metadata is resolved.
     pub title: Option<String>,
     /// Thumbnail image URL.
@@ -140,6 +154,9 @@ pub struct Download {
     pub downloaded_bytes: u64,
     /// May be an estimate (HLS/DASH) or unknown.
     pub total_bytes: Option<u64>,
+    /// Files only: `false` when the server can't resume, so pausing or an
+    /// interruption starts the download over. `null` for media or before the first start.
+    pub resumable: Option<bool>,
     /// Unix epoch milliseconds.
     pub created_at: i64,
     /// Unix epoch milliseconds of the last change.
@@ -155,6 +172,7 @@ impl Download {
         Self {
             id: id.into(),
             url: "https://e.com/v".into(),
+            kind: None,
             title: None,
             thumbnail: None,
             extractor: None,
@@ -169,6 +187,7 @@ impl Download {
             error: None,
             downloaded_bytes: 0,
             total_bytes: None,
+            resumable: None,
             created_at,
             updated_at: created_at,
             completed_at: None,
@@ -199,6 +218,8 @@ pub struct ProgressUpdate {
     pub stream_index: u32,
     /// Number of streams (1 for a single file, 2 for video + audio).
     pub stream_count: u32,
+    /// Files only: open connections. `null` for media.
+    pub connections: Option<u32>,
 }
 
 /// Events pushed by the core. The Tauri layer re-emits each variant under its
@@ -233,6 +254,11 @@ pub struct Settings {
     pub download_dir: String,
     /// Downloads running at once, 1–10.
     pub max_concurrent: u32,
+    /// Connections per file download, 1–32.
+    pub max_segments: u32,
+    /// Total download speed limit in KiB/s across all file downloads; 0 = no limit.
+    /// Applies at once to running downloads. yt-dlp downloads are not limited.
+    pub speed_limit: u64,
     /// Used when `start_download` gets no format.
     pub default_format: FormatChoice,
     /// Pass the browser's cookies to yt-dlp ("chrome", "firefox", "safari", "brave", "edge"),
@@ -255,6 +281,8 @@ impl Default for Settings {
         Self {
             download_dir,
             max_concurrent: 3,
+            max_segments: 8,
+            speed_limit: 0,
             default_format: FormatChoice::Default,
             cookies_from_browser: None,
             yt_dlp_path: None,
@@ -300,6 +328,23 @@ pub enum MediaKind {
     Video,
     /// Several items; start each entry's URL separately.
     Playlist,
+    /// A plain file (see `MediaInfo::file`); no formats.
+    File,
+}
+
+/// What the server says about a plain file.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct FileInfo {
+    /// The name it will be saved under (before numbering if taken).
+    pub name: String,
+    /// Bytes, when the server says.
+    pub size: Option<u64>,
+    /// The server's Content-Type.
+    pub mime_type: Option<String>,
+    /// Several connections and resume work.
+    pub resumable: bool,
 }
 
 /// One downloadable format reported by yt-dlp.
@@ -379,4 +424,6 @@ pub struct MediaInfo {
     pub heights: Vec<u32>,
     /// Empty for single videos.
     pub entries: Vec<PlaylistEntry>,
+    /// Set when `kind` is `file`.
+    pub file: Option<FileInfo>,
 }

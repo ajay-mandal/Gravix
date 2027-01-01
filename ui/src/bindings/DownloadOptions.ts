@@ -14,6 +14,7 @@ format?: FormatChoice,
  */
 outputDir?: string, 
 /**
- * File name without extension. Defaults to `"<title> [<id>]"`.
+ * File name without extension. Defaults to `"<title> [<id>]"` for media,
+ * and to the server's name for files (whose extension is kept).
  */
 filename?: string, };

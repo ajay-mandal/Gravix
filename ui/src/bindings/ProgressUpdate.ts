@@ -40,4 +40,8 @@ streamIndex: number,
 /**
  * Number of streams (1 for a single file, 2 for video + audio).
  */
-streamCount: number, };
+streamCount: number, 
+/**
+ * Files only: open connections. `null` for media.
+ */
+connections: number | null, };

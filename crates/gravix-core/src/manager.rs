@@ -1,5 +1,6 @@
-//! [`Manager`]: the public API. Owns the queue, runs yt-dlp jobs, batches
-//! progress, and persists every state change.
+//! [`Manager`]: the public API. Owns the queue, runs jobs (yt-dlp for pages,
+//! the segmented engine for plain files), batches progress, and persists
+//! every state change.
 //!
 //! Each running download has one job task, and that task is the only writer
 //! of the download's final state. `pause`, `cancel` and `remove` signal the job
@@ -12,15 +13,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use reqwest::Url;
 use tokio::io::BufReader;
 use tokio::process::Child;
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, broadcast, oneshot, watch};
 
 use crate::error::{CoreError, ErrorCode, Result};
+use crate::http::engine::{self, FileJob};
+use crate::http::{self, Limiter, Probe, Target};
 use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
-    CoreEvent, Download, DownloadOptions, DownloadState, FormatChoice, MediaInfo, ProgressUpdate, Settings,
-    ToolsStatus,
+    CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo, FormatChoice, MediaInfo,
+    MediaKind, ProgressUpdate, Settings, ToolsStatus,
 };
 use crate::process;
 use crate::progress::ProgressTracker;
@@ -42,6 +46,7 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 /// Progress is written to the database at most this often (and on every state change).
 const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
+const MAX_SEGMENTS_RANGE: std::ops::RangeInclusive<u32> = 1..=32;
 
 /// Read the download list without opening a [`Manager`]: no lock, no crash
 /// recovery, never touches running jobs. For `gravix list` while the owner runs.
@@ -67,6 +72,10 @@ struct Inner {
     store: Store,
     settings: RwLock<Settings>,
     tools: RwLock<ToolPaths>,
+    /// HTTP/1.1 client for probes and the file engine.
+    client: reqwest::Client,
+    /// Global speed limit for file downloads.
+    limiter: Arc<Limiter>,
     registry: Mutex<Registry>,
     events: broadcast::Sender<CoreEvent>,
     /// Latest progress per download since the last batch.
@@ -102,7 +111,8 @@ enum Stop {
 }
 
 enum Outcome {
-    Completed(PathBuf),
+    /// The finished file and the name it should get in the output folder.
+    Completed(PathBuf, String),
     Stopped(Stop),
     Failed(CoreError),
 }
@@ -142,6 +152,8 @@ impl Manager {
         let store = Store::open(&data_dir.join(DB_FILE))?;
         let settings = store.load_settings()?.unwrap_or_default();
         let tools = ToolPaths::resolve(&settings, &data_dir.join(BIN_DIR));
+        let client = http::client()?;
+        let limiter = Arc::new(Limiter::new(settings.speed_limit.saturating_mul(1024)));
         recover(&store).await?;
 
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
@@ -151,6 +163,8 @@ impl Manager {
             store,
             settings: RwLock::new(settings),
             tools: RwLock::new(tools),
+            client,
+            limiter,
             registry: Mutex::new(Registry::default()),
             events,
             pending: StdMutex::new(BTreeMap::new()),
@@ -186,7 +200,9 @@ impl Manager {
         resolved.status().await
     }
 
-    /// Title, formats and (for playlists) entries of a page.
+    /// Title, formats and (for playlists) entries of a page; name, size and
+    /// resume support of a plain file (`kind: file`). Audio and video files
+    /// are described by yt-dlp, so audio-only choices stay available.
     ///
     /// # Errors
     /// `InvalidUrl`, `ToolMissing`, `Timeout`, `UnsupportedUrl`, or the error
@@ -194,6 +210,13 @@ impl Manager {
     pub async fn fetch_metadata(&self, url: &str) -> Result<MediaInfo> {
         self.inner.ensure_open()?;
         let url = normalize_url(url)?;
+        if let Ok(parsed) = Url::parse(&url)
+            && let Ok(probe) = http::probe(&self.inner.client, &parsed).await
+            && probe.target(false) == Some(Target::File)
+            && !probe.is_media()
+        {
+            return Ok(file_info(&url, &probe));
+        }
         let tools = self.inner.tools.read().await.clone();
         let cookies = self.inner.settings.read().await.cookies_from_browser.clone();
         ytdlp::fetch_metadata(&url, &tools, cookies.as_deref()).await
@@ -222,6 +245,7 @@ impl Manager {
         let download = Download {
             id: uuid::Uuid::new_v4().to_string(),
             url,
+            kind: None,
             title: None,
             thumbnail: None,
             extractor: None,
@@ -236,6 +260,7 @@ impl Manager {
             error: None,
             downloaded_bytes: 0,
             total_bytes: None,
+            resumable: None,
             created_at: now,
             updated_at: now,
             completed_at: None,
@@ -353,14 +378,20 @@ impl Manager {
     /// larger `max_concurrent` starts queued downloads at once.
     ///
     /// # Errors
-    /// `InvalidSettings` for `max_concurrent` outside 1–10 or a relative
-    /// download folder; `Storage`.
+    /// `InvalidSettings` for `max_concurrent` outside 1–10, `max_segments`
+    /// outside 1–32, or a relative download folder; `Storage`.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings> {
         let inner = &self.inner;
         if !MAX_CONCURRENT_RANGE.contains(&settings.max_concurrent) {
             return Err(CoreError::new(
                 ErrorCode::InvalidSettings,
                 "maxConcurrent must be between 1 and 10",
+            ));
+        }
+        if !MAX_SEGMENTS_RANGE.contains(&settings.max_segments) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidSettings,
+                "maxSegments must be between 1 and 32",
             ));
         }
         if !Path::new(&settings.download_dir).is_absolute() {
@@ -371,6 +402,7 @@ impl Manager {
         }
         inner.store.save_settings(&settings)?;
         *inner.tools.write().await = ToolPaths::resolve(&settings, &inner.data_dir.join(BIN_DIR));
+        inner.limiter.set_rate(settings.speed_limit.saturating_mul(1024));
         *inner.settings.write().await = settings.clone();
         inner.kick.notify_one();
         Ok(settings)
@@ -416,6 +448,9 @@ impl Manager {
         ensure(d.state, action)?;
         if action == Action::Retry {
             inner.remove_work_dir(id).await;
+            // Probe again: a failed first start may have been a file link.
+            d.kind = None;
+            d.resumable = None;
             d.resolved_format = None;
             d.downloaded_bytes = 0;
             d.total_bytes = None;
@@ -448,6 +483,8 @@ impl Inner {
         self.data_dir.join(TMP_DIR).join(id)
     }
 
+    /// Delete a download's partial data: yt-dlp's work folder, and the file
+    /// engine's part file and journal.
     async fn remove_work_dir(&self, id: &str) {
         match tokio::fs::remove_dir_all(self.work_dir(id)).await {
             Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
@@ -455,6 +492,7 @@ impl Inner {
             }
             _ => {}
         }
+        engine::discard(&self.store, id).await;
     }
 
     fn emit_updated(&self, d: &Download) {
@@ -572,9 +610,107 @@ impl Inner {
         self.kick.notify_one();
     }
 
-    /// Run yt-dlp for one download until it finishes, fails or is stopped.
+    /// Run one download until it finishes, fails or is stopped: probe the URL
+    /// (unless an earlier run decided), then the file engine or yt-dlp.
     async fn execute(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
         self.set_state(d, DownloadState::Starting);
+        let kind = match d.kind {
+            Some(kind) => Some(kind),
+            // Started by yt-dlp before files had their own engine.
+            None if d.downloaded_bytes > 0 => Some(DownloadKind::Media),
+            None => None,
+        };
+        if kind != Some(DownloadKind::Media) {
+            let probe = match Url::parse(&d.url) {
+                Ok(url) => tokio::select! {
+                    s = &mut *stop => return Outcome::Stopped(s.unwrap_or(Stop::Pause)),
+                    p = http::probe(&self.client, &url) => p,
+                },
+                Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
+            };
+            let audio_only = matches!(d.format, FormatChoice::AudioOnly { .. });
+            let target = probe.as_ref().ok().and_then(|p| p.target(audio_only));
+            match (kind, target) {
+                // Once a file, always the engine: a failed probe keeps the part file.
+                (Some(DownloadKind::File), _) | (None, Some(Target::File)) => {
+                    return self.execute_file(d, probe, stop).await;
+                }
+                (None, Some(Target::Page)) => {
+                    d.kind = Some(DownloadKind::Media);
+                    self.save_progress(d);
+                }
+                // No conclusive answer: yt-dlp this time, probe again next time.
+                _ => {}
+            }
+        }
+        self.execute_media(d, stop).await
+    }
+
+    /// Download a plain file with the segmented engine.
+    async fn execute_file(
+        &self,
+        d: &mut Download,
+        probe: Result<Probe>,
+        stop: &mut oneshot::Receiver<Stop>,
+    ) -> Outcome {
+        let url = match Url::parse(&d.url) {
+            Ok(url) => url,
+            Err(e) => return Outcome::Failed(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
+        };
+        if d.kind != Some(DownloadKind::File) {
+            d.kind = Some(DownloadKind::File);
+            self.save_progress(d);
+        }
+        let max_segments = self.settings.read().await.max_segments.clamp(1, 32) as usize;
+        let output_dir = PathBuf::from(&d.output_dir);
+        let stem = d.filename.clone();
+        let job = FileJob {
+            id: &d.id.clone(),
+            url: &url,
+            output_dir: &output_dir,
+            stem: stem.as_deref(),
+            max_segments,
+            client: &self.client,
+            limiter: &self.limiter,
+            store: &self.store,
+        };
+        let mut on_event = |event: engine::Event| match event {
+            engine::Event::Confirmed {
+                name,
+                total,
+                resumable,
+                downloaded,
+            } => {
+                d.title = Some(name);
+                d.total_bytes = total;
+                d.resumable = Some(resumable);
+                d.downloaded_bytes = downloaded;
+                self.set_state(d, DownloadState::Downloading);
+            }
+            engine::Event::Progress {
+                downloaded,
+                total,
+                speed,
+                connections,
+            } => {
+                d.downloaded_bytes = downloaded;
+                d.total_bytes = total;
+                self.push_progress(file_progress(&d.id, downloaded, total, speed, connections));
+            }
+            engine::Event::Saved { downloaded } => {
+                d.downloaded_bytes = downloaded;
+                self.save_progress(d);
+            }
+        };
+        match engine::run(&job, probe, stop, &mut on_event).await {
+            engine::Outcome::Completed { part, name } => Outcome::Completed(part, name),
+            engine::Outcome::Stopped(s) => Outcome::Stopped(s.unwrap_or(Stop::Pause)),
+            engine::Outcome::Failed(e) => Outcome::Failed(e),
+        }
+    }
+
+    /// Run yt-dlp for one download until it finishes, fails or is stopped.
+    async fn execute_media(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
         let tools = self.tools.read().await.clone();
         let cookies = self.settings.read().await.cookies_from_browser.clone();
         if let Err(e) = check_tools(&tools, &d.format) {
@@ -639,7 +775,13 @@ impl Inner {
         let stderr = stderr.await.unwrap_or_default();
         match status {
             Ok(s) if s.success() => match run.file.or_else(|| find_file(&work.join(FINAL_SUBDIR))) {
-                Some(file) => Outcome::Completed(file),
+                Some(file) => {
+                    let name = file
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| "download".into());
+                    Outcome::Completed(file, name)
+                }
                 None => Outcome::Failed(CoreError::new(
                     ErrorCode::Unknown,
                     "yt-dlp finished without producing a file",
@@ -702,21 +844,23 @@ impl Inner {
             tracing::warn!(id = %d.id, error = %e, "could not clear pid");
         }
         match outcome {
-            Outcome::Completed(file) => match move_to_destination(file, PathBuf::from(&d.output_dir)).await {
-                Ok((path, size)) => {
-                    self.remove_work_dir(&d.id).await;
-                    d.file_path = Some(path.to_string_lossy().into_owned());
-                    d.downloaded_bytes = size;
-                    d.total_bytes = Some(size);
-                    d.completed_at = Some(now_ms());
-                    d.error = None;
-                    DownloadState::Completed
+            Outcome::Completed(file, name) => {
+                match move_to_destination(file, PathBuf::from(&d.output_dir), name).await {
+                    Ok((path, size)) => {
+                        self.remove_work_dir(&d.id).await;
+                        d.file_path = Some(path.to_string_lossy().into_owned());
+                        d.downloaded_bytes = size;
+                        d.total_bytes = Some(size);
+                        d.completed_at = Some(now_ms());
+                        d.error = None;
+                        DownloadState::Completed
+                    }
+                    Err(e) => {
+                        d.error = Some(e);
+                        DownloadState::Failed
+                    }
                 }
-                Err(e) => {
-                    d.error = Some(e);
-                    DownloadState::Failed
-                }
-            },
+            }
             Outcome::Stopped(Stop::Pause) => DownloadState::Paused,
             Outcome::Stopped(Stop::Cancel) => {
                 self.remove_work_dir(&d.id).await;
@@ -819,28 +963,17 @@ fn find_file(dir: &Path) -> Option<PathBuf> {
 /// else `name (1).ext`, `name (2).ext`, … The name is reserved with
 /// `create_new` before the rename, so two downloads can't pick the same one.
 /// Returns the final path and the file size.
-async fn move_to_destination(src: PathBuf, dest_dir: PathBuf) -> Result<(PathBuf, u64)> {
-    tokio::task::spawn_blocking(move || move_blocking(&src, &dest_dir))
+async fn move_to_destination(src: PathBuf, dest_dir: PathBuf, name: String) -> Result<(PathBuf, u64)> {
+    tokio::task::spawn_blocking(move || move_blocking(&src, &dest_dir, &name))
         .await
         .map_err(|e| CoreError::new(ErrorCode::Io, format!("moving the file failed: {e}")))?
 }
 
-fn move_blocking(src: &Path, dest_dir: &Path) -> Result<(PathBuf, u64)> {
+fn move_blocking(src: &Path, dest_dir: &Path, name: &str) -> Result<(PathBuf, u64)> {
     std::fs::create_dir_all(dest_dir)?;
     let size = std::fs::metadata(src)?.len();
-    let stem = src
-        .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "download".into());
-    let ext = src.extension().map(|e| e.to_string_lossy().into_owned());
     for n in 0..10_000u32 {
-        let name = match (n, &ext) {
-            (0, Some(ext)) => format!("{stem}.{ext}"),
-            (0, None) => stem.clone(),
-            (n, Some(ext)) => format!("{stem} ({n}).{ext}"),
-            (n, None) => format!("{stem} ({n})"),
-        };
-        let target = dest_dir.join(name);
+        let target = dest_dir.join(http::naming::numbered(name, n));
         match OpenOptions::new().write(true).create_new(true).open(&target) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -867,8 +1000,62 @@ fn move_blocking(src: &Path, dest_dir: &Path) -> Result<(PathBuf, u64)> {
     }
     Err(CoreError::new(
         ErrorCode::Io,
-        format!("no free file name for {stem} in {}", dest_dir.display()),
+        format!("no free file name for {name} in {}", dest_dir.display()),
     ))
+}
+
+/// `fetch_metadata`'s answer for a plain file.
+fn file_info(url: &str, probe: &Probe) -> MediaInfo {
+    let name = probe.file_name(None);
+    MediaInfo {
+        kind: MediaKind::File,
+        id: None,
+        title: Some(name.clone()),
+        uploader: None,
+        duration: None,
+        thumbnail: None,
+        webpage_url: url.to_string(),
+        extractor: None,
+        is_live: false,
+        formats: Vec::new(),
+        heights: Vec::new(),
+        entries: Vec::new(),
+        file: Some(FileInfo {
+            name,
+            size: probe.total,
+            mime_type: probe.content_type.clone(),
+            resumable: probe.resumable,
+        }),
+    }
+}
+
+/// A file download's progress row.
+fn file_progress(
+    id: &str,
+    downloaded: u64,
+    total: Option<u64>,
+    speed: Option<f64>,
+    connections: u32,
+) -> ProgressUpdate {
+    let percent = total
+        .filter(|t| *t > 0)
+        .map(|t| (downloaded as f64 / t as f64 * 100.0).min(100.0));
+    let eta = match (total, speed) {
+        (Some(t), Some(s)) if s > 0.0 => Some((t.saturating_sub(downloaded) as f64 / s).round() as u64),
+        _ => None,
+    };
+    ProgressUpdate {
+        id: id.to_string(),
+        state: DownloadState::Downloading,
+        downloaded_bytes: downloaded,
+        total_bytes: total,
+        percent,
+        speed,
+        eta,
+        stream_index: 1,
+        stream_count: 1,
+        connections: Some(connections),
+    }
 }
 
 fn is_cross_device(e: &std::io::Error) -> bool {
@@ -879,8 +1066,37 @@ fn is_cross_device(e: &std::io::Error) -> bool {
 mod tests {
     use super::*;
 
+    #[rstest::rstest]
+    #[case::half_done(500, Some(1000), Some(50.0))]
+    #[case::total_zero(0, Some(0), None)]
+    #[case::unknown_total(500, None, None)]
+    #[case::more_than_the_total(1500, Some(1000), Some(100.0))]
+    fn file_progress_percent(
+        #[case] downloaded: u64,
+        #[case] total: Option<u64>,
+        #[case] percent: Option<f64>,
+    ) {
+        assert_eq!(file_progress("d", downloaded, total, None, 1).percent, percent);
+    }
+
+    #[rstest::rstest]
+    #[case::from_what_is_left(500, Some(1000), Some(100.0), Some(5))]
+    #[case::stalled(500, Some(1000), Some(0.0), None)]
+    #[case::no_speed_yet(500, Some(1000), None, None)]
+    #[case::unknown_total(500, None, Some(100.0), None)]
+    fn file_progress_eta(
+        #[case] downloaded: u64,
+        #[case] total: Option<u64>,
+        #[case] speed: Option<f64>,
+        #[case] eta: Option<u64>,
+    ) {
+        assert_eq!(file_progress("d", downloaded, total, speed, 1).eta, eta);
+    }
+
     mod move_to_destination {
         use super::*;
+
+        const NAME: &str = "Video [id].mp4";
 
         fn setup() -> (tempfile::TempDir, PathBuf, PathBuf) {
             let dir = tempfile::tempdir().unwrap();
@@ -895,7 +1111,7 @@ mod tests {
         async fn keeps_the_name_when_free() {
             let (_dir, src, dest) = setup();
 
-            let (path, _) = move_to_destination(src, dest.clone()).await.unwrap();
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into()).await.unwrap();
 
             assert_eq!(path, dest.join("Video [id].mp4"));
         }
@@ -906,7 +1122,7 @@ mod tests {
             std::fs::create_dir_all(&dest).unwrap();
             std::fs::write(dest.join("Video [id].mp4"), b"old").unwrap();
 
-            let (path, _) = move_to_destination(src, dest.clone()).await.unwrap();
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into()).await.unwrap();
 
             assert_eq!(path, dest.join("Video [id] (1).mp4"));
         }
@@ -917,7 +1133,7 @@ mod tests {
             std::fs::create_dir_all(&dest).unwrap();
             std::fs::write(dest.join("Video [id].mp4"), b"old").unwrap();
 
-            move_to_destination(src, dest.clone()).await.unwrap();
+            move_to_destination(src, dest.clone(), NAME.into()).await.unwrap();
 
             assert_eq!(std::fs::read(dest.join("Video [id].mp4")).unwrap(), b"old");
         }
@@ -926,16 +1142,27 @@ mod tests {
         async fn reports_the_file_size() {
             let (_dir, src, dest) = setup();
 
-            let (_, size) = move_to_destination(src, dest).await.unwrap();
+            let (_, size) = move_to_destination(src, dest, NAME.into()).await.unwrap();
 
             assert_eq!(size, 3);
+        }
+
+        #[tokio::test]
+        async fn uses_the_given_name_not_the_sources() {
+            let (_dir, src, dest) = setup();
+
+            let (path, _) = move_to_destination(src, dest.clone(), "a.zip".into())
+                .await
+                .unwrap();
+
+            assert_eq!(path, dest.join("a.zip"));
         }
 
         #[tokio::test]
         async fn removes_the_source() {
             let (_dir, src, dest) = setup();
 
-            move_to_destination(src.clone(), dest).await.unwrap();
+            move_to_destination(src.clone(), dest, NAME.into()).await.unwrap();
 
             assert!(!src.exists());
         }

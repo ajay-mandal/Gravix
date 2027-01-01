@@ -1,0 +1,439 @@
+//! A fault-injecting HTTP/1.1 test server for the download engine
+//! (MIGRATION_PLAN §8). Hand-rolled on tokio so a test can cut a body at any
+//! byte, ignore Range, change validators mid-download, cap connections, or
+//! redirect between mirrors. Every request is logged.
+//!
+//! Shared by the core's unit tests, its integration tests and the app's IPC
+//! tests (each includes this file with `#[path]`), so each uses a subset.
+#![allow(dead_code, reason = "shared by several test crates; each uses a subset")]
+#![allow(
+    clippy::expect_used,
+    reason = "test support: a server that cannot bind should abort the test"
+)]
+
+use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+/// Deterministic file content: `len` bytes from a fixed pseudo-random stream.
+pub fn body(len: usize) -> Vec<u8> {
+    let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+    (0..len)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x.to_le_bytes()[0]
+        })
+        .collect()
+}
+
+/// A file the server serves, and how it misbehaves.
+#[derive(Debug, Clone)]
+pub struct Resource {
+    pub body: Arc<Vec<u8>>,
+    /// Honour `Range` (206). Off: always 200 with the whole body.
+    pub ranges: bool,
+    /// Send `Content-Length`. Off: close-delimited body (or chunked).
+    pub length: bool,
+    /// `Transfer-Encoding: chunked` (only when `length` is off).
+    pub chunked: bool,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_type: String,
+    pub disposition: Option<String>,
+    /// Close the connection after this many body bytes, for the next `n` responses.
+    pub drop_after: Option<(u64, usize)>,
+    /// Pause between 16 KiB chunks.
+    pub delay: Duration,
+    /// Answer these statuses (in order) before serving normally.
+    pub fail_first: VecDeque<u16>,
+    /// At most this many bodies in flight; extra requests get the status.
+    pub max_conns: Option<(usize, u16)>,
+    /// Only serve requests whose query is exactly this; others get
+    /// `expired_status` (an expired signed URL).
+    pub require_query: Option<String>,
+    pub expired_status: u16,
+    /// Lie in the `Content-Range` of 206 answers that don't start at 0.
+    pub bad_range: Option<BadRange>,
+    /// Serve ranges even when `If-Range` doesn't match (a broken cache).
+    pub ignore_if_range: bool,
+    /// Sent as `Content-Encoding`; the body is served as is.
+    pub content_encoding: Option<String>,
+}
+
+/// How a broken server misreports a range.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BadRange {
+    /// Claims the range starts one byte earlier than asked.
+    WrongStart,
+    /// Claims a total one byte larger than the file.
+    WrongTotal,
+}
+
+impl Resource {
+    pub fn new(len: usize) -> Self {
+        Self {
+            body: Arc::new(body(len)),
+            ranges: true,
+            length: true,
+            chunked: false,
+            etag: Some("\"v1\"".into()),
+            last_modified: Some("Wed, 01 Jan 2025 00:00:00 GMT".into()),
+            content_type: "application/octet-stream".into(),
+            disposition: None,
+            drop_after: None,
+            delay: Duration::ZERO,
+            fail_first: VecDeque::new(),
+            max_conns: None,
+            require_query: None,
+            expired_status: 403,
+            bad_range: None,
+            ignore_if_range: false,
+            content_encoding: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub enum Route {
+    File(Box<Resource>),
+    /// 302 to each target in turn (paths on this server, with query).
+    Redirect(Vec<String>),
+    Html,
+    Status(u16),
+    /// Close the connection without answering (as when the network drops).
+    HangUp,
+}
+
+/// One request the server received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Logged {
+    pub path: String,
+    pub query: Option<String>,
+    pub range: Option<String>,
+    pub if_range: Option<String>,
+    pub accept_encoding: Option<String>,
+}
+
+#[derive(Default)]
+struct State {
+    routes: HashMap<String, Route>,
+    redirect_turn: HashMap<String, usize>,
+    log: Vec<Logged>,
+}
+
+pub struct TestServer {
+    pub base: String,
+    state: Arc<Mutex<State>>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+impl TestServer {
+    /// Start on a free local port. Unknown paths answer a small HTML page.
+    pub async fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind test server");
+        let addr = listener.local_addr().expect("test server address");
+        let state = Arc::new(Mutex::new(State::default()));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let (s, f) = (Arc::clone(&state), Arc::clone(&in_flight));
+        tokio::spawn(async move {
+            while let Ok((sock, _)) = listener.accept().await {
+                tokio::spawn(serve(sock, Arc::clone(&s), Arc::clone(&f)));
+            }
+        });
+        Self {
+            base: format!("http://{addr}"),
+            state,
+            in_flight,
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub fn url(&self, path: &str) -> String {
+        format!("{}{path}", self.base)
+    }
+
+    pub fn route(&self, path: &str, route: Route) {
+        self.lock().routes.insert(path.into(), route);
+    }
+
+    /// Serve `resource` at `path` and return its URL.
+    pub fn file(&self, path: &str, resource: Resource) -> String {
+        self.route(path, Route::File(Box::new(resource)));
+        self.url(path)
+    }
+
+    /// Change a file while it is being downloaded.
+    pub fn update(&self, path: &str, f: impl FnOnce(&mut Resource)) {
+        if let Some(Route::File(r)) = self.lock().routes.get_mut(path) {
+            f(r);
+        }
+    }
+
+    pub fn log(&self) -> Vec<Logged> {
+        self.lock().log.clone()
+    }
+
+    /// Logged requests for one path.
+    pub fn requests(&self, path: &str) -> Vec<Logged> {
+        self.log().into_iter().filter(|l| l.path == path).collect()
+    }
+
+    pub fn clear_log(&self) {
+        self.lock().log.clear();
+    }
+}
+
+struct Request {
+    path: String,
+    query: Option<String>,
+    headers: HashMap<String, String>,
+}
+
+async fn read_request(sock: &mut TcpStream) -> Option<Request> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1024];
+    while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+        let n = sock.read(&mut byte).await.ok()?;
+        if n == 0 || buf.len() > 64 * 1024 {
+            return None;
+        }
+        buf.extend_from_slice(&byte[..n]);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let mut lines = text.split("\r\n");
+    let target = lines.next()?.split(' ').nth(1)?.to_string();
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), Some(q.to_string())),
+        None => (target, None),
+    };
+    let headers = lines
+        .filter_map(|l| l.split_once(':'))
+        .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
+        .collect();
+    Some(Request { path, query, headers })
+}
+
+async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<AtomicUsize>) {
+    let Some(req) = read_request(&mut sock).await else {
+        return;
+    };
+    let route = {
+        let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        st.log.push(Logged {
+            path: req.path.clone(),
+            query: req.query.clone(),
+            range: req.headers.get("range").cloned(),
+            if_range: req.headers.get("if-range").cloned(),
+            accept_encoding: req.headers.get("accept-encoding").cloned(),
+        });
+        let route = st.routes.get(&req.path).cloned().unwrap_or(Route::Html);
+        match route {
+            Route::Redirect(targets) => {
+                let turn = st.redirect_turn.entry(req.path.clone()).or_default();
+                let target = targets
+                    .get(*turn % targets.len().max(1))
+                    .cloned()
+                    .unwrap_or_default();
+                *turn += 1;
+                Step::Redirect(target)
+            }
+            Route::File(mut r) => {
+                let status = r.fail_first.pop_front();
+                let drop = match r.drop_after {
+                    Some((at, n)) if n > 0 => {
+                        r.drop_after = Some((at, n - 1));
+                        Some(at)
+                    }
+                    _ => None,
+                };
+                let snapshot = r.clone();
+                st.routes.insert(req.path.clone(), Route::File(r));
+                match status {
+                    Some(code) => Step::Status(code),
+                    None => Step::File(snapshot, drop),
+                }
+            }
+            Route::Html => Step::Html,
+            Route::Status(code) => Step::Status(code),
+            Route::HangUp => Step::HangUp,
+        }
+    };
+    let _ = match route {
+        Step::Redirect(to) => {
+            write_head(
+                &mut sock,
+                302,
+                &[("Location", to), ("Content-Length", "0".into())],
+            )
+            .await
+        }
+        Step::Status(code) => write_head(&mut sock, code, &[("Content-Length", "0".into())]).await,
+        Step::Html => {
+            let page = b"<!doctype html><html><body>page</body></html>";
+            let head = [
+                ("Content-Type", "text/html; charset=utf-8".to_string()),
+                ("Content-Length", page.len().to_string()),
+            ];
+            match write_head(&mut sock, 200, &head).await {
+                Ok(()) => sock.write_all(page).await,
+                Err(e) => Err(e),
+            }
+        }
+        Step::File(r, drop) => serve_file(&mut sock, &req, &r, drop, &in_flight).await,
+        Step::HangUp => Ok(()),
+    };
+    let _ = sock.shutdown().await;
+}
+
+enum Step {
+    Redirect(String),
+    Status(u16),
+    Html,
+    File(Box<Resource>, Option<u64>),
+    HangUp,
+}
+
+/// Parse `bytes=a-b` / `bytes=a-` against a length.
+fn parse_range(h: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = h.strip_prefix("bytes=")?;
+    let (a, b) = spec.split_once('-')?;
+    let start: u64 = a.trim().parse().ok()?;
+    let end = match b.trim() {
+        "" => len.checked_sub(1)?,
+        b => b.parse::<u64>().ok()?.min(len.checked_sub(1)?),
+    };
+    Some((start, end))
+}
+
+async fn serve_file(
+    sock: &mut TcpStream,
+    req: &Request,
+    r: &Resource,
+    drop: Option<u64>,
+    in_flight: &AtomicUsize,
+) -> std::io::Result<()> {
+    if let Some(q) = &r.require_query
+        && req.query.as_ref() != Some(q)
+    {
+        return write_head(sock, r.expired_status, &[("Content-Length", "0".into())]).await;
+    }
+    let slot = Slot::take(in_flight);
+    if let Some((max, code)) = r.max_conns
+        && slot.count > max
+    {
+        return write_head(sock, code, &[("Content-Length", "0".into())]).await;
+    }
+    let len = r.body.len() as u64;
+    let if_range_ok = match req.headers.get("if-range") {
+        None => true,
+        Some(_) if r.ignore_if_range => true,
+        // A weak ETag never matches (RFC 9110 §13.1.5).
+        Some(v) if v.starts_with("\"") => r.etag.as_deref() == Some(v.as_str()),
+        Some(v) if v.starts_with("W/") => false,
+        Some(v) => r.last_modified.as_deref() == Some(v.as_str()),
+    };
+    let range = req
+        .headers
+        .get("range")
+        .filter(|_| r.ranges && if_range_ok)
+        .map(|h| parse_range(h, len));
+    let mut head: Vec<(&str, String)> = vec![("Content-Type", r.content_type.clone())];
+    if let Some(e) = &r.etag {
+        head.push(("ETag", e.clone()));
+    }
+    if let Some(l) = &r.last_modified {
+        head.push(("Last-Modified", l.clone()));
+    }
+    if let Some(d) = &r.disposition {
+        head.push(("Content-Disposition", d.clone()));
+    }
+    if r.ranges {
+        head.push(("Accept-Ranges", "bytes".into()));
+    }
+    if let Some(e) = &r.content_encoding {
+        head.push(("Content-Encoding", e.clone()));
+    }
+    let (status, start, end) = match range {
+        Some(Some((a, b))) if a <= b && a < len => {
+            let range = match r.bad_range.filter(|_| a > 0) {
+                Some(BadRange::WrongStart) => format!("bytes {}-{b}/{len}", a - 1),
+                Some(BadRange::WrongTotal) => format!("bytes {a}-{b}/{}", len + 1),
+                None => format!("bytes {a}-{b}/{len}"),
+            };
+            head.push(("Content-Range", range));
+            (206, a, b + 1)
+        }
+        Some(_) => {
+            head.push(("Content-Range", format!("bytes */{len}")));
+            head.push(("Content-Length", "0".into()));
+            return write_head(sock, 416, &head).await;
+        }
+        None => (200, 0, len),
+    };
+    if r.length {
+        head.push(("Content-Length", (end - start).to_string()));
+    } else if r.chunked {
+        head.push(("Transfer-Encoding", "chunked".into()));
+    }
+    write_head(sock, status, &head).await?;
+    let data = &r.body[usize::try_from(start).unwrap_or(0)..usize::try_from(end).unwrap_or(0)];
+    let limit = drop.map_or(data.len(), |d| {
+        data.len().min(usize::try_from(d).unwrap_or(usize::MAX))
+    });
+    for chunk in data[..limit].chunks(16 * 1024) {
+        if !r.delay.is_zero() {
+            tokio::time::sleep(r.delay).await;
+        }
+        if r.chunked && !r.length {
+            sock.write_all(format!("{:x}\r\n", chunk.len()).as_bytes())
+                .await?;
+            sock.write_all(chunk).await?;
+            sock.write_all(b"\r\n").await?;
+        } else {
+            sock.write_all(chunk).await?;
+        }
+    }
+    if drop.is_none() && r.chunked && !r.length {
+        sock.write_all(b"0\r\n\r\n").await?;
+    }
+    sock.flush().await
+}
+
+/// Counts bodies in flight for `max_conns`.
+struct Slot<'a> {
+    counter: &'a AtomicUsize,
+    count: usize,
+}
+
+impl<'a> Slot<'a> {
+    fn take(counter: &'a AtomicUsize) -> Self {
+        let count = counter.fetch_add(1, Ordering::SeqCst) + 1;
+        Self { counter, count }
+    }
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+async fn write_head(sock: &mut TcpStream, status: u16, headers: &[(&str, String)]) -> std::io::Result<()> {
+    let mut head = format!("HTTP/1.1 {status} X\r\nConnection: close\r\n");
+    for (k, v) in headers {
+        head.push_str(&format!("{k}: {v}\r\n"));
+    }
+    head.push_str("\r\n");
+    sock.write_all(head.as_bytes()).await
+}

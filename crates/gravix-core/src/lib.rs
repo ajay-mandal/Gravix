@@ -1,5 +1,5 @@
-//! Gravix core: download media pages with yt-dlp, track progress, persist
-//! state in SQLite. No Tauri dependency; the desktop app and the `gravix` CLI
+//! Gravix core: download media pages with yt-dlp and plain files with its
+//! own segmented HTTP engine, track progress, persist state in SQLite. No Tauri dependency; the desktop app and the `gravix` CLI
 //! are thin layers over [`Manager`].
 //!
 //! ```no_run
@@ -20,6 +20,7 @@
 #![warn(missing_docs)]
 
 mod error;
+mod http;
 mod lifecycle;
 mod manager;
 mod model;
@@ -30,11 +31,16 @@ mod tools;
 mod url;
 mod ytdlp;
 
+/// The fault-injecting HTTP server, shared with the integration tests.
+#[cfg(test)]
+#[path = "../tests/support/server.rs"]
+mod test_server;
+
 pub use error::{CoreError, ErrorCode, Result};
 pub use manager::{Manager, read_downloads};
 pub use model::{
-    AudioFormat, CoreEvent, Download, DownloadOptions, DownloadState, FormatChoice, MediaFormat, MediaInfo,
-    MediaKind, PlaylistEntry, ProgressUpdate, Settings, ToolInfo, ToolsStatus,
+    AudioFormat, CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo, FormatChoice,
+    MediaFormat, MediaInfo, MediaKind, PlaylistEntry, ProgressUpdate, Settings, ToolInfo, ToolsStatus,
 };
 
 /// Event names the desktop app emits to the frontend, one per [`CoreEvent`] variant.

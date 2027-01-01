@@ -261,6 +261,7 @@ pub(crate) fn parse_media_info(v: &Value) -> Result<MediaInfo, CoreError> {
         formats,
         heights,
         entries,
+        file: None,
     })
 }
 

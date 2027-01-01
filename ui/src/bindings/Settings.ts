@@ -14,6 +14,15 @@ downloadDir: string,
  */
 maxConcurrent: number, 
 /**
+ * Connections per file download, 1–32.
+ */
+maxSegments: number, 
+/**
+ * Total download speed limit in KiB/s across all file downloads; 0 = no limit.
+ * Applies at once to running downloads. yt-dlp downloads are not limited.
+ */
+speedLimit: number, 
+/**
  * Used when `start_download` gets no format.
  */
 defaultFormat: FormatChoice, 

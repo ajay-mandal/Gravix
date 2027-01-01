@@ -1,5 +1,5 @@
 //! Which user actions are allowed in which state. Checked in one place so the
-//! table in `docs/phase-1-backend-plan.md` §6 has exactly one implementation.
+//! table in `docs/migration/phase-1-backend-plan.md` §6 has exactly one implementation.
 
 use crate::model::DownloadState;
 

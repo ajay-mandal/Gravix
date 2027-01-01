@@ -1,0 +1,2 @@
+# cargo-mutants settings (see CLAUDE.md, "Checking the tests").
+test_tool = "nextest"
