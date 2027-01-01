@@ -1,0 +1,470 @@
+//! Gravix desktop app: thin Tauri commands over `gravix_core::Manager`, plus
+//! the bridge that turns core events into frontend events. All logic lives in
+//! `gravix-core`; see `docs/api.md` for the contract.
+
+use gravix_core::{
+    CoreError, CoreEvent, Download, DownloadOptions, Manager, MediaInfo, Settings, ToolsStatus, events,
+};
+use tauri::{AppHandle, Emitter, Manager as _, RunEvent, Runtime, State};
+use tokio::sync::broadcast::error::RecvError;
+
+type CmdResult<T> = Result<T, CoreError>;
+
+/// Title, formats and playlist entries of a page.
+#[tauri::command]
+async fn fetch_metadata(manager: State<'_, Manager>, url: String) -> CmdResult<MediaInfo> {
+    manager.fetch_metadata(&url).await
+}
+
+/// Queue a download; progress arrives as events.
+#[tauri::command]
+async fn start_download(
+    manager: State<'_, Manager>,
+    url: String,
+    options: Option<DownloadOptions>,
+) -> CmdResult<Download> {
+    manager.start_download(&url, options.unwrap_or_default()).await
+}
+
+/// Pause a queued or running download (keeps partial data).
+#[tauri::command]
+async fn pause_download(manager: State<'_, Manager>, id: String) -> CmdResult<Download> {
+    manager.pause(&id).await
+}
+
+/// Resume a paused or failed download.
+#[tauri::command]
+async fn resume_download(manager: State<'_, Manager>, id: String) -> CmdResult<Download> {
+    manager.resume(&id).await
+}
+
+/// Cancel a download and delete its partial data.
+#[tauri::command]
+async fn cancel_download(manager: State<'_, Manager>, id: String) -> CmdResult<Download> {
+    manager.cancel(&id).await
+}
+
+/// Start a failed or canceled download from scratch.
+#[tauri::command]
+async fn retry_download(manager: State<'_, Manager>, id: String) -> CmdResult<Download> {
+    manager.retry(&id).await
+}
+
+/// Remove a download from the list, optionally deleting the finished file.
+#[tauri::command]
+async fn remove_download(manager: State<'_, Manager>, id: String, delete_file: bool) -> CmdResult<()> {
+    manager.remove(&id, delete_file).await
+}
+
+/// Every download, newest first.
+#[tauri::command]
+async fn list_downloads(manager: State<'_, Manager>) -> CmdResult<Vec<Download>> {
+    manager.list().await
+}
+
+/// One download.
+#[tauri::command]
+async fn get_download(manager: State<'_, Manager>, id: String) -> CmdResult<Download> {
+    manager.get(&id).await
+}
+
+/// Current settings.
+#[tauri::command]
+async fn get_settings(manager: State<'_, Manager>) -> CmdResult<Settings> {
+    Ok(manager.settings().await)
+}
+
+/// Validate, save and apply settings.
+#[tauri::command]
+async fn update_settings(manager: State<'_, Manager>, settings: Settings) -> CmdResult<Settings> {
+    manager.update_settings(settings).await
+}
+
+/// Where yt-dlp, ffmpeg and Deno were found; `refresh` searches again first.
+#[tauri::command]
+async fn tools_status(manager: State<'_, Manager>, refresh: Option<bool>) -> CmdResult<ToolsStatus> {
+    Ok(if refresh.unwrap_or(false) {
+        manager.refresh_tools().await
+    } else {
+        manager.tools_status().await
+    })
+}
+
+/// Register every command. Shared by the app and the IPC tests, so a command
+/// missing here fails its test.
+fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
+    builder.invoke_handler(tauri::generate_handler![
+        fetch_metadata,
+        start_download,
+        pause_download,
+        resume_download,
+        cancel_download,
+        retry_download,
+        remove_download,
+        list_downloads,
+        get_download,
+        get_settings,
+        update_settings,
+        tools_status,
+    ])
+}
+
+/// Forward core events to the frontend. If this task falls behind the core's
+/// buffer, it re-sends every download so a dropped final state can't leave
+/// the UI stuck.
+fn spawn_event_bridge<R: Runtime>(app: AppHandle<R>, manager: Manager) {
+    let mut rx = manager.subscribe();
+    tauri::async_runtime::spawn(async move {
+        loop {
+            let sent = match rx.recv().await {
+                Ok(CoreEvent::DownloadUpdated { download }) => app.emit(events::DOWNLOAD_UPDATED, &*download),
+                Ok(CoreEvent::DownloadRemoved { id }) => {
+                    app.emit(events::DOWNLOAD_REMOVED, serde_json::json!({ "id": id }))
+                }
+                Ok(CoreEvent::Progress { updates }) => app.emit(events::PROGRESS, &updates),
+                Err(RecvError::Lagged(skipped)) => {
+                    tracing::warn!(skipped, "event bridge lagged; resending all downloads");
+                    match manager.list().await {
+                        Ok(all) => all.iter().try_for_each(|d| app.emit(events::DOWNLOAD_UPDATED, d)),
+                        Err(e) => {
+                            tracing::error!(error = %e, "could not list downloads for resync");
+                            Ok(())
+                        }
+                    }
+                }
+                Err(RecvError::Closed) => break,
+            };
+            if let Err(e) = sent {
+                tracing::warn!(error = %e, "could not emit event");
+            }
+        }
+    });
+}
+
+/// Start the desktop app.
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+    // The manager is attached between build() and run(), not in a setup hook:
+    // Tauri panics when a setup hook fails, and opening can fail with `busy`.
+    let started = with_commands(tauri::Builder::default())
+        .build(tauri::generate_context!())
+        .map_err(|e| e.to_string())
+        .and_then(|app| attach_manager(&app).map(|()| app));
+    match started {
+        Ok(app) => app.run(|handle, event| {
+            if let RunEvent::Exit = event
+                && let Some(manager) = handle.try_state::<Manager>()
+            {
+                // Pause every download so no yt-dlp outlives the app.
+                tauri::async_runtime::block_on(manager.inner().clone().shutdown());
+            }
+        }),
+        Err(e) => {
+            tracing::error!("Gravix failed to start: {e}");
+            eprintln!("Gravix failed to start: {e}");
+            std::process::exit(1);
+        }
+    }
+}
+
+/// Open the manager on the app's data folder, start the event bridge, and
+/// make the manager available to commands.
+fn attach_manager<R: Runtime>(app: &tauri::App<R>) -> Result<(), String> {
+    let data_dir = app.path().app_data_dir().map_err(|e| e.to_string())?;
+    // Opening only touches SQLite and the file system. block_on runs it on
+    // Tauri's runtime, which the manager's background tasks need.
+    let manager = tauri::async_runtime::block_on(Manager::open(&data_dir)).map_err(|e| e.to_string())?;
+    spawn_event_bridge(app.handle().clone(), manager.clone());
+    app.manage(manager);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use serde_json::{Value, json};
+    use tauri::test::{INVOKE_KEY, MockRuntime, get_ipc_response, mock_builder, mock_context, noop_assets};
+    use tauri::webview::InvokeRequest;
+    use tauri::{Listener, WebviewWindow, WebviewWindowBuilder};
+
+    use super::*;
+
+    const FAKE: &str = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../crates/gravix-core/tests/fixtures/fake-yt-dlp"
+    );
+
+    type Seen = Arc<Mutex<Vec<(&'static str, Value)>>>;
+
+    struct Harness {
+        dir: tempfile::TempDir,
+        app: tauri::App<MockRuntime>,
+        webview: WebviewWindow<MockRuntime>,
+    }
+
+    fn harness() -> Harness {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        // The fake yt-dlp and a dummy ffmpeg in the manager's own bin folder.
+        std::fs::create_dir_all(data.join("bin")).unwrap();
+        std::fs::copy(FAKE, data.join("bin/yt-dlp")).unwrap();
+        std::fs::write(data.join("bin/ffmpeg"), "#!/bin/sh\nexit 0\n").unwrap();
+        for tool in ["yt-dlp", "ffmpeg"] {
+            std::fs::set_permissions(
+                data.join("bin").join(tool),
+                std::fs::Permissions::from_mode(0o755),
+            )
+            .unwrap();
+        }
+        let manager = tauri::async_runtime::block_on(Manager::open(&data)).unwrap();
+        let app = with_commands(mock_builder())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+        spawn_event_bridge(app.handle().clone(), manager.clone());
+        app.manage(manager);
+        let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
+            .build()
+            .unwrap();
+        Harness { dir, app, webview }
+    }
+
+    /// Every event emitted under `names`, as (name, payload) in arrival order.
+    fn record(h: &Harness, names: &[&'static str]) -> Seen {
+        let seen: Seen = Arc::new(Mutex::new(Vec::new()));
+        for &name in names {
+            let seen = Arc::clone(&seen);
+            h.app.listen_any(name, move |event| {
+                let payload = serde_json::from_str(event.payload()).unwrap();
+                seen.lock().unwrap().push((name, payload));
+            });
+        }
+        seen
+    }
+
+    fn wait_until(seen: &Seen, found: impl Fn(&(&'static str, Value)) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !seen.lock().unwrap().iter().any(&found) {
+            assert!(
+                Instant::now() < deadline,
+                "event never arrived: {:?}",
+                seen.lock().unwrap()
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn start_slow(h: &Harness) -> String {
+        let out = h.dir.path().join("out").to_string_lossy().into_owned();
+        let args = json!({ "url": "https://fake.test/slow", "options": { "outputDir": out } });
+        invoke(h, "start_download", args).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    #[test]
+    fn bridge_emits_the_completed_download() {
+        let h = harness();
+        let seen = record(&h, &[events::DOWNLOAD_UPDATED]);
+
+        let id = start_slow(&h);
+
+        wait_until(&seen, |(_, d)| {
+            d["id"] == id.as_str() && d["state"] == "completed"
+        });
+    }
+
+    #[test]
+    fn bridge_emits_progress_batches() {
+        let h = harness();
+        let seen = record(&h, &[events::PROGRESS]);
+
+        let id = start_slow(&h);
+
+        wait_until(&seen, |(_, batch)| {
+            batch
+                .as_array()
+                .is_some_and(|b| b.iter().any(|p| p["id"] == id.as_str()))
+        });
+    }
+
+    #[test]
+    fn bridge_emits_removed_with_the_id() {
+        let h = harness();
+        let seen = record(&h, &[events::DOWNLOAD_REMOVED]);
+        let id = start_slow(&h);
+
+        invoke(&h, "remove_download", json!({ "id": id, "deleteFile": false })).unwrap();
+
+        wait_until(&seen, |(_, p)| *p == json!({ "id": id }));
+    }
+
+    fn invoke(h: &Harness, cmd: &str, args: Value) -> Result<Value, Value> {
+        get_ipc_response(
+            &h.webview,
+            InvokeRequest {
+                cmd: cmd.into(),
+                callback: tauri::ipc::CallbackFn(0),
+                error: tauri::ipc::CallbackFn(1),
+                url: "tauri://localhost".parse().unwrap(),
+                body: tauri::ipc::InvokeBody::Json(args),
+                headers: Default::default(),
+                invoke_key: INVOKE_KEY.to_string(),
+            },
+        )
+        .map(|body| body.deserialize::<Value>().unwrap())
+    }
+
+    fn error_code(result: Result<Value, Value>) -> Value {
+        result.unwrap_err()["code"].clone()
+    }
+
+    #[test]
+    fn list_downloads_returns_an_empty_list() {
+        let h = harness();
+
+        assert_eq!(invoke(&h, "list_downloads", json!({})), Ok(json!([])));
+    }
+
+    #[test]
+    fn get_settings_returns_camel_case_settings() {
+        let h = harness();
+
+        assert_eq!(
+            invoke(&h, "get_settings", json!({})).unwrap()["maxConcurrent"],
+            json!(3)
+        );
+    }
+
+    #[test]
+    fn update_settings_returns_the_saved_settings() {
+        let h = harness();
+        let mut settings = invoke(&h, "get_settings", json!({})).unwrap();
+        settings["maxConcurrent"] = json!(5);
+
+        let saved = invoke(&h, "update_settings", json!({ "settings": settings })).unwrap();
+
+        assert_eq!(saved["maxConcurrent"], json!(5));
+    }
+
+    #[test]
+    fn update_settings_error_is_a_code_and_message_object() {
+        let h = harness();
+        let mut settings = invoke(&h, "get_settings", json!({})).unwrap();
+        settings["maxConcurrent"] = json!(0);
+
+        let err = invoke(&h, "update_settings", json!({ "settings": settings })).unwrap_err();
+
+        assert_eq!(
+            (err["code"].clone(), err["message"].is_string()),
+            (json!("invalid_settings"), true)
+        );
+    }
+
+    #[test]
+    fn fetch_metadata_rejects_a_non_web_link() {
+        let h = harness();
+
+        assert_eq!(
+            error_code(invoke(&h, "fetch_metadata", json!({ "url": "ftp://x" }))),
+            json!("invalid_url")
+        );
+    }
+
+    #[test]
+    fn start_download_rejects_a_non_web_link() {
+        let h = harness();
+
+        assert_eq!(
+            error_code(invoke(&h, "start_download", json!({ "url": "nope" }))),
+            json!("invalid_url")
+        );
+    }
+
+    #[test]
+    fn start_download_accepts_options_in_camel_case() {
+        let h = harness();
+        let args = json!({ "url": "nope", "options": { "outputDir": "/tmp", "format": { "kind": "maxHeight", "height": 720 } } });
+
+        // Reaching URL validation proves the options deserialized.
+        assert_eq!(
+            error_code(invoke(&h, "start_download", args)),
+            json!("invalid_url")
+        );
+    }
+
+    #[test]
+    fn get_download_of_unknown_id_is_not_found() {
+        let h = harness();
+
+        assert_eq!(
+            error_code(invoke(&h, "get_download", json!({ "id": "x" }))),
+            json!("not_found")
+        );
+    }
+
+    #[test]
+    fn pause_download_of_unknown_id_is_not_found() {
+        let h = harness();
+
+        assert_eq!(
+            error_code(invoke(&h, "pause_download", json!({ "id": "x" }))),
+            json!("not_found")
+        );
+    }
+
+    #[test]
+    fn resume_download_of_unknown_id_is_not_found() {
+        let h = harness();
+
+        assert_eq!(
+            error_code(invoke(&h, "resume_download", json!({ "id": "x" }))),
+            json!("not_found")
+        );
+    }
+
+    #[test]
+    fn cancel_download_of_unknown_id_is_not_found() {
+        let h = harness();
+
+        assert_eq!(
+            error_code(invoke(&h, "cancel_download", json!({ "id": "x" }))),
+            json!("not_found")
+        );
+    }
+
+    #[test]
+    fn retry_download_of_unknown_id_is_not_found() {
+        let h = harness();
+
+        assert_eq!(
+            error_code(invoke(&h, "retry_download", json!({ "id": "x" }))),
+            json!("not_found")
+        );
+    }
+
+    #[test]
+    fn remove_download_takes_delete_file_in_camel_case() {
+        let h = harness();
+
+        let result = invoke(&h, "remove_download", json!({ "id": "x", "deleteFile": true }));
+
+        assert_eq!(error_code(result), json!("not_found"));
+    }
+
+    #[test]
+    fn tools_status_reports_readiness() {
+        let h = harness();
+
+        assert!(invoke(&h, "tools_status", json!({ "refresh": true })).unwrap()["ready"].is_boolean());
+    }
+}

@@ -1,0 +1,4 @@
+max_width = 110
+# Nightly-only (apply occasionally with `cargo +nightly fmt`); stable rustfmt ignores them with a warning.
+# group_imports = "StdExternalCrate"
+# imports_granularity = "Crate"

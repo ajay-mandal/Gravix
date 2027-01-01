@@ -1,0 +1,656 @@
+//! `Manager` end to end, with a fake yt-dlp (`tests/fixtures/fake-yt-dlp`)
+//! installed in the data folder's `bin`, which is searched before PATH.
+#![cfg(unix)]
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "test helpers panic on setup failure by design"
+)]
+
+use std::assert_matches;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use gravix_core::{
+    CoreError, CoreEvent, Download, DownloadOptions, DownloadState, ErrorCode, Manager, MediaKind, Settings,
+};
+use tokio::sync::broadcast::Receiver;
+
+const FAKE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/fake-yt-dlp");
+const WAIT: Duration = Duration::from_secs(15);
+
+struct Env {
+    _dir: tempfile::TempDir,
+    data: PathBuf,
+    out: PathBuf,
+    manager: Manager,
+    events: Receiver<CoreEvent>,
+}
+
+fn install(bin: &Path, name: &str, source: Option<&str>) {
+    let path = bin.join(name);
+    match source {
+        Some(src) => std::fs::copy(src, &path).map(|_| ()).unwrap(),
+        None => std::fs::write(&path, "#!/bin/sh\nexit 0\n").unwrap(),
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+async fn env_with(settings: impl FnOnce(Settings) -> Settings) -> Env {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    let out = dir.path().join("out");
+    let bin = data.join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    install(&bin, "yt-dlp", Some(FAKE));
+    install(&bin, "ffmpeg", None);
+    let manager = Manager::open(&data).await.unwrap();
+    let defaults = Settings {
+        download_dir: out.to_string_lossy().into_owned(),
+        ..manager.settings().await
+    };
+    manager.update_settings(settings(defaults)).await.unwrap();
+    let events = manager.subscribe();
+    Env {
+        _dir: dir,
+        data,
+        out,
+        manager,
+        events,
+    }
+}
+
+async fn env() -> Env {
+    env_with(|s| s).await
+}
+
+fn url(scenario: &str) -> String {
+    format!("https://fake.test/{scenario}")
+}
+
+impl Env {
+    async fn start(&self, scenario: &str) -> Download {
+        self.manager
+            .start_download(&url(scenario), DownloadOptions::default())
+            .await
+            .unwrap()
+    }
+
+    fn work_dir(&self, id: &str) -> PathBuf {
+        self.data.join("tmp").join(id)
+    }
+
+    /// Wait for a `download-updated` event putting `id` in `state`.
+    async fn wait_for(&mut self, id: &str, state: DownloadState) -> Download {
+        let events = &mut self.events;
+        let found = tokio::time::timeout(WAIT, async {
+            loop {
+                match events.recv().await {
+                    Ok(CoreEvent::DownloadUpdated { download })
+                        if download.id == id && download.state == state =>
+                    {
+                        return *download;
+                    }
+                    Ok(_) => {}
+                    Err(e) => panic!("event stream ended: {e}"),
+                }
+            }
+        })
+        .await;
+        found.unwrap_or_else(|_| panic!("timed out waiting for {state:?}"))
+    }
+
+    /// Wait until the fake has recorded its process group (it does so once downloading).
+    async fn wait_for_pids(&self, id: &str) -> Vec<libc::pid_t> {
+        let file = self.work_dir(id).join("pids");
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Ok(text) = std::fs::read_to_string(&file)
+                    && text.ends_with('\n')
+                {
+                    return text.split_whitespace().map(|p| p.parse().unwrap()).collect();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("fake never recorded its pids")
+    }
+}
+
+fn alive(pid: libc::pid_t) -> bool {
+    // SAFETY: signal 0 only checks that the process exists.
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+fn code(result: Result<impl std::fmt::Debug, CoreError>) -> ErrorCode {
+    result.expect_err("expected an error").code
+}
+
+mod downloading {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_stream_download_completes_into_destination() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(
+            done.file_path.map(PathBuf::from),
+            Some(env.out.join("Fake Video [ok].mp4"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completed_download_records_resolved_format() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(done.resolved_format.as_deref(), Some("137+140"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn completed_download_deletes_its_work_folder() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert!(!env.work_dir(&d.id).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_video_twice_gets_a_numbered_second_file() {
+        let mut env = env().await;
+        let first = env.start("ok").await;
+        env.wait_for(&first.id, DownloadState::Completed).await;
+        let second = env.start("ok").await;
+
+        let done = env.wait_for(&second.id, DownloadState::Completed).await;
+
+        assert_eq!(
+            done.file_path.map(PathBuf::from),
+            Some(env.out.join("Fake Video [ok] (1).mp4"))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_video_twice_leaves_the_first_file_in_place() {
+        let mut env = env().await;
+        let first = env.start("ok").await;
+        let first = env.wait_for(&first.id, DownloadState::Completed).await;
+        let second = env.start("ok").await;
+
+        env.wait_for(&second.id, DownloadState::Completed).await;
+
+        assert!(Path::new(&first.file_path.unwrap()).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn output_with_invalid_utf8_still_completes() {
+        let mut env = env().await;
+        let d = env.start("bad-utf8").await;
+
+        env.wait_for(&d.id, DownloadState::Completed).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_progress_event_follows_completion() {
+        let mut env = env().await;
+        let d = env.start("quick").await;
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert!(!progress_arrives_later(&mut env, &d.id).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn no_progress_event_follows_failure() {
+        let mut env = env().await;
+        let d = env.start("quick-fail").await;
+        env.wait_for(&d.id, DownloadState::Failed).await;
+
+        assert!(!progress_arrives_later(&mut env, &d.id).await);
+    }
+
+    /// Whether a progress event for `id` arrives within three progress batches.
+    async fn progress_arrives_later(env: &mut Env, id: &str) -> bool {
+        tokio::time::sleep(Duration::from_millis(800)).await;
+        std::iter::from_fn(|| env.events.try_recv().ok())
+            .any(|e| matches!(e, CoreEvent::Progress { updates } if updates.iter().any(|u| u.id == id)))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn user_file_name_is_used() {
+        let mut env = env().await;
+        let opts = DownloadOptions {
+            filename: Some("My clip".into()),
+            ..DownloadOptions::default()
+        };
+        let d = env.manager.start_download(&url("ok"), opts).await.unwrap();
+
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(
+            done.file_path.map(PathBuf::from),
+            Some(env.out.join("My clip.mp4"))
+        );
+    }
+}
+
+mod failures {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn private_video_fails_as_unavailable() {
+        let mut env = env().await;
+        let d = env.start("private").await;
+
+        let failed = env.wait_for(&d.id, DownloadState::Failed).await;
+
+        assert_eq!(failed.error.map(|e| e.code), Some(ErrorCode::Unavailable));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playlist_with_two_entries_is_rejected() {
+        let mut env = env().await;
+        let d = env.start("playlist2").await;
+
+        let failed = env.wait_for(&d.id, DownloadState::Failed).await;
+
+        assert_eq!(
+            failed.error.map(|e| e.code),
+            Some(ErrorCode::PlaylistNotSupported)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playlist_with_one_entry_downloads() {
+        let mut env = env().await;
+        let d = env.start("playlist1").await;
+
+        env.wait_for(&d.id, DownloadState::Completed).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_zip_link_is_unsupported() {
+        let mut env = env().await;
+        let d = env.start("zip").await;
+
+        let failed = env.wait_for(&d.id, DownloadState::Failed).await;
+
+        assert_eq!(failed.error.map(|e| e.code), Some(ErrorCode::UnsupportedUrl));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn live_stream_is_rejected() {
+        let mut env = env().await;
+        let d = env.start("live").await;
+
+        let failed = env.wait_for(&d.id, DownloadState::Failed).await;
+
+        assert_eq!(failed.error.map(|e| e.code), Some(ErrorCode::LiveStream));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_right_after_the_failed_event_is_accepted() {
+        let mut env = env().await;
+        let d = env.start("private").await;
+
+        for _ in 0..5 {
+            env.wait_for(&d.id, DownloadState::Failed).await;
+            assert_matches!(
+                env.manager.retry(&d.id).await,
+                Ok(Download {
+                    state: DownloadState::Queued,
+                    ..
+                })
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retry_clears_the_resolved_format() {
+        let mut env = env().await;
+        let d = env.start("fail-after-start").await;
+        env.wait_for(&d.id, DownloadState::Failed).await;
+
+        let retried = env.manager.retry(&d.id).await.unwrap();
+
+        assert_eq!(retried.resolved_format, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_url_is_refused() {
+        let env = env().await;
+
+        assert_eq!(
+            code(
+                env.manager
+                    .start_download("ftp://x/y", DownloadOptions::default())
+                    .await
+            ),
+            ErrorCode::InvalidUrl
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn missing_ffmpeg_is_refused_before_launch() {
+        let env = env_with(|s| Settings {
+            ffmpeg_path: Some("/nonexistent/ffmpeg".into()),
+            ..s
+        })
+        .await;
+
+        assert_eq!(
+            code(
+                env.manager
+                    .start_download(&url("ok"), DownloadOptions::default())
+                    .await
+            ),
+            ErrorCode::ToolMissing
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn relative_output_folder_is_refused() {
+        let env = env().await;
+        let opts = DownloadOptions {
+            output_dir: Some("relative/dir".into()),
+            ..DownloadOptions::default()
+        };
+
+        assert_eq!(
+            code(env.manager.start_download(&url("ok"), opts).await),
+            ErrorCode::InvalidSettings
+        );
+    }
+}
+
+mod control {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pause_stops_every_process_in_the_group() {
+        let mut env = env().await;
+        let d = env.start("hang").await;
+        env.wait_for(&d.id, DownloadState::Downloading).await;
+        let pids = env.wait_for_pids(&d.id).await;
+
+        env.manager.pause(&d.id).await.unwrap();
+
+        assert_eq!(pids.iter().filter(|p| alive(**p)).count(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn pause_returns_paused_and_keeps_partial_data() {
+        let mut env = env().await;
+        let d = env.start("hang").await;
+        env.wait_for(&d.id, DownloadState::Downloading).await;
+        env.wait_for_pids(&d.id).await;
+
+        let paused = env.manager.pause(&d.id).await.unwrap();
+
+        assert_eq!(
+            (paused.state, env.work_dir(&d.id).exists()),
+            (DownloadState::Paused, true)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_reuses_the_resolved_format() {
+        let mut env = env().await;
+        let d = env.start("resumable").await;
+        env.wait_for_pids(&d.id).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.resume(&d.id).await.unwrap();
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        let formats =
+            std::fs::read_to_string(env.data.join("tmp").join(format!("{}.formats", d.id))).unwrap();
+        assert_eq!(formats.lines().nth(1), Some("137+140"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_during_second_stream_reaches_full_size() {
+        let mut env = env().await;
+        let d = env.start("resumable").await;
+        env.wait_for_pids(&d.id).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.resume(&d.id).await.unwrap();
+        let processing = env.wait_for(&d.id, DownloadState::Processing).await;
+
+        assert_eq!(
+            (processing.downloaded_bytes, processing.total_bytes),
+            (1000, Some(1000))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_deletes_the_work_folder() {
+        let mut env = env().await;
+        let d = env.start("hang").await;
+        env.wait_for(&d.id, DownloadState::Downloading).await;
+        env.wait_for_pids(&d.id).await;
+
+        env.manager.cancel(&d.id).await.unwrap();
+
+        assert!(!env.work_dir(&d.id).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_of_a_paused_download_is_canceled() {
+        let env = env().await;
+        let d = env.start("hang").await;
+        env.wait_for_pids(&d.id).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        let canceled = env.manager.cancel(&d.id).await.unwrap();
+
+        assert_eq!(canceled.state, DownloadState::Canceled);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn cancel_of_a_failed_download_clears_its_error() {
+        let mut env = env().await;
+        let d = env.start("private").await;
+        env.wait_for(&d.id, DownloadState::Failed).await;
+
+        let canceled = env.manager.cancel(&d.id).await.unwrap();
+
+        assert_eq!(canceled.error, None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn resume_of_a_completed_download_is_invalid() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(code(env.manager.resume(&d.id).await), ErrorCode::InvalidState);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_deletes_the_row_and_stops_the_job() {
+        let env = env().await;
+        let d = env.start("hang").await;
+        let pids = env.wait_for_pids(&d.id).await;
+
+        env.manager.remove(&d.id, false).await.unwrap();
+
+        assert_eq!(
+            (code(env.manager.get(&d.id).await), pids.iter().any(|p| alive(*p))),
+            (ErrorCode::NotFound, false)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn remove_with_delete_file_deletes_the_finished_file() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        env.manager.remove(&d.id, true).await.unwrap();
+
+        assert!(!Path::new(&done.file_path.unwrap()).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn unknown_id_is_not_found() {
+        let env = env().await;
+
+        assert_eq!(code(env.manager.pause("nope").await), ErrorCode::NotFound);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn max_concurrent_one_queues_the_second_download() {
+        let env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        let first = env.start("hang").await;
+        let second = env.start("hang").await;
+        env.wait_for_pids(&first.id).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let state = env.manager.get(&second.id).await.unwrap().state;
+
+        assert_eq!(state, DownloadState::Queued);
+        env.manager.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_pauses_running_downloads() {
+        let env = env().await;
+        let d = env.start("hang").await;
+        env.wait_for_pids(&d.id).await;
+
+        env.manager.shutdown().await;
+
+        assert_eq!(env.manager.get(&d.id).await.unwrap().state, DownloadState::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn start_after_shutdown_is_refused() {
+        let env = env().await;
+        env.manager.shutdown().await;
+
+        assert_eq!(
+            code(
+                env.manager
+                    .start_download(&url("ok"), DownloadOptions::default())
+                    .await
+            ),
+            ErrorCode::InvalidState
+        );
+    }
+}
+
+mod data_folder {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn second_open_of_the_same_folder_is_busy() {
+        let env = env().await;
+
+        assert_eq!(code(Manager::open(&env.data).await.map(|_| ())), ErrorCode::Busy);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_downloads_works_while_the_folder_is_open() {
+        let env = env().await;
+        let d = env.start("private").await;
+
+        let ids: Vec<String> = gravix_core::read_downloads(&env.data)
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+
+        assert_eq!(ids, [d.id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn settings_outside_range_are_refused() {
+        let env = env().await;
+        let s = Settings {
+            max_concurrent: 11,
+            ..env.manager.settings().await
+        };
+
+        assert_eq!(
+            code(env.manager.update_settings(s).await),
+            ErrorCode::InvalidSettings
+        );
+    }
+}
+
+mod metadata {
+    use super::*;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn video_lists_its_formats() {
+        let env = env().await;
+
+        let info = env.manager.fetch_metadata(&url("ok")).await.unwrap();
+
+        assert_eq!(info.formats.len(), 2);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn one_entry_playlist_is_unwrapped_to_the_video() {
+        let env = env().await;
+
+        let info = env.manager.fetch_metadata(&url("playlist1")).await.unwrap();
+
+        assert_eq!((info.kind, info.formats.len()), (MediaKind::Video, 2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn two_entry_playlist_lists_its_entries() {
+        let env = env().await;
+
+        let info = env.manager.fetch_metadata(&url("playlist2")).await.unwrap();
+
+        assert_eq!((info.kind, info.entries.len()), (MediaKind::Playlist, 2));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn direct_zip_link_is_unsupported() {
+        let env = env().await;
+
+        assert_eq!(
+            code(env.manager.fetch_metadata(&url("zip")).await),
+            ErrorCode::UnsupportedUrl
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn private_video_is_unavailable() {
+        let env = env().await;
+
+        assert_eq!(
+            code(env.manager.fetch_metadata(&url("private")).await),
+            ErrorCode::Unavailable
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn tools_status_reports_the_fake_version() {
+        let env = env().await;
+
+        let status = env.manager.tools_status().await;
+
+        assert_eq!(
+            status.yt_dlp.and_then(|t| t.version).as_deref(),
+            Some("2099.01.01")
+        );
+    }
+}
