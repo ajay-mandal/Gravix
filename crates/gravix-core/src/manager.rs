@@ -156,15 +156,16 @@ impl Manager {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         let store = Store::open(&data_dir.join(DB_FILE))?;
-        let settings = store.load_settings()?.unwrap_or_default();
+        let mut settings = store.load_settings()?.unwrap_or_default();
         let tools = ToolPaths::resolve(&settings, &data_dir.join(BIN_DIR));
         // A stored proxy was checked when saved; should it fail anyway, the
-        // system's keeps the app usable until the setting is fixed.
+        // system's keeps the app usable, for yt-dlp too, until it is fixed.
         let client = match http::client(&settings.proxy) {
             Ok(client) => client,
             Err(e) => {
                 tracing::warn!(error = %e.message, "the proxy setting is unusable; using the system's");
-                http::client(&ProxySetting::System)?
+                settings.proxy = ProxySetting::System;
+                http::client(&settings.proxy)?
             }
         };
         let limiter = Arc::new(Limiter::new(settings.speed_limit.saturating_mul(1024)));

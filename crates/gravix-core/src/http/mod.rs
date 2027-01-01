@@ -52,8 +52,9 @@ pub(crate) fn client(proxy: &ProxySetting) -> Result<reqwest::Client> {
         ProxySetting::None => builder.no_proxy(),
         ProxySetting::Manual { url } => {
             let url = check_proxy(url)?;
+            // reqwest's message may quote the URL.
             let proxy = reqwest::Proxy::all(url.as_str())
-                .map_err(|e| CoreError::new(ErrorCode::InvalidSettings, format!("unusable proxy: {e}")))?;
+                .map_err(|_| CoreError::new(ErrorCode::InvalidSettings, "the proxy is unusable"))?;
             builder.proxy(proxy)
         }
     };
@@ -70,9 +71,10 @@ pub(crate) fn client(proxy: &ProxySetting) -> Result<reqwest::Client> {
 /// database and passed to yt-dlp on its command line).
 ///
 /// # Errors
-/// `InvalidSettings`, saying what is wrong.
+/// `InvalidSettings`, saying what is wrong. The message leaves out the URL,
+/// which may hold a password.
 pub(crate) fn check_proxy(url: &str) -> Result<Url> {
-    let invalid = |why: &str| CoreError::new(ErrorCode::InvalidSettings, format!("proxy {why}: {url}"));
+    let invalid = |why: &str| CoreError::new(ErrorCode::InvalidSettings, format!("the proxy {why}"));
     // The parser trims spaces and refuses an empty host.
     let parsed = Url::parse(url).map_err(|_| invalid("is not a URL"))?;
     if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {

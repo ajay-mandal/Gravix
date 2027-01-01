@@ -1579,7 +1579,12 @@ mod files {
             let mut env = env.reopen().await;
             let url = env.server.url("/app.bin");
 
-            assert_eq!(env.download_app(&url).await, [None]);
+            let file = env.download_app(&url).await;
+            let page = env.manager.fetch_metadata(&env.url("proxy")).await.unwrap().title;
+            assert_eq!(
+                (file, page, env.manager.settings().await.proxy),
+                (vec![None], Some("proxy unset".to_owned()), ProxySetting::System)
+            );
         }
 
         /// The fake yt-dlp names the `--proxy` it got in the title: fetching a
@@ -1635,6 +1640,29 @@ mod files {
             assert_eq!(
                 code(env.manager.update_settings(s).await),
                 ErrorCode::InvalidSettings
+            );
+        }
+
+        /// A refused proxy's password stays out of the error, which is shown
+        /// and logged: each refusal, not only the one for credentials.
+        #[rstest::rstest]
+        #[case::not_a_url("http://me:secret@")]
+        #[case::scheme("ftp://me:secret@127.0.0.1:21")]
+        #[case::no_port("socks5://me:secret@127.0.0.1")]
+        #[case::credentials("socks5h://me:secret@127.0.0.1:1080")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn refused_proxy_error_leaves_out_the_password(#[case] url: &str) {
+            let env = env().await;
+            let s = Settings {
+                proxy: manual(url),
+                ..env.manager.settings().await
+            };
+
+            let e = env.manager.update_settings(s).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.message.contains("secret")),
+                (ErrorCode::InvalidSettings, false)
             );
         }
 
