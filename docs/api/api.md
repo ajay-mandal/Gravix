@@ -17,24 +17,27 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 ## Conventions
 
 - Argument and field names are **camelCase** in JS (`deleteFile`, `outputDir`, `maxConcurrent`).
-- Every command rejects with a `CoreError`: `{ code: ErrorCode, message: string }`. Switch on `code`, and show `message` to the user.
+- Every command rejects with a `CoreError`: `{ code: ErrorCode, message: string, origin?: string }`. Switch on `code`, and show `message` to the user. `origin` (`https://host[:port]`) comes only with `credentials_required`.
 - Progress is never returned by a command. It arrives as events (below), so subscribe before starting work.
 
 ## Commands
 
 | Command | Arguments | Resolves to | Notable errors |
 |---|---|---|---|
-| `fetch_metadata` | `url: string` | `MediaInfo` | `invalid_url`, `unsupported_url`, `unavailable`, `login_required`, `network`, `timeout`, `tool_missing` |
-| `start_download` | `url: string`, `options?: DownloadOptions` | `Download` (state `queued`) | `invalid_url`, `tool_missing`, `invalid_settings` |
+| `fetch_metadata` | `url: string`, `ignoreCertificateErrors?: boolean` | `MediaInfo` | `invalid_url`, `unsupported_url`, `unavailable`, `login_required`, `credentials_required`, `network`, `certificate`, `timeout`, `tool_missing` |
+| `start_download` | `url: string`, `options?: DownloadOptions` | `Download` (state `queued`) | `invalid_url`, `tool_missing`, `credentials_required` (only without yt-dlp), `invalid_settings` |
 | `pause_download` | `id: string` | `Download` | `not_found`, `invalid_state` |
 | `resume_download` | `id: string` | `Download` (state `queued`) | `not_found`, `invalid_state` |
 | `cancel_download` | `id: string` | `Download` (state `canceled`) | `not_found`, `invalid_state` |
 | `retry_download` | `id: string` | `Download` (state `queued`) | `not_found`, `invalid_state` |
 | `remove_download` | `id: string`, `deleteFile: boolean` | `null` | `not_found`, `io` |
+| `set_speed_limit` | `id: string`, `speedLimit: number` (KiB/s, `0` = none) | `Download` | `not_found` |
 | `list_downloads` | none | `Download[]`, newest first | `storage` |
 | `get_download` | `id: string` | `Download` | `not_found` |
 | `get_settings` | none | `Settings` | none |
 | `update_settings` | `settings: Settings` | `Settings` | `invalid_settings` |
+| `save_credentials` | `origin: string`, `username: string`, `password: string`, `remember: boolean` | `null` | `invalid_url`, `invalid_settings`, `storage` |
+| `remove_credentials` | `origin: string` | `null` | `invalid_url`, `storage` |
 | `tools_status` | `refresh?: boolean` | `ToolsStatus` | none |
 
 ### Notes per command
@@ -45,6 +48,8 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
   - A playlist link returns `kind: "playlist"` with `entries` (each with its own page `url`) and no formats. Start each entry separately.
   - A playlist that wraps a single video returns that video.
   - `isLive: true` means the link can't be downloaded yet.
+  - `ignoreCertificateErrors: true` accepts any TLS certificate, as the download option does. Offer it after a `certificate` error.
+  - A link behind a site's login: see `save_credentials`. A media file behind one is described as a plain file, and a page behind one fails with `unsupported_url`, because yt-dlp never gets the login.
 - **`start_download`** needs only the URL. `options` may set:
   - `format`, a `FormatChoice`:
     - `{ kind: "default" }`: H.264 + AAC MP4 that plays everywhere
@@ -52,8 +57,13 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
     - `{ kind: "maxHeight", height: 720 }`
     - `{ kind: "audioOnly", format: "best" | "m4a" | "mp3" }`
     - `{ kind: "formatId", id: "137" }`: an id from `MediaInfo.formats`. A video-only id is merged with the best audio automatically.
-  - `outputDir`: an absolute folder. Defaults to the download-folder setting.
+  - `outputDir`: an absolute folder. Without it, the folder is the download-folder setting, or, with `sortByCategory` on, the download's category folder, chosen once the file name is known: a file's when the server answers, media's when yt-dlp finishes. Until then `Download.folderPending` is `true` and `Download.outputDir` is the base. Once chosen, the folder stays, whatever later changes to the settings.
   - `filename`: without extension. For a file, the server's extension is kept.
+  - `speedLimit`: this download's own limit in KiB/s, on top of the global `speedLimit` setting (the smaller one holds). `0` or absent = none. Files only, like the global limit. Stored as `Download.speedLimit`.
+  - A user name and password in the link (`https://me:pw@host/f`, percent-encoded as usual) become the site's login for this session (as `save_credentials` with `remember: false`) and are removed from `Download.url`.
+  - `ignoreCertificateErrors`: accept any TLS certificate for this download: self-signed, expired, or issued for another site. For the file engine and yt-dlp (`--no-check-certificates`) alike, redirect targets and an `https://` proxy included. Offer it, with a warning, after a `certificate` error; the connection is no longer protected against impersonation. Stored as `Download.ignoreCertificateErrors`, so resumes and restarts keep it. A download started without it can't gain it: start the link again with it.
+  - `Download.category` (`documents`, `compressed`, `music`, `programs`, `videos`, `other`) comes from the file's extension, whatever `sortByCategory` says, for grouping the list. It is `null` until the file name is known. An `audioOnly` download is `music` whatever its extension.
+  - A plain file link starts even when yt-dlp or ffmpeg is missing (the engine needs neither); a page link then fails with `tool_missing`.
 
   The first start requests the URL to decide who downloads it, and records the decision in `Download.kind`:
   - `"file"`: Gravix's own engine, with up to `maxSegments` connections. `format` is ignored. The exception is an audio or video file with an `audioOnly` format, which goes to yt-dlp for conversion.
@@ -63,6 +73,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 - **`pause_download`, `cancel_download`, `remove_download`** stop the download's processes and wait for them to exit, then resolve with the final state. This takes up to about 3 s.
 - **`remove_download`** with `deleteFile: true` also deletes the finished file (completed downloads only). Partial data (yt-dlp's work folder, a file's `<name>.part`) is always deleted.
 - **Files in progress** sit in the output folder as `<name>.part`, preallocated to the full size, and are renamed when complete. A file is resumed only when the server still serves the same file: same size, and same ETag (or Last-Modified). If it changed, the download starts over. If the link now answers with a web page or an error, the download fails with the part file kept, so a later resume can still continue.
+- **`set_speed_limit`** works in any state. A running file download follows at once (and a `download-updated` event carries the new value); otherwise it applies from the next start. yt-dlp downloads are not limited.
 - **`tools_status`**: `ready: false` means yt-dlp is missing and nothing can download. A missing `ffmpeg` blocks formats that merge or convert; a missing `deno` weakens YouTube support.
 
 ## Events
@@ -94,6 +105,7 @@ Delivery guarantees:
 - Either field is `null` when the size is unknown (some live-like or HLS sources, or a file served without a length).
 - `speed` is in bytes/s, and `eta` in seconds.
 - `connections`: open connections for a file download; `null` for media.
+- `segments`: a file download's segments in file order, for a segment map; `null` for media. Each is `{ start, end, written, active }`: bytes `start` to `end` (exclusive; `end` is `null` while the length is unknown), `written` bytes on disk from `start`, and `active` while a connection is downloading it. The `written` values add up to `downloadedBytes`. A paused download sends no progress, so its map comes only with the next run.
 
 ## Download lifecycle
 
@@ -116,6 +128,15 @@ States mean:
 - `downloading`: bytes are flowing.
 - `processing`: ffmpeg is merging or converting (media only).
 
+- **`save_credentials`** keeps a user name and password for a site that asks for an HTTP Basic login (`credentials_required`, whose `origin` says which site):
+  - `origin`: any http(s) link to the site; only its scheme, host and port count.
+  - `remember: true` saves it in the macOS Keychain (account = origin), so it survives restarts; `false` keeps it in memory until the app quits. Nothing goes to the database.
+  - It is sent only to that site, and only after the site answers 401 with a `Basic` challenge: the first request of each run goes without it. A redirect to another site asks for that site's. When the site takes the login and then redirects to another (a signed download link, say), the login is not sent there; if that other site asks for a login too, the download fails with `unsupported_url`.
+  - Then `retry_download` (or `resume_download`) the download. A refused login gives `credentials_required` again, with a different message.
+  - A user name can't contain `:`. Unsigned development builds may make macOS ask again for Keychain access after each rebuild.
+  - Digest and other schemes aren't supported: those sites keep failing as before (`login_required` from the engine, or yt-dlp's error).
+- **`remove_credentials`** forgets a site's login, in memory and in the Keychain. Forgetting one never saved is not an error.
+
 A file with `resumable: false` (the server doesn't support ranges, or sends no length) uses one connection, and pausing or an interruption starts it over. Retry also asks again whether the URL is a file or media.
 
 ## Error codes
@@ -125,10 +146,12 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 | `invalid_url` | not an http(s) link |
 | `unsupported_url` | no extractor for this site (yt-dlp) |
 | `unavailable` | private, removed, region-blocked, or doesn't exist; for files also HTTP 404/410 and other 4xx, a link that now serves a web page, or answers that still don't match the file after one re-check during a download |
-| `login_required` | sign-in, age check or bot check; enabling `cookiesFromBrowser` in settings usually helps. For files: HTTP 401/407 (authentication isn't supported yet) |
+| `login_required` | sign-in, age check or bot check; enabling `cookiesFromBrowser` in settings usually helps. For files: HTTP 407, or a 401 without a Basic challenge |
+| `credentials_required` | the site (`CoreError.origin`) asks for a Basic login and none is saved, or it refused the saved one: `save_credentials`, then retry |
 | `live_stream` | live or upcoming stream |
 | `playlist_not_supported` | a playlist link was started; start its entries instead |
 | `network` | DNS, connection, TLS or server error; for files, after 7 failed attempts in a row on the last connection, or 5 minutes without a byte while the server can't be reached |
+| `certificate` | the site's (or an https proxy's) TLS certificate was refused: self-signed, expired, or issued for another site. Not retried; starting the link again with `ignoreCertificateErrors` gets past it |
 | `forbidden` | HTTP 403 |
 | `format_unavailable` | the requested format doesn't exist for this video |
 | `disk_full` | no space left (files are checked before they start) |
@@ -148,8 +171,12 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 |---|---|---|
 | `downloadDir` | `~/Downloads` | absolute path |
 | `maxConcurrent` | `3` | 1–10; raising it starts queued downloads at once |
-| `maxSegments` | `8` | 1–32 connections per file download; applies from the next start |
+| `maxSegments` | `8` | 1–32 connections per file download; applies to running downloads too (lowering it starts no new connections and stops none) |
 | `speedLimit` | `0` | KiB/s across all file downloads together, `0` = no limit; applies at once. yt-dlp downloads are not limited |
+| `sortByCategory` | `false` | Put each download without an `outputDir` in its category's folder (XDM's default; off here, as macOS keeps one Downloads folder). Applies to downloads whose folder isn't chosen yet |
+| `categoryFolders` | `{}` | `{ documents?, compressed?, music?, programs?, videos?, other? }`: absolute folders for `sortByCategory`. An unset one is `<base>/Documents`, `<base>/Compressed`, `<base>/Music`, `<base>/Programs` or `<base>/Videos`; `other` is the base itself. The base is the download's folder when it started (`downloadDir` then). A relative folder is refused (`invalid_settings`) |
+| `overwriteExisting` | `false` | A finished download replaces a file of the same name in its folder instead of getting a numbered name (`name (1).ext`). If the file can't be replaced (say a folder has that name), the download keeps the numbered name |
+| `proxy` | `{ mode: "system" }` | How file downloads, probes and yt-dlp reach the network: `{ mode: "system" }` (the system's proxy settings), `{ mode: "none" }` (always direct) or `{ mode: "manual", url }` with `url` like `http://host:port`, `https://host:port`, `socks5://host:port` or `socks5h://host:port` (the proxy resolves host names). http and https may leave out the port. A URL with a user name or password is refused (`invalid_settings`) until they can be kept in the Keychain. Applies from each download's next start |
 | `defaultFormat` | `{ kind: "default" }` | used when `start_download` gets no format |
 | `cookiesFromBrowser` | `null` | `"chrome"`, `"firefox"`, `"safari"`, … for sites that need a login |
 | `ytDlpPath`, `ffmpegPath`, `denoPath` | `null` | override tool locations; otherwise found automatically |

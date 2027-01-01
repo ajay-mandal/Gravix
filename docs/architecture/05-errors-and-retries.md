@@ -21,7 +21,7 @@ flowchart LR
 |---|---|---|
 | `Io` | disk full, permission denied | fail the download at once |
 | `Changed` | 206 with the wrong start, total or validators; 200 of another length; 416 | stop the run, re-probe (once per run) |
-| `Offline` | DNS failure, connection refused, TLS error, timeout before the headers, hang-up before any answer | retry with backoff; give up after **5 minutes without a new byte** |
+| `Offline` | DNS failure, connection refused, TLS error, timeout before the headers, hang-up before any answer | retry with backoff; give up after **5 minutes without a new byte**. A refused certificate on a run's first request fails at once (`certificate`); on a later connection (a certificate that changed mid-download) it still follows this rule |
 | `Broken` | connection reset mid-body, body shorter than announced | retry with backoff; give up after **7 failures in a row** |
 | `Status` retryable | 408, 429, 500, 502, 503, 504, "ignored the range request" | retry with backoff; lower the cap; give up after **7 in a row** |
 | `Status` final | 404, 410, other 4xx (after a re-resolve where it applies) | give up **at once** if nothing else is running |
@@ -78,7 +78,9 @@ sequenceDiagram
     Note over S: the 6 waiting ranges are picked up<br/>by the 2 working connections<br/>(merge and retry), never more than 2 at once
 ```
 
-The cap only goes down during a run; it resets to `maxSegments` on the next start. In a test
+The cap only goes down during a run and is forgotten on the next start. It is kept apart from
+the user's `maxSegments`, which is read on every planning pass: the engine uses the smaller of
+the two, so raising the setting mid-run never goes past what the server accepts. In a test
 against a 2-connection server, a 4 MiB file took 14 requests with the cap, against over 100
 without it.
 
@@ -93,7 +95,7 @@ flowchart TD
     B -- yes --> F["final status failure"]
     B -- no --> C["probe the ORIGINAL link again<br/>(follows redirects to a fresh signed URL)"]
     C --> D{"a file, and the same file?"}
-    D -- yes --> E["pin the new final URL<br/>reconnect"]
+    D -- yes --> E["pin the new final URL<br/>(and the site's login)<br/>reconnect"]
     D -- no --> F
 ```
 
@@ -101,10 +103,12 @@ flowchart TD
 
 | Condition | `ErrorCode` |
 |---|---|
-| 401, 407 | `login_required` |
+| 401 with a `Basic` challenge, no login saved for the site or the saved one refused (the probe resends once with it; not retried) | `credentials_required`, with `CoreError.origin` |
+| 401 without a `Basic` challenge, 407 | `login_required` |
 | 403 | `forbidden` |
 | 404, 410, other 4xx, a page where the file was, a second mismatch | `unavailable` |
 | 5xx, 408, 429, network errors, broken responses | `network` |
+| a TLS certificate refused (the site's or an https proxy's), without `ignoreCertificateErrors` | `certificate` |
 | a connection silent for 60 s, or no headers within 15 s on the probe | `timeout` |
 | not enough free space (checked before the start and on resume) | `disk_full` |
 | other local file errors | `io` |

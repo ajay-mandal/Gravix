@@ -83,7 +83,9 @@ follow-up.
 ## 4. HTTP client
 
 reqwest 0.13 without default features, with `rustls` (OS trust store through
-rustls-platform-verifier) and `system-proxy` (macOS system proxy settings). No `http2` feature, so
+rustls-platform-verifier), `system-proxy` (macOS system proxy settings) and `socks` (manual
+SOCKS5 proxies; the `proxy` setting picks system, none or a manual URL, and a change rebuilds the
+client for the next download start). No `http2` feature, so
 every connection is HTTP/1.1 (§4.3.1) and no decompression feature, plus
 `Accept-Encoding: identity` on every request (§4.3.2). One client per manager, shared by all
 connections: connect timeout 30 s, read timeout 60 s (XDM's `networkTimeout`), up to 10
@@ -95,7 +97,9 @@ expiring URLs); each run starts again from the pasted URL. When the pinned URL a
 404 or 410, it is re-resolved once from the original URL before the status counts as an error
 (signed CDN links expire mid-download).
 
-HTTP/2-only servers and per-download TLS opt-out are follow-ups.
+HTTP/2-only servers are a follow-up. A download started with `ignoreCertificateErrors` gets a
+client of its own with certificate checks off (through the same proxy), so no verified download
+shares its connections; a refused certificate is the `certificate` error, never retried.
 
 ## 5. Segment table and workers
 
@@ -332,10 +336,10 @@ Fixed after the final review (each with tests for its class):
 
 Verified:
 - **clippy and fmt.** `cargo clippy --all-targets --all-features --locked -D warnings` is clean.
-- **661 tests pass.**
-  - 572 core unit tests: the engine against the fault server (§10), the `check` table (every
+- **716 tests pass** (693 when the phase was built; the rest came with the follow-ups below).
+  - 618 core unit tests: the engine against the fault server (§10), the `check` table (every
     status and header case), give-up rules, the segment-table property test
-  - 67 Manager integration tests (25 of them for files)
+  - 76 Manager integration tests (34 of them for files)
   - 17 IPC tests
   - 3 CLI unit tests
   - the CLI `kill -9` test
@@ -351,12 +355,22 @@ Verified:
     restored.
   - Changed-line coverage (cargo-llvm-cov + covgate): 94.9% of changed lines and 91.9% of
     regions run under a test. Most unrun lines are I/O error branches and the CLI.
-  - cargo-mutants on the diff creates 534 mutants. A 1/12 sample: 31 caught, 4 unviable,
-    4 timeouts, 6 missed. Two missed are real gaps (file-download percent in `file_progress`,
-    the truncated name length in `naming::truncate`); the others change nothing (Windows-only
-    code, a log-only branch, a parser step with no effect) or are the CLI's progress display.
-  - 41% of the hand mutants have no same-line cargo-mutants mutant; those classes stay hand
-    checks (CLAUDE.md, step 3).
+  - cargo-mutants, full run over the phase's diff (534 mutants, 55 min with 4 jobs): 382 caught,
+    56 timeouts (caught), 55 unviable, 41 missed. Of the missed:
+    - 18 can't change behaviour on macOS: Windows or non-Unix code (11), a log-only branch (3),
+      the CLI's display (2), a parser step with no effect (1), a repeatable schema step (1).
+    - 4 can't happen as the code is called (`commit` of 0 bytes, `release_all` before the table
+      is dropped, flush batching) or can't be pinned (the exact free-space boundary in
+      `ensure_space`).
+    - 19 were real gaps, all now tested and re-checked with cargo-mutants: error message text
+      (`error_chain`), a malformed Content-Range, the split threshold (`MIN_SEGMENT`), a taken
+      `.part` name and an unwritable folder, resuming with an unopenable part file, the
+      free-space check, when the connection cap is lowered, re-resolving to a changed file or
+      to a link that expires again (`fail_resumes` in the test server), and the speed window.
+      Earlier, the file-download percent and `naming::truncate`'s length were found the same way.
+  - Hand checks where cargo-mutants has no same-line mutant (60 mutants, in copies of the tree):
+    55 caught, 3 timeouts, 2 missed (journal records not clamped or not sorted in
+    `from_records`), both now tested.
   - Test timers are shortened under `cfg!(test)` (backoff a tenth, offline limit 6 s): the suite
     went from about 38 s to 18 s, and the give-up mutants (failures counted while offline, giving
     up at once or never, idle counted from the start or reset every tick, broken responses
@@ -374,18 +388,43 @@ Verified:
   - The SHA-256 matches a plain `curl` download.
 
 Follow-ups (not in this phase):
-- **yt-dlp for file links.** `start_download` still requires yt-dlp, even for file links.
+- **yt-dlp for file links.** Done: `start_download` accepts a plain file link when yt-dlp or
+  ffmpeg is missing (it probes only then); a page link is still refused with `tool_missing`.
 - **Not yet migrated from the MVP list.**
-  - Basic/Digest auth and Keychain (2.7)
-  - manual HTTP/SOCKS proxy (2.8; the system proxy works)
-  - per-download speed limit
-  - "overwrite" duplicate action
-  - categories
-  - per-download TLS opt-out
+  - Basic auth and Keychain (2.7): done for servers. A 401 with a `Basic` challenge makes the
+    probe look up the login saved for the final URL's origin (this session's, then the macOS
+    Keychain's, account = origin) and resend once; the login is pinned with the URL for every
+    segment of the run, unless that site redirected to another, which gets no login (a chain of
+    logins across sites is `unsupported_url` for now). Nothing reaches the database, events,
+    logs or argv; a link's `user:pass@` becomes a session login. `save_credentials` / `remove_credentials`,
+    `credentials_required` with `CoreError.origin`, CLI `login` / `logout`. yt-dlp never gets a
+    login: a page behind one fails with `unsupported_url`. Follow-ups: Digest auth (2.12), a
+    list of saved logins (6.9), proxy user name and password, and a segment refused mid-run
+    after the re-check still says `login_required`.
+  - manual HTTP/SOCKS proxy: done, the `proxy` setting (system, none, or an http, https,
+    socks5 or socks5h URL), also passed to yt-dlp as `--proxy`. A URL with a user name or
+    password is refused until the Keychain work (2.7), so no secret reaches the database,
+    the logs or yt-dlp's command line.
+  - per-download speed limit: done, the `speedLimit` download option and `set_speed_limit`
+  - "overwrite" duplicate action: done, the `overwriteExisting` setting (XDM's checkbox)
+  - categories: done, `Download.category` from the file's extension (XDM's lists, compared
+    exactly, plus flac, m4a, m4v, dmg, iso, pkg, tar, xz and zst) and the `sortByCategory` and
+    `categoryFolders` settings (off by default; XDM's is on). The folder is chosen once the file
+    name is known and then kept. Follow-ups: a category in `fetch_metadata`, custom categories,
+    editable extension lists, and moving finished files when the settings change.
+  - without yt-dlp, a self-signed file link fails with `tool_missing` rather than `certificate`
+    (the probe's error isn't shown); a follow-up.
+  - per-download TLS opt-out: done, the `ignoreCertificateErrors` option of `start_download` and
+    `fetch_metadata` (also yt-dlp's `--no-check-certificates`) and the `certificate` error code.
+    Turning it on for an existing download is a follow-up; starting the link again covers it.
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
-- **Live `maxSegments` changes.** A changed `maxSegments` applies from the next start.
-- **Outage at the start.** A resume whose probe gets no response fails at once (the 5-minute
-  rule covers outages during a run).
-- **Progress detail.** Segment details (per-connection bars) aren't exposed; only the
-  connection count is.
+- **Live `maxSegments` changes.** Done: running downloads read it on every planning pass, kept
+  apart from the cap learned from refusals (the smaller one wins). Lowering it starts no new
+  connections and stops none.
+- **Outage at the start.** Done: a probe that gets no response (at a resume, or the check
+  after a mismatch) is repeated with the segments' backoff for up to 5 minutes, the rule a
+  run follows for an outage. Pausing stops the wait; giving up keeps the part file.
+- **Progress detail.** Done: every file progress update carries the segment map (start, end,
+  written, active), read under the same lock as the byte count. A paused download sends no
+  progress, so WP 6.4's window has no map for it until it runs again.

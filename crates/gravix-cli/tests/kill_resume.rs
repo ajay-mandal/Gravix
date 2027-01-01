@@ -55,6 +55,14 @@ async fn sigkill_then_resume_gives_a_byte_identical_file() {
         // Keep draining, or progress output fills the pipe and blocks the child.
         std::io::copy(&mut reader, &mut std::io::sink()).ok();
     });
+    // Requests from the start of the file: each run's probe, and a restart.
+    let from_zero = || {
+        server
+            .requests("/big.iso")
+            .iter()
+            .filter(|l| l.range.as_deref() == Some("bytes=0-"))
+            .count()
+    };
     let id = rx.await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     while saved_bytes(&data) < 2 * MIB as u64 {
@@ -63,6 +71,9 @@ async fn sigkill_then_resume_gives_a_byte_identical_file() {
     }
     child.kill().unwrap(); // SIGKILL: no shutdown, no final checkpoint
     child.wait().unwrap();
+    // One probe, or two without yt-dlp and ffmpeg, which make `get` check
+    // first that the link is a plain file.
+    let before = from_zero();
 
     let status = tokio::task::spawn_blocking({
         let data = data.clone();
@@ -81,10 +92,5 @@ async fn sigkill_then_resume_gives_a_byte_identical_file() {
     assert!(status.success());
     assert!(std::fs::read(out.join("big.iso")).unwrap() == body(16 * MIB));
     // The resume continued from the journal instead of starting over.
-    let from_zero = server
-        .requests("/big.iso")
-        .iter()
-        .filter(|l| l.range.as_deref() == Some("bytes=0-"))
-        .count();
-    assert_eq!(from_zero, 2, "one probe per run, no restart");
+    assert_eq!(from_zero() - before, 1, "one probe for the resume, no restart");
 }

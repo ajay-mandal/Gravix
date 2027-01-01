@@ -21,6 +21,14 @@ pub enum ErrorCode {
     PlaylistNotSupported,
     /// DNS, connection, timeout or server errors.
     Network,
+    /// The site's TLS certificate was refused (self-signed, expired, another
+    /// site's). Starting the download again with `ignoreCertificateErrors`
+    /// gets past it; never retried on its own.
+    Certificate,
+    /// The site asked for a user name and password (HTTP Basic auth) and
+    /// none is saved for it, or it refused the saved one. `CoreError::origin`
+    /// names the site: save a login for it, then retry.
+    CredentialsRequired,
     /// HTTP 403 from the media host.
     Forbidden,
     /// The requested format does not exist for this media.
@@ -56,6 +64,11 @@ pub struct CoreError {
     pub code: ErrorCode,
     /// What went wrong, for people.
     pub message: String,
+    /// The site (`https://host[:port]`) a `credentials_required` error is
+    /// about.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub origin: Option<String>,
 }
 
 impl CoreError {
@@ -64,6 +77,15 @@ impl CoreError {
         Self {
             code,
             message: message.into(),
+            origin: None,
+        }
+    }
+
+    /// `CredentialsRequired` for a site.
+    pub(crate) fn credentials_required(origin: String, message: impl Into<String>) -> Self {
+        Self {
+            origin: Some(origin),
+            ..Self::new(ErrorCode::CredentialsRequired, message)
         }
     }
 

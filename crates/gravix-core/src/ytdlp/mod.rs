@@ -45,8 +45,15 @@ pub(crate) fn spawn_error(tool: &str, e: &std::io::Error) -> CoreError {
 /// # Errors
 /// `ToolMissing`, `Timeout`, a classified yt-dlp error, or `UnsupportedUrl`
 /// for a plain file link that isn't audio or video.
-pub(crate) async fn fetch_metadata(url: &str, tools: &ToolPaths, cookies: Option<&str>) -> Result<MediaInfo> {
-    let json = run_json(url, tools, cookies).await?;
+/// `proxy` is yt-dlp's `--proxy` value ([`crate::model::ProxySetting::yt_dlp_value`]).
+pub(crate) async fn fetch_metadata(
+    url: &str,
+    tools: &ToolPaths,
+    cookies: Option<&str>,
+    proxy: Option<&str>,
+    ignore_certificate_errors: bool,
+) -> Result<MediaInfo> {
+    let json = run_json(url, tools, cookies, proxy, ignore_certificate_errors).await?;
     let info = parse::parse_media_info(&json)?;
     if info.kind != MediaKind::Playlist {
         return Ok(info);
@@ -55,16 +62,24 @@ pub(crate) async fn fetch_metadata(url: &str, tools: &ToolPaths, cookies: Option
         // Already extracted (common for embeds, whose URL is the same page).
         Some([entry]) if entry.get("formats").is_some() => parse::parse_media_info(entry),
         Some([_]) => match info.entries.first() {
-            Some(entry) => parse::parse_media_info(&run_json(&entry.url, tools, cookies).await?),
+            Some(entry) => parse::parse_media_info(
+                &run_json(&entry.url, tools, cookies, proxy, ignore_certificate_errors).await?,
+            ),
             None => Ok(info),
         },
         _ => Ok(info),
     }
 }
 
-async fn run_json(url: &str, tools: &ToolPaths, cookies: Option<&str>) -> Result<Value> {
+async fn run_json(
+    url: &str,
+    tools: &ToolPaths,
+    cookies: Option<&str>,
+    proxy: Option<&str>,
+    ignore_certificate_errors: bool,
+) -> Result<Value> {
     let program = require_yt_dlp(tools)?;
-    let argv = args::metadata_args(url, tools, cookies);
+    let argv = args::metadata_args(url, tools, cookies, proxy, ignore_certificate_errors);
     let mut child = process::command(program, &argv, &tools.child_path())
         .spawn()
         .map_err(|e| spawn_error("yt-dlp", &e))?;

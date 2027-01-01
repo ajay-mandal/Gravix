@@ -50,10 +50,10 @@ flowchart TD
     C -- no --> F["fresh"]
     C -- yes --> D{"same file?<br/>and probe resumable<br/>and journal resumable"}
     D -- yes --> O{"part file opens?"}
-    O -- yes --> R["resume: SegmentTable::from_records<br/>check free space for the rest"]
+    O -- yes --> R["resume: SegmentTable::from_records<br/>check free space for the rest (in the part file's folder)"]
     O -- "not found" --> X["discard journal"] --> F
     D -- no --> X
-    F --> N["name = Content-Disposition / URL / MIME<br/>check free space for total"]
+    F --> N["name = Content-Disposition / URL / MIME<br/>folder = its category's (sortByCategory, folder pending) or the download's<br/>check free space for total"]
     N --> P["create <name>.part (create_new, numbered if taken)<br/>set_len(total): sparse preallocation"]
     P --> J["save journal at once<br/>(before any byte is fetched)"]
 ```
@@ -74,7 +74,7 @@ classDiagram
         total : Option~u64~
         etag
         last_modified
-        limiter : Arc~Limiter~
+        limiters : global and the download's own
         if_range() : strong ETag, else Last-Modified
     }
 ```
@@ -104,7 +104,7 @@ flowchart TD
     END -- "network / status failure" --> SF["segment_failed()<br/>backoff, cap, give-up rule"]
     SF -- "keep going" --> L
     SF -- "give up" --> FAIL
-    SEL -- "250 ms tick" --> TK["emit Progress (bytes, speed over 3 s, connections)<br/>track time of last new byte"]
+    SEL -- "250 ms tick" --> TK["emit Progress (bytes, speed over 3 s, connections, segment map)<br/>track time of last new byte"]
     TK --> CP{"2 s since last save?"}
     CP -- yes --> SAVE["checkpoint(): fsync, then save journal<br/>emit Saved"] --> L
     CP -- no --> L
@@ -176,7 +176,7 @@ since (by absorbing a neighbour); anything short of it is a broken connection.
 | Event | When | Manager does |
 |---|---|---|
 | `Confirmed { name, total, resumable, downloaded }` | after every `prepare` | sets the title, size and resumable flag; state `downloading` |
-| `Progress { downloaded, total, speed, connections }` | every 250 ms | queues a `ProgressUpdate`, coalesced per download, sent every 250 ms |
+| `Progress { downloaded, total, speed, connections, segments }` | every 250 ms | queues a `ProgressUpdate`, coalesced per download, sent every 250 ms |
 | `Saved { downloaded }` | after each checkpoint | writes `downloaded_bytes` to the database |
 
 The database only records bytes the journal can vouch for (`Saved`), so the list after a crash

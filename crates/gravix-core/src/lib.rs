@@ -19,6 +19,8 @@
 
 #![warn(missing_docs)]
 
+mod categories;
+mod credentials;
 mod error;
 mod http;
 mod lifecycle;
@@ -35,12 +37,16 @@ mod ytdlp;
 #[cfg(test)]
 #[path = "../tests/support/server.rs"]
 mod test_server;
+#[cfg(test)]
+#[path = "../tests/support/tls.rs"]
+mod test_tls;
 
 pub use error::{CoreError, ErrorCode, Result};
 pub use manager::{Manager, read_downloads};
 pub use model::{
-    AudioFormat, CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo, FormatChoice,
-    MediaFormat, MediaInfo, MediaKind, PlaylistEntry, ProgressUpdate, Settings, ToolInfo, ToolsStatus,
+    AudioFormat, Category, CategoryFolders, CoreEvent, Download, DownloadKind, DownloadOptions,
+    DownloadState, FileInfo, FormatChoice, MediaFormat, MediaInfo, MediaKind, PlaylistEntry, ProgressUpdate,
+    ProxySetting, SegmentProgress, Settings, ToolInfo, ToolsStatus,
 };
 
 /// Event names the desktop app emits to the frontend, one per [`CoreEvent`] variant.

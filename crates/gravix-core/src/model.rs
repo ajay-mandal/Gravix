@@ -58,6 +58,89 @@ pub enum AudioFormat {
     Mp3,
 }
 
+/// What a download is, from its file's extension (XDM's categories).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum Category {
+    /// Text, office files, web pages, source code.
+    Documents,
+    /// Archives: zip, 7z, rar, tar, gz, …
+    Compressed,
+    /// Audio files.
+    Music,
+    /// Installers, disk images and programs: dmg, pkg, exe, …
+    Programs,
+    /// Video files.
+    Videos,
+    /// Anything else, or no extension.
+    Other,
+}
+
+/// A folder per category, used when `Settings::sort_by_category` is on. An
+/// unset (or blank) one is `<base>/<Category>`, and `other`'s is the base
+/// itself; the base is the download's folder (`downloadDir` when it started).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct CategoryFolders {
+    /// Default `<base>/Documents`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub documents: Option<String>,
+    /// Default `<base>/Compressed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub compressed: Option<String>,
+    /// Default `<base>/Music`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub music: Option<String>,
+    /// Default `<base>/Programs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub programs: Option<String>,
+    /// Default `<base>/Videos`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub videos: Option<String>,
+    /// Default: the base itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub other: Option<String>,
+}
+
+/// How downloads reach the network: file downloads, probes and yt-dlp alike.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+#[ts(export)]
+pub enum ProxySetting {
+    /// The proxy set in the system's network settings, if any.
+    #[default]
+    System,
+    /// Always connect directly.
+    None,
+    /// This proxy: `http://`, `https://`, `socks5://` or `socks5h://` (the proxy
+    /// resolves host names) with a host and a port, e.g. `socks5h://127.0.0.1:1080`.
+    /// A user name or password is refused until they can be kept in the Keychain.
+    Manual {
+        /// The proxy's URL.
+        url: String,
+    },
+}
+
+impl ProxySetting {
+    /// yt-dlp's `--proxy` value: absent for the system's, empty for none.
+    /// Trimmed, as the HTTP client reads it.
+    pub(crate) fn yt_dlp_value(&self) -> Option<&str> {
+        match self {
+            Self::System => None,
+            Self::None => Some(""),
+            Self::Manual { url } => Some(url.trim()),
+        }
+    }
+}
+
 /// What to download. Resolved to a concrete yt-dlp format on first start, and
 /// that resolution (`Download::resolved_format`) is reused on resume.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -113,6 +196,13 @@ pub struct DownloadOptions {
     /// and to the server's name for files (whose extension is kept).
     #[ts(optional)]
     pub filename: Option<String>,
+    /// This download's own speed limit in KiB/s (files only); 0 or absent = none.
+    #[ts(optional)]
+    pub speed_limit: Option<u64>,
+    /// Accept any TLS certificate for this download (self-signed, expired,
+    /// another site's), as after a `certificate` error. Kept with the download.
+    #[ts(optional)]
+    pub ignore_certificate_errors: Option<bool>,
 }
 
 /// One download, as stored and as shown in the UI.
@@ -144,6 +234,22 @@ pub struct Download {
     pub output_dir: String,
     /// User-chosen file name without extension, if any.
     pub filename: Option<String>,
+    /// This download's own speed limit in KiB/s, on top of the global one;
+    /// 0 = none. Files only; yt-dlp downloads are not limited.
+    #[serde(default)]
+    pub speed_limit: u64,
+    /// Accept any TLS certificate (`DownloadOptions::ignore_certificate_errors`).
+    #[serde(default)]
+    pub ignore_certificate_errors: bool,
+    /// From the file's extension; `null` until the file name is known (a file
+    /// once the server answers, media once yt-dlp finishes).
+    #[serde(default)]
+    pub category: Option<Category>,
+    /// No `outputDir` was given and the folder isn't chosen yet: it is picked
+    /// from the category once the file name is known (`outputDir` is the base
+    /// until then), then this turns false.
+    #[serde(default)]
+    pub folder_pending: bool,
     /// Final file, set when completed.
     pub file_path: Option<String>,
     /// Lifecycle state.
@@ -182,6 +288,10 @@ impl Download {
             resolved_format: None,
             output_dir: "/tmp".into(),
             filename: None,
+            speed_limit: 0,
+            ignore_certificate_errors: false,
+            category: None,
+            folder_pending: false,
             file_path: None,
             state,
             error: None,
@@ -220,6 +330,23 @@ pub struct ProgressUpdate {
     pub stream_count: u32,
     /// Files only: open connections. `null` for media.
     pub connections: Option<u32>,
+    /// Files only: the segments in file order, for the segment map. `null` for media.
+    pub segments: Option<Vec<SegmentProgress>>,
+}
+
+/// One segment of a file download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SegmentProgress {
+    /// First byte.
+    pub start: u64,
+    /// One past the last byte; `null` while the file's length is unknown.
+    pub end: Option<u64>,
+    /// Bytes on disk from `start`.
+    pub written: u64,
+    /// A connection is downloading it now.
+    pub active: bool,
 }
 
 /// Events pushed by the core. The Tauri layer re-emits each variant under its
@@ -259,6 +386,17 @@ pub struct Settings {
     /// Total download speed limit in KiB/s across all file downloads; 0 = no limit.
     /// Applies at once to running downloads. yt-dlp downloads are not limited.
     pub speed_limit: u64,
+    /// A finished download replaces a file of the same name instead of taking
+    /// a numbered name (XDM's "overwrite existing file").
+    pub overwrite_existing: bool,
+    /// The proxy for every download. A change applies from each download's next start.
+    pub proxy: ProxySetting,
+    /// Put each download without an `outputDir` of its own in its category's
+    /// folder ([`CategoryFolders`]), chosen once its file name is known. Off:
+    /// everything goes to `downloadDir` (XDM's "force single folder").
+    pub sort_by_category: bool,
+    /// The folders `sort_by_category` uses; each set one must be absolute.
+    pub category_folders: CategoryFolders,
     /// Used when `start_download` gets no format.
     pub default_format: FormatChoice,
     /// Pass the browser's cookies to yt-dlp ("chrome", "firefox", "safari", "brave", "edge"),
@@ -283,6 +421,10 @@ impl Default for Settings {
             max_concurrent: 3,
             max_segments: 8,
             speed_limit: 0,
+            overwrite_existing: false,
+            proxy: ProxySetting::System,
+            sort_by_category: false,
+            category_folders: CategoryFolders::default(),
             default_format: FormatChoice::Default,
             cookies_from_browser: None,
             yt_dlp_path: None,

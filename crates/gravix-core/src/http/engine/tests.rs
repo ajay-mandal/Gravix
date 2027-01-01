@@ -1,6 +1,7 @@
 //! The engine against the fault-injecting server (MIGRATION_PLAN §8).
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
 
 use reqwest::Url;
@@ -24,8 +25,12 @@ struct Env {
     out: PathBuf,
     store: Store,
     client: Client,
+    logins: Arc<Logins>,
     limiter: Arc<Limiter>,
-    max_segments: usize,
+    /// The download's own limit.
+    own_limiter: Arc<Limiter>,
+    max_segments: AtomicUsize,
+    overwrite: bool,
 }
 
 type Stop = oneshot::Receiver<()>;
@@ -39,9 +44,12 @@ impl Env {
             out: dir.path().join("out"),
             _dir: dir,
             store,
-            client: super::super::client().unwrap(),
+            client: super::super::client(&crate::model::ProxySetting::System, false).unwrap(),
+            logins: Arc::new(Logins::new(None)),
             limiter: Arc::new(Limiter::new(0)),
-            max_segments: 8,
+            own_limiter: Arc::new(Limiter::new(0)),
+            max_segments: AtomicUsize::new(8),
+            overwrite: false,
         }
     }
 
@@ -50,10 +58,13 @@ impl Env {
             id: ID,
             url,
             output_dir: &self.out,
+            category_folders: None,
             stem: None,
-            max_segments: self.max_segments,
+            overwrite: self.overwrite,
+            max_segments: &self.max_segments,
             client: &self.client,
-            limiter: &self.limiter,
+            logins: &self.logins,
+            limiters: [&self.limiter, &self.own_limiter],
             store: &self.store,
         }
     }
@@ -61,7 +72,7 @@ impl Env {
     /// Probe, then run to the end.
     async fn run(&self, url: &str) -> (Outcome<()>, Vec<Event>) {
         let url = Url::parse(url).unwrap();
-        let first = super::super::probe(&self.client, &url).await;
+        let first = super::super::probe(&self.client, &url, &self.logins).await;
         let mut events = Vec::new();
         let mut stop = std::future::pending::<()>();
         let out = run(&self.job(&url), first, &mut stop, &mut |e| events.push(e)).await;
@@ -72,7 +83,7 @@ impl Env {
     /// if the download ends first (the test's file is too fast).
     async fn run_until(&self, url: &str, bytes: u64) {
         let url = Url::parse(url).unwrap();
-        let first = super::super::probe(&self.client, &url).await;
+        let first = super::super::probe(&self.client, &url, &self.logins).await;
         let (tx, mut stop): (_, Stop) = oneshot::channel();
         let mut tx = Some(tx);
         let mut on_event = |e: Event| {
@@ -88,6 +99,33 @@ impl Env {
             matches!(out, Outcome::Stopped(_)),
             "expected a pause, got {out:?}"
         );
+    }
+
+    /// Probe, then run to the end, setting `maxSegments` to `to` at the first
+    /// progress report `at` accepts. Also returns the connection counts
+    /// reported after the change.
+    async fn run_changing_segments(
+        &self,
+        url: &str,
+        at: impl Fn(&Event) -> bool + Sync,
+        to: usize,
+    ) -> (Outcome<()>, Vec<u32>) {
+        let url = Url::parse(url).unwrap();
+        let first = super::super::probe(&self.client, &url, &self.logins).await;
+        let (mut changed, mut after) = (false, Vec::new());
+        let mut on_event = |e: Event| {
+            if let Event::Progress { connections, .. } = &e {
+                if changed {
+                    after.push(*connections);
+                } else if at(&e) {
+                    self.max_segments.store(to, std::sync::atomic::Ordering::Relaxed);
+                    changed = true;
+                }
+            }
+        };
+        let mut stop = std::future::pending::<()>();
+        let out = run(&self.job(&url), first, &mut stop, &mut on_event).await;
+        (out, after)
     }
 
     fn journal(&self) -> Option<Journal> {
@@ -150,7 +188,7 @@ async fn multi_connection_download_is_byte_identical() {
 #[tokio::test]
 async fn splits_reach_max_segments() {
     let mut env = Env::new().await;
-    env.max_segments = 4;
+    *env.max_segments.get_mut() = 4;
     let url = env.server.file("/f.bin", slow(4 * MIB));
 
     env.run(&url).await;
@@ -161,7 +199,7 @@ async fn splits_reach_max_segments() {
 #[tokio::test]
 async fn connections_never_exceed_max_segments() {
     let mut env = Env::new().await;
-    env.max_segments = 3;
+    *env.max_segments.get_mut() = 3;
     let url = env.server.file("/f.bin", slow(4 * MIB));
 
     let (_, events) = env.run(&url).await;
@@ -174,6 +212,92 @@ async fn connections_never_exceed_max_segments() {
         })
         .max();
     assert!(most.is_some_and(|m| m <= 3), "{most:?}");
+}
+
+/// Each progress report's bytes, connections and segment map.
+fn progress_maps(events: &[Event]) -> impl Iterator<Item = (u64, u32, &[SegmentProgress])> {
+    events.iter().filter_map(|e| match e {
+        Event::Progress {
+            downloaded,
+            connections,
+            segments,
+            ..
+        } => Some((*downloaded, *connections, segments.as_slice())),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn segment_map_covers_the_file_and_adds_up() {
+    let env = Env::new().await;
+    let len = 8 * MIB as u64;
+    let url = env.server.file("/f.bin", paced(8 * MIB));
+
+    let (_, events) = env.run(&url).await;
+
+    let maps: Vec<_> = progress_maps(&events).collect();
+    assert!(maps.iter().any(|(_, _, s)| s.len() > 1), "never split");
+    for (downloaded, connections, s) in maps {
+        let starts: Vec<u64> = s.iter().map(|x| x.start).collect();
+        let ends: Vec<u64> = s.iter().map(|x| x.end.unwrap()).collect();
+        assert!(starts[0] == 0 && ends.last() == Some(&len) && starts[1..] == ends[..ends.len() - 1]);
+        assert_eq!(s.iter().map(|x| x.written).sum::<u64>(), downloaded);
+        assert_eq!(s.iter().filter(|x| x.active).count(), connections as usize);
+    }
+}
+
+fn downloaded_at_least(bytes: usize) -> impl Fn(&Event) -> bool + Sync {
+    move |e| matches!(e, Event::Progress { downloaded, .. } if *downloaded >= bytes as u64)
+}
+
+#[tokio::test]
+async fn raised_max_segments_applies_to_a_running_download() {
+    let mut env = Env::new().await;
+    *env.max_segments.get_mut() = 1;
+    let url = env.server.file("/f.bin", paced(8 * MIB));
+
+    let (out, after) = env
+        .run_changing_segments(&url, downloaded_at_least(256 * KIB), 4)
+        .await;
+
+    assert!(after.iter().any(|&c| c > 1), "{after:?}");
+    assert!(contents(&completed(out).0) == body(8 * MIB));
+}
+
+/// Two connections, lowered to one; then the first connection drops after
+/// 1 MiB. Its retry must wait for the other segment (about 5 s at 800 KB/s)
+/// instead of reconnecting 50 ms later.
+#[tokio::test]
+async fn lowered_max_segments_starts_no_connection_and_stops_none() {
+    let mut env = Env::new().await;
+    *env.max_segments.get_mut() = 2;
+    let mut r = paced(8 * MIB);
+    r.drop_after = Some((MIB as u64, 1));
+    let url = env.server.file("/f.bin", r);
+    let busy = |e: &Event| matches!(e, Event::Progress { connections, .. } if *connections >= 2);
+
+    let (out, after) = env.run_changing_segments(&url, busy, 1).await;
+
+    // The running connections go on; the drop isn't replaced while the other runs.
+    let on_one = after.iter().filter(|&&c| c == 1).count();
+    assert!(after.first() == Some(&2) && on_one >= 8, "{after:?}");
+    assert!(after.windows(2).all(|w| w[1] <= w[0]), "{after:?}");
+    assert!(contents(&completed(out).0) == body(8 * MIB));
+}
+
+#[tokio::test]
+async fn raised_max_segments_keeps_the_servers_connection_cap() {
+    let env = Env::new().await;
+    let mut r = paced(4 * MIB);
+    r.max_conns = Some((2, 503));
+    let url = env.server.file("/cap.bin", r);
+
+    let (out, after) = env
+        .run_changing_segments(&url, downloaded_at_least(MIB), 16)
+        .await;
+
+    assert!(!after.is_empty() && after.iter().all(|&c| c <= 2), "{after:?}");
+    assert!(contents(&completed(out).0) == body(4 * MIB));
 }
 
 #[tokio::test]
@@ -216,6 +340,25 @@ async fn chunked_body_of_unknown_length_downloads() {
     let (part, _) = completed(env.run(&url).await.0);
 
     assert!(contents(&part) == body(300 * KIB));
+}
+
+#[tokio::test]
+async fn unknown_length_reports_one_segment_without_an_end() {
+    let env = Env::new().await;
+    let mut r = paced(512 * KIB);
+    r.length = false;
+    r.chunked = true;
+    r.ranges = false;
+    let url = env.server.file("/c.bin", r);
+
+    let (_, events) = env.run(&url).await;
+
+    let maps: Vec<_> = progress_maps(&events).collect();
+    assert!(!maps.is_empty());
+    assert!(
+        maps.iter()
+            .all(|(_, _, s)| s.len() == 1 && s[0].start == 0 && s[0].end.is_none())
+    );
 }
 
 #[tokio::test]
@@ -263,7 +406,7 @@ async fn burst_of_503_is_retried() {
     r.drop_after = Some((64 * KIB as u64, 1));
     let url = env.server.file("/b.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server
         .update("/b.bin", |r| r.fail_first = [503, 503, 503].into_iter().collect());
     let mut stop = std::future::pending::<()>();
@@ -277,12 +420,12 @@ async fn burst_of_503_is_retried() {
 #[tokio::test]
 async fn not_found_on_the_only_connection_fails_as_unavailable() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let mut r = Resource::new(2 * MIB);
     r.drop_after = Some((64 * KIB as u64, 1));
     let url = env.server.file("/g.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.route("/g.bin", Route::Status(404));
     let mut stop = std::future::pending::<()>();
 
@@ -298,12 +441,12 @@ async fn not_found_on_the_only_connection_fails_as_unavailable() {
 #[tokio::test]
 async fn failed_download_keeps_the_part_file_and_journal() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let mut r = Resource::new(MIB);
     r.drop_after = Some((64 * KIB as u64, 1));
     let url = env.server.file("/g.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.route("/g.bin", Route::Status(403));
     let mut stop = std::future::pending::<()>();
 
@@ -343,7 +486,7 @@ async fn pause_saves_the_journal_and_resume_continues() {
 #[tokio::test]
 async fn resume_requests_only_what_is_missing() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let url = env.server.file("/p.bin", paced(2 * MIB));
 
     env.run_until(&url, MIB as u64).await;
@@ -360,7 +503,7 @@ async fn resume_requests_only_what_is_missing() {
 #[tokio::test]
 async fn resume_sends_the_strong_etag_as_if_range() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let url = env.server.file("/p.bin", paced(2 * MIB));
 
     env.run_until(&url, MIB as u64).await;
@@ -379,7 +522,7 @@ async fn resume_sends_the_strong_etag_as_if_range() {
 #[tokio::test]
 async fn weak_etag_resumes_with_last_modified() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let mut r = paced(2 * MIB);
     r.etag = Some("W/\"weak\"".into());
     let url = env.server.file("/w.bin", r);
@@ -429,7 +572,7 @@ async fn file_changing_mid_download_starts_over_once() {
     let env = Env::new().await;
     let url = env.server.file("/m.bin", slow(4 * MIB));
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     let new_body: Vec<u8> = body(4 * MIB).into_iter().map(|b| b ^ 0x55).collect();
     env.server.update("/m.bin", |r| {
         r.body = Arc::new(new_body.clone());
@@ -501,7 +644,7 @@ async fn users_stem_keeps_the_resolved_extension() {
     let env = Env::new().await;
     let url_s = env.server.file("/a.zip", Resource::new(1000));
     let url = Url::parse(&url_s).unwrap();
-    let first = super::super::probe(&env.client, &url).await;
+    let first = super::super::probe(&env.client, &url, &env.logins).await;
     let mut job = env.job(&url);
     job.stem = Some("mine");
     let mut stop = std::future::pending::<()>();
@@ -511,16 +654,20 @@ async fn users_stem_keeps_the_resolved_extension() {
     assert_eq!(name, "mine.zip");
 }
 
+#[rstest::rstest]
+#[case::numbered(false, "a (1).zip")]
+#[case::overwrite(true, "a.zip")]
 #[tokio::test]
-async fn taken_name_gets_a_number() {
-    let env = Env::new().await;
+async fn taken_name_gets_a_number_unless_overwriting(#[case] overwrite: bool, #[case] expected: &str) {
+    let mut env = Env::new().await;
+    env.overwrite = overwrite;
     std::fs::create_dir_all(&env.out).unwrap();
     std::fs::write(env.out.join("a.zip"), b"old").unwrap();
     let url = env.server.file("/a.zip", Resource::new(1000));
 
     let (_, name) = completed(env.run(&url).await.0);
 
-    assert_eq!(name, "a (1).zip");
+    assert_eq!(name, expected);
 }
 
 #[tokio::test]
@@ -575,7 +722,7 @@ async fn connection_cap_with_403_completes() {
 #[tokio::test]
 async fn expired_signed_url_is_resolved_again(#[case] status: u16) {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let mut r = slow(MIB);
     r.require_query = Some("sig=1".into());
     r.expired_status = status;
@@ -584,7 +731,7 @@ async fn expired_signed_url_is_resolved_again(#[case] status: u16) {
     env.server
         .route("/sign", Route::Redirect(vec!["/f.bin?sig=1".into()]));
     let url = Url::parse(&env.server.url("/sign")).unwrap();
-    let first = super::super::probe(&env.client, &url).await;
+    let first = super::super::probe(&env.client, &url, &env.logins).await;
     // The signature expires: the old link now gets 403, the redirector hands out a new one.
     env.server
         .update("/f.bin", |r| r.require_query = Some("sig=2".into()));
@@ -603,7 +750,7 @@ async fn server_that_stops_honouring_ranges_completes_on_the_first_connection() 
     let env = Env::new().await;
     let url = env.server.file("/r.bin", slow(ODD));
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.update("/r.bin", |r| r.ranges = false);
     let mut stop = std::future::pending::<()>();
 
@@ -618,7 +765,7 @@ async fn shrunken_file_mid_download_starts_over() {
     let env = Env::new().await;
     let url = env.server.file("/s.bin", slow(2 * MIB));
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     // Range requests past the new end get 416.
     env.server.update("/s.bin", |r| r.body = Arc::new(body(64 * KIB)));
     let mut stop = std::future::pending::<()>();
@@ -632,12 +779,12 @@ async fn shrunken_file_mid_download_starts_over() {
 #[tokio::test]
 async fn permanent_503_fails_as_a_network_error() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let mut r = Resource::new(MIB);
     r.drop_after = Some((64 * KIB as u64, 1));
     let url = env.server.file("/u.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.route("/u.bin", Route::Status(503));
     let mut stop = std::future::pending::<()>();
 
@@ -649,7 +796,7 @@ async fn permanent_503_fails_as_a_network_error() {
 #[tokio::test]
 async fn server_that_always_closes_early_fails_instead_of_looping() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     // Close-delimited (no Content-Length): the body ends cleanly but empty,
     // which only the segment's own length check can catch.
     let mut r = Resource::new(MIB);
@@ -667,7 +814,7 @@ async fn server_that_always_closes_early_fails_instead_of_looping() {
 #[tokio::test]
 async fn server_that_always_breaks_off_mid_body_fails_after_the_failure_limit() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     // With Content-Length, a short body is a transport error, not a clean
     // end. No byte arrives, so the failures count up.
     let mut r = Resource::new(MIB);
@@ -711,7 +858,7 @@ async fn connection_cap_is_not_hammered() {
 #[tokio::test]
 async fn resume_after_the_server_drops_range_support_starts_over() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let url = env.server.file("/q.bin", paced(2 * MIB));
     env.run_until(&url, MIB as u64).await;
     env.server.update("/q.bin", |r| {
@@ -727,7 +874,7 @@ async fn resume_after_the_server_drops_range_support_starts_over() {
 #[tokio::test]
 async fn download_started_without_ranges_starts_over_when_ranges_appear() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let mut r = paced(2 * MIB);
     r.ranges = false;
     let url = env.server.file("/q.bin", r);
@@ -743,7 +890,7 @@ async fn download_started_without_ranges_starts_over_when_ranges_appear() {
 #[tokio::test]
 async fn changed_file_on_resume_is_not_requested_from_the_old_position() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let url = env.server.file("/o.bin", paced(2 * MIB));
     env.run_until(&url, MIB as u64).await;
     env.server.update("/o.bin", |r| {
@@ -789,10 +936,17 @@ async fn every_request_asks_for_identity_encoding() {
     );
 }
 
+/// The global limit and the download's own: the smaller one holds.
+#[rstest::rstest]
+#[case::global(128, 0)]
+#[case::own(0, 128)]
+#[case::own_below_global(512, 128)]
+#[case::global_below_own(128, 512)]
 #[tokio::test]
-async fn speed_limit_holds_the_rate() {
+async fn speed_limit_holds_the_rate(#[case] global_kib: u64, #[case] own_kib: u64) {
     let env = Env::new().await;
-    env.limiter.set_rate(128 * 1024);
+    env.limiter.set_rate(global_kib * 1024);
+    env.own_limiter.set_rate(own_kib * 1024);
     let url = env.server.file("/l.bin", Resource::new(384 * KIB));
     let start = Instant::now();
 
@@ -856,14 +1010,36 @@ fn shared_state(env: &Env, url: Url, table: SegmentTable, len: u64) -> (Shared, 
         table: Mutex::new(table),
         file: Arc::new(file),
         client: env.client.clone(),
+        logins: Arc::clone(&env.logins),
         original: url.clone(),
-        url: Mutex::new(url),
+        pinned: Mutex::new((url, None)),
         total: Some(len),
         etag: Some("\"v1\"".into()),
         last_modified: None,
-        limiter: Arc::clone(&env.limiter),
+        limiters: [Arc::clone(&env.limiter), Arc::clone(&env.own_limiter)],
     };
     (shared, part)
+}
+
+/// A connection batches for the stricter limit (64 KiB/s batches 8 KiB).
+#[rstest::rstest]
+#[case::none(0, 0, MAX_BATCH)]
+#[case::global(64, 0, 8 * KIB)]
+#[case::own(0, 64, 8 * KIB)]
+#[case::both(64, 128, 8 * KIB)]
+#[tokio::test]
+async fn batch_follows_the_stricter_limit(
+    #[case] global_kib: u64,
+    #[case] own_kib: u64,
+    #[case] batch: usize,
+) {
+    let env = Env::new().await;
+    env.limiter.set_rate(global_kib * 1024);
+    env.own_limiter.set_rate(own_kib * 1024);
+    let url = Url::parse(&env.server.url("/w.bin")).unwrap();
+    let (shared, _) = shared_state(&env, url, SegmentTable::new(Some(1000)), 1000);
+
+    assert_eq!(shared.batch(), batch);
 }
 
 /// What `check` made of a response, in words.
@@ -990,7 +1166,7 @@ async fn page_after_a_mid_download_mismatch_keeps_the_progress() {
     r.drop_after = Some((512 * KIB as u64, 1));
     let url = env.server.file("/p.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     let to_page = async {
         // After every segment has connected, before the first periodic save.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1027,7 +1203,7 @@ async fn run_through_outage(
     r.drop_after = Some((u64::try_from(chunks).unwrap() * 16 * KIB as u64, 1));
     let url = env.server.file(path, r.clone());
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.route(path, Route::HangUp);
     r.drop_after = None;
     r.delay = Duration::ZERO;
@@ -1047,7 +1223,7 @@ async fn run_through_outage(
 #[tokio::test]
 async fn network_outage_longer_than_the_failure_limit_is_survived() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     // 3 s of data, then 4.5 s without: past seven failures in a row (1.75 s
     // of backoff under test), and past the 6 s offline limit counted from the
     // start, but within it counted from the last byte.
@@ -1061,13 +1237,110 @@ async fn network_outage_longer_than_the_failure_limit_is_survived() {
 #[tokio::test]
 async fn network_outage_fails_after_the_offline_limit() {
     let mut env = Env::new().await;
-    env.max_segments = 1;
+    *env.max_segments.get_mut() = 1;
     let started = Instant::now();
 
     let out = run_through_outage(&env, "/o.bin", Duration::ZERO, None).await;
 
     assert_eq!(failed(out).code, ErrorCode::Network);
     assert!(started.elapsed() >= OFFLINE_LIMIT);
+    assert!(env.journal().unwrap().part_path.exists());
+}
+
+/// Pause a download at 1 MiB, then resume it while the server hangs up on
+/// every request until `back_at` (never, for `None`). `stop_at` pauses again.
+/// The server's log then holds only the resume's requests.
+async fn resume_into_outage(
+    env: &Env,
+    path: &str,
+    back_at: Option<Duration>,
+    stop_at: Option<Duration>,
+) -> Outcome<()> {
+    let r = paced(4 * MIB);
+    let url = env.server.file(path, r.clone());
+    env.run_until(&url, MIB as u64).await;
+    env.server.route(path, Route::HangUp);
+    env.server.clear_log();
+    let probe_url = Url::parse(&url).unwrap();
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
+    let restore = async {
+        if let Some(d) = back_at {
+            tokio::time::sleep(d).await;
+            env.server.route(path, Route::File(Box::new(r)));
+        }
+    };
+    let mut stop = Box::pin(async {
+        match stop_at {
+            Some(d) => tokio::time::sleep(d).await,
+            None => std::future::pending().await,
+        }
+    });
+    let job = env.job(&probe_url);
+    let mut emit = |_| {};
+    let (out, ()) = tokio::join!(run(&job, first, &mut stop, &mut emit), restore);
+    out
+}
+
+#[tokio::test]
+async fn outage_at_the_start_of_a_resume_is_waited_out() {
+    let env = Env::new().await;
+    let started = Instant::now();
+
+    let out = resume_into_outage(&env, "/w.bin", Some(Duration::from_secs(2)), None).await;
+
+    let (part, _) = completed(out);
+    assert!(contents(&part) == body(4 * MIB));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn outage_at_the_start_of_a_resume_fails_after_the_offline_limit() {
+    let env = Env::new().await;
+    let started = Instant::now();
+
+    let out = resume_into_outage(&env, "/w.bin", None, None).await;
+
+    assert_eq!(failed(out).code, ErrorCode::Network);
+    assert!(started.elapsed() >= OFFLINE_LIMIT);
+    let journal = env.journal().unwrap();
+    assert!(journal.part_path.exists() && journal.segments.iter().any(|s| s.written > 0));
+}
+
+/// The waiting probes back off: 6 s of outage under test takes about 16
+/// probes with backoff, over 100 without.
+#[tokio::test]
+async fn outage_at_the_start_of_a_resume_is_probed_with_backoff() {
+    let env = Env::new().await;
+
+    resume_into_outage(&env, "/w.bin", None, None).await;
+
+    let probes = env.server.requests("/w.bin").len();
+    assert!((10..=20).contains(&probes), "{probes} probes");
+}
+
+/// 1 s of outage: about 5 probes with backoff, 20 without.
+#[tokio::test]
+async fn first_second_of_an_outage_is_probed_with_backoff() {
+    let env = Env::new().await;
+
+    resume_into_outage(&env, "/w.bin", None, Some(Duration::from_secs(1))).await;
+
+    let probes = env.server.requests("/w.bin").len();
+    assert!((3..=8).contains(&probes), "{probes} probes");
+}
+
+#[tokio::test]
+async fn pause_while_waiting_out_an_outage_stops_at_once() {
+    let env = Env::new().await;
+    let started = Instant::now();
+
+    let out = resume_into_outage(&env, "/w.bin", None, Some(Duration::from_secs(1))).await;
+
+    assert!(
+        matches!(out, Outcome::Stopped(())),
+        "expected a pause, got {out:?}"
+    );
+    assert!(started.elapsed() < OFFLINE_LIMIT);
     assert!(env.journal().unwrap().part_path.exists());
 }
 
@@ -1087,7 +1360,7 @@ async fn unknown_length_retry_that_ends_sooner_leaves_no_stale_tail(#[case] retr
     r.drop_after = Some((512 * KIB as u64, 1));
     let url = env.server.file("/t.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server
         .update("/t.bin", |r| r.body = Arc::new(body(retry_len)));
     let mut stop = std::future::pending::<()>();
@@ -1113,7 +1386,7 @@ async fn range_of_a_changed_file_is_never_mixed_in(#[case] etag: bool) {
     }
     let url = env.server.file("/v.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     let new_body: Vec<u8> = body(2 * MIB).into_iter().map(|b| b ^ 0x5A).collect();
     env.server.update("/v.bin", |r| {
         r.body = Arc::new(new_body.clone());
@@ -1175,8 +1448,18 @@ fn speed_forgets_old_samples() {
     let mut s = Speed::default();
     let t = Instant::now();
     s.update(t, 0);
-    s.update(t + Duration::from_secs(4), 4000);
-    assert_eq!(s.update(t + Duration::from_secs(5), 5000), Some(1000.0));
+    s.update(t + Duration::from_secs(4), 0);
+    // Stalled for 4 s, then 1000 bytes in the last second: only that second counts.
+    assert_eq!(s.update(t + Duration::from_secs(5), 1000), Some(1000.0));
+}
+
+#[test]
+fn speed_keeps_a_sample_exactly_one_window_old() {
+    let mut s = Speed::default();
+    let t = Instant::now();
+    s.update(t, 0);
+    s.update(t + Duration::from_secs(1), 0);
+    assert_eq!(s.update(t + SPEED_WINDOW, 3000), Some(1000.0));
 }
 
 #[rstest::rstest]
@@ -1207,6 +1490,8 @@ fn same_file_when(
         last_modified: p_lm.map(String::from),
         content_type: None,
         disposition: None,
+        login: None,
+        logged_in: false,
     };
     assert_eq!(same_file(total, etag, lm, &p), expected);
 }
@@ -1217,4 +1502,168 @@ fn same_file_when(
 #[case("weird", "weird")]
 fn file_name_of_a_part(#[case] part: &str, #[case] expected: &str) {
     assert_eq!(file_name_of(Path::new(part)), expected);
+}
+
+#[tokio::test]
+async fn file_below_the_minimum_segment_is_not_split() {
+    let env = Env::new().await;
+    let len = usize::try_from(MIN_SEGMENT).unwrap() - KIB;
+    let url = env.server.file("/m.bin", slow(len));
+
+    let (part, _) = completed(env.run(&url).await.0);
+
+    assert!(contents(&part) == body(len));
+    assert_eq!(env.server.requests("/m.bin").len(), 1);
+}
+
+#[tokio::test]
+async fn file_of_several_minimum_segments_is_split() {
+    let env = Env::new().await;
+    let len = 4 * usize::try_from(MIN_SEGMENT).unwrap();
+    let url = env.server.file("/s.bin", slow(len));
+
+    let (part, _) = completed(env.run(&url).await.0);
+
+    assert!(contents(&part) == body(len));
+    assert!(env.server.requests("/s.bin").len() > 1);
+}
+
+/// Even when overwriting: two downloads can't share a part file.
+#[rstest::rstest]
+#[tokio::test]
+async fn part_name_in_use_gets_a_number(#[values(false, true)] overwrite: bool) {
+    let mut env = Env::new().await;
+    env.overwrite = overwrite;
+    std::fs::create_dir_all(&env.out).unwrap();
+    // Another download's part file.
+    std::fs::write(env.out.join("a.zip.part"), b"other").unwrap();
+    let url = env.server.file("/a.zip", Resource::new(1000));
+
+    let (_, name) = completed(env.run(&url).await.0);
+
+    assert_eq!(name, "a (1).zip");
+    assert_eq!(std::fs::read(env.out.join("a.zip.part")).unwrap(), b"other");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unwritable_folder_reports_the_real_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new().await;
+    std::fs::create_dir_all(&env.out).unwrap();
+    std::fs::set_permissions(&env.out, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let url = env.server.file("/a.zip", Resource::new(1000));
+
+    let out = env.run(&url).await.0;
+
+    std::fs::set_permissions(&env.out, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = failed(out);
+    assert_eq!(error.code, ErrorCode::Io);
+    assert!(!error.message.contains("no free file name"), "{}", error.message);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_with_an_unopenable_part_file_fails_instead_of_starting_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new().await;
+    let url = env.server.file("/u.bin", paced(8 * MIB));
+    env.run_until(&url, MIB as u64).await;
+    let part = env.journal().unwrap().part_path;
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let out = env.run(&url).await.0;
+
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(failed(out).code, ErrorCode::Io);
+}
+
+#[test]
+fn space_check_refuses_what_cannot_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        ensure_space(dir.path(), u64::MAX).unwrap_err().code,
+        ErrorCode::DiskFull
+    );
+}
+
+#[test]
+fn space_check_allows_what_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(ensure_space(dir.path(), 1).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn free_space_reads_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(free_space(dir.path()).is_some_and(|free| free > 0));
+    assert_eq!(free_space(&dir.path().join("missing")), None);
+}
+
+/// Only refusals (statuses) lower the connection cap, and only while other
+/// segments are still running.
+#[rstest::rstest]
+#[case::status_with_others_running(Rule::Status(true), 2, 1)]
+#[case::broken_with_others_running(Rule::Broken, 2, 8)]
+#[case::status_when_alone(Rule::Status(true), 1, 8)]
+#[tokio::test]
+async fn connection_cap_after_a_failure(
+    #[case] rule: Rule,
+    #[case] segments: usize,
+    #[case] expected: usize,
+) {
+    let env = Env::new().await;
+    let url = Url::parse("http://127.0.0.1:9/x").unwrap();
+    let mut table = SegmentTable::new(Some(MIB as u64));
+    table.plan(segments, MIN_SEGMENT, true, Instant::now());
+    let (shared, _) = shared_state(&env, url, table, MIB as u64);
+    let error = CoreError::new(ErrorCode::Network, "x");
+    let mut cap = 8;
+
+    segment_failed(&shared, 0, error, rule, false, &mut cap);
+
+    assert_eq!(cap, expected);
+}
+
+#[tokio::test]
+async fn link_resolved_again_to_a_changed_file_is_not_used() {
+    let mut env = Env::new().await;
+    *env.max_segments.get_mut() = 1;
+    let mut r = slow(MIB);
+    r.etag = Some("\"v1\"".into());
+    r.require_query = Some("sig=1".into());
+    r.drop_after = Some((100 * KIB as u64, 1));
+    env.server.file("/f.bin", r);
+    env.server
+        .route("/sign", Route::Redirect(vec!["/f.bin?sig=1".into()]));
+    let url = Url::parse(&env.server.url("/sign")).unwrap();
+    let first = super::super::probe(&env.client, &url, &env.logins).await;
+    // The new link serves another version of the file.
+    env.server.update("/f.bin", |r| {
+        r.require_query = Some("sig=2".into());
+        r.etag = Some("\"v2\"".into());
+    });
+    env.server
+        .route("/sign", Route::Redirect(vec!["/f.bin?sig=2".into()]));
+    let mut stop = std::future::pending::<()>();
+
+    let out = run(&env.job(&url), first, &mut stop, &mut |_| {}).await;
+
+    assert_eq!(failed(out).code, ErrorCode::Forbidden);
+}
+
+#[tokio::test]
+async fn link_that_expires_again_after_resolving_fails() {
+    let mut env = Env::new().await;
+    *env.max_segments.get_mut() = 1;
+    let mut r = slow(MIB);
+    r.drop_after = Some((100 * KIB as u64, 1));
+    // Refused once, resolved again, refused again.
+    r.fail_resumes = [403, 403].into();
+    let url = env.server.file("/e.bin", r);
+
+    let (out, _) = env.run(&url).await;
+
+    assert_eq!(failed(out).code, ErrorCode::Forbidden);
 }

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -18,19 +18,21 @@ use tokio::io::BufReader;
 use tokio::process::Child;
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, broadcast, oneshot, watch};
 
+use crate::categories;
+use crate::credentials::{Credentials, Logins, parse_origin};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::http::engine::{self, FileJob};
 use crate::http::{self, Limiter, Probe, Target};
 use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
-    CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo, FormatChoice, MediaInfo,
-    MediaKind, ProgressUpdate, Settings, ToolsStatus,
+    Category, CategoryFolders, CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo,
+    FormatChoice, MediaInfo, MediaKind, ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolsStatus,
 };
 use crate::process;
 use crate::progress::ProgressTracker;
 use crate::store::Store;
 use crate::tools::ToolPaths;
-use crate::url::normalize_url;
+use crate::url::normalize_link;
 use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, needs_ffmpeg};
 use crate::ytdlp::parse::{Line, classify_error, parse_line};
 use crate::ytdlp::{self, require_yt_dlp, spawn_error};
@@ -72,10 +74,18 @@ struct Inner {
     store: Store,
     settings: RwLock<Settings>,
     tools: RwLock<ToolPaths>,
-    /// HTTP/1.1 client for probes and the file engine.
-    client: reqwest::Client,
+    /// HTTP/1.1 client for probes and the file engine, through the proxy
+    /// setting; replaced when it changes.
+    client: std::sync::RwLock<reqwest::Client>,
+    /// Site logins: the Keychain's and this session's.
+    logins: Arc<Logins>,
     /// Global speed limit for file downloads.
     limiter: Arc<Limiter>,
+    /// `maxSegments`, read live by running file downloads.
+    max_segments: AtomicUsize,
+    /// Each running download's own speed limit. Its lock is held while a
+    /// download is written, so a job never saves a stale limit.
+    limits: StdMutex<HashMap<String, Arc<Limiter>>>,
     registry: Mutex<Registry>,
     events: broadcast::Sender<CoreEvent>,
     /// Latest progress per download since the last batch.
@@ -133,6 +143,19 @@ impl Manager {
     /// `Busy` when another Gravix process holds the folder; `Storage` or `Io`
     /// when the folder or database can't be opened.
     pub async fn open(data_dir: &Path) -> Result<Self> {
+        Self::open_with(data_dir, keychain()).await
+    }
+
+    /// [`Manager::open`] with another store for remembered logins (`None`:
+    /// this session only). For tests, which must never touch the Keychain.
+    ///
+    /// # Errors
+    /// As [`Manager::open`].
+    #[doc(hidden)]
+    pub async fn open_with(
+        data_dir: &Path,
+        logins: Option<Arc<keyring_core::CredentialStore>>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(data_dir)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -150,10 +173,20 @@ impl Manager {
             Err(TryLockError::Error(e)) => return Err(e.into()),
         }
         let store = Store::open(&data_dir.join(DB_FILE))?;
-        let settings = store.load_settings()?.unwrap_or_default();
+        let mut settings = store.load_settings()?.unwrap_or_default();
         let tools = ToolPaths::resolve(&settings, &data_dir.join(BIN_DIR));
-        let client = http::client()?;
+        // A stored proxy was checked when saved; should it fail anyway, the
+        // system's keeps the app usable, for yt-dlp too, until it is fixed.
+        let client = match http::client(&settings.proxy, false) {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::warn!(error = %e.message, "the proxy setting is unusable; using the system's");
+                settings.proxy = ProxySetting::System;
+                http::client(&settings.proxy, false)?
+            }
+        };
         let limiter = Arc::new(Limiter::new(settings.speed_limit.saturating_mul(1024)));
+        let max_segments = AtomicUsize::new(segments_setting(&settings));
         recover(&store).await?;
 
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
@@ -163,8 +196,11 @@ impl Manager {
             store,
             settings: RwLock::new(settings),
             tools: RwLock::new(tools),
-            client,
+            client: std::sync::RwLock::new(client),
+            logins: Arc::new(Logins::new(logins)),
             limiter,
+            max_segments,
+            limits: StdMutex::new(HashMap::new()),
             registry: Mutex::new(Registry::default()),
             events,
             pending: StdMutex::new(BTreeMap::new()),
@@ -202,39 +238,74 @@ impl Manager {
 
     /// Title, formats and (for playlists) entries of a page; name, size and
     /// resume support of a plain file (`kind: file`). Audio and video files
-    /// are described by yt-dlp, so audio-only choices stay available.
+    /// are described by yt-dlp, so audio-only choices stay available; without
+    /// yt-dlp they are described as plain files. `ignore_certificate_errors`
+    /// accepts any TLS certificate, as the download option does.
     ///
     /// # Errors
-    /// `InvalidUrl`, `ToolMissing`, `Timeout`, `UnsupportedUrl`, or the error
-    /// yt-dlp reported (`Unavailable`, `LoginRequired`, `Network`, …).
-    pub async fn fetch_metadata(&self, url: &str) -> Result<MediaInfo> {
+    /// `InvalidUrl`, `ToolMissing`, `Timeout`, `UnsupportedUrl` (also for a
+    /// page behind a site's login), `CredentialsRequired`, or the error
+    /// yt-dlp reported (`Unavailable`, `LoginRequired`, `Network`,
+    /// `Certificate`, …).
+    pub async fn fetch_metadata(&self, url: &str, ignore_certificate_errors: bool) -> Result<MediaInfo> {
         self.inner.ensure_open()?;
-        let url = normalize_url(url)?;
-        if let Ok(parsed) = Url::parse(&url)
-            && let Ok(probe) = http::probe(&self.inner.client, &parsed).await
-            && probe.target(false) == Some(Target::File)
-            && !probe.is_media()
-        {
-            return Ok(file_info(&url, &probe));
-        }
+        let url = self.inner.take_link(url).await?;
         let tools = self.inner.tools.read().await.clone();
-        let cookies = self.inner.settings.read().await.cookies_from_browser.clone();
-        ytdlp::fetch_metadata(&url, &tools, cookies.as_deref()).await
+        let client = self.inner.client(ignore_certificate_errors).await?;
+        let probe = self.inner.probe(&client, &url).await;
+        if let Ok(probe) = &probe
+            && probe.target(false) == Some(Target::File)
+            && (!probe.is_media() || tools.yt_dlp.is_none() || probe.logged_in)
+        {
+            return Ok(file_info(&url, probe));
+        }
+        if let Some(e) = login_error(&probe, probe.as_ref().ok().and_then(|p| p.target(false))) {
+            return Err(e);
+        }
+        let (cookies, proxy) = {
+            let s = self.inner.settings.read().await;
+            (s.cookies_from_browser.clone(), s.proxy.clone())
+        };
+        ytdlp::fetch_metadata(
+            &url,
+            &tools,
+            cookies.as_deref(),
+            proxy.yt_dlp_value(),
+            ignore_certificate_errors,
+        )
+        .await
     }
 
-    /// Queue a download of a page. It starts as soon as a slot is free.
+    /// Queue a download of a page or a plain file. It starts as soon as a slot is free.
     ///
     /// # Errors
     /// `InvalidUrl`; `ToolMissing` when yt-dlp (or ffmpeg, if the format needs
-    /// it) isn't installed; `InvalidSettings` for a relative output folder.
+    /// it) isn't installed and the link isn't a plain file (or
+    /// `CredentialsRequired`, when it is one behind a login); `InvalidSettings`
+    /// for a relative output folder. A user name and password in the link
+    /// become the site's login for this session and are kept out of the
+    /// download.
     pub async fn start_download(&self, url: &str, options: DownloadOptions) -> Result<Download> {
         let inner = &self.inner;
         inner.ensure_open()?;
-        let url = normalize_url(url)?;
+        let url = inner.take_link(url).await?;
         let settings = inner.settings.read().await.clone();
         let format = options.format.unwrap_or(settings.default_format);
-        check_tools(&*inner.tools.read().await, &format)?;
-        let output_dir = non_blank(options.output_dir).unwrap_or(settings.download_dir);
+        let ignore_certificate_errors = options.ignore_certificate_errors.unwrap_or(false);
+        let tools = check_tools(&*inner.tools.read().await, &format);
+        if let Err(e) = tools {
+            // A plain file goes to the engine, which needs neither tool.
+            let probe = inner
+                .probe(&inner.client(ignore_certificate_errors).await?, &url)
+                .await;
+            let target = route(&probe, &format);
+            if target != Some(Target::File) {
+                return Err(login_error(&probe, target).unwrap_or(e));
+            }
+        }
+        let chosen_dir = non_blank(options.output_dir);
+        let folder_pending = chosen_dir.is_none();
+        let output_dir = chosen_dir.unwrap_or(settings.download_dir);
         if !Path::new(&output_dir).is_absolute() {
             return Err(CoreError::new(
                 ErrorCode::InvalidSettings,
@@ -255,6 +326,10 @@ impl Manager {
             resolved_format: None,
             output_dir,
             filename: non_blank(options.filename),
+            speed_limit: options.speed_limit.unwrap_or(0),
+            ignore_certificate_errors,
+            category: None,
+            folder_pending,
             file_path: None,
             state: DownloadState::Queued,
             error: None,
@@ -369,6 +444,68 @@ impl Manager {
         self.inner.get(id)
     }
 
+    /// Set a download's own speed limit in KiB/s (0 = none), on top of the
+    /// global one. A running file download follows at once; otherwise it
+    /// applies from the next start. yt-dlp downloads are not limited.
+    ///
+    /// # Errors
+    /// `NotFound`; `Storage`.
+    pub async fn set_speed_limit(&self, id: &str, kib: u64) -> Result<Download> {
+        let inner = &self.inner;
+        // The registry first, as every other change of an idle download does
+        // (pause, resume, remove): none can interleave with this one.
+        let reg = inner.registry.lock().await;
+        let d = {
+            let limits = inner.limits();
+            if let Some(limiter) = limits.get(id) {
+                limiter.set_rate(kib.saturating_mul(1024));
+            }
+            let mut d = inner.get(id)?;
+            d.speed_limit = kib;
+            d.updated_at = now_ms();
+            inner.store.save(&d)?;
+            d
+        };
+        inner.emit_updated(&d);
+        drop(reg);
+        Ok(d)
+    }
+
+    /// Save a user name and password for a site (`origin`: any link to it):
+    /// with `remember`, in the Keychain; otherwise for this session. Sent
+    /// only to that site, and only when it asks for a Basic login.
+    ///
+    /// # Errors
+    /// `InvalidUrl` for an `origin` that isn't an http(s) link;
+    /// `InvalidSettings` for a user name with a colon, or `remember` where no
+    /// Keychain is available; `Storage` when the Keychain refuses.
+    pub async fn save_credentials(
+        &self,
+        origin: &str,
+        username: &str,
+        password: &str,
+        remember: bool,
+    ) -> Result<()> {
+        self.inner.ensure_open()?;
+        let origin = parse_origin(origin)?;
+        let login = Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+        self.inner.logins.save(&origin, login, remember).await
+    }
+
+    /// Forget a site's user name and password, in this session and in the
+    /// Keychain. Forgetting one never saved is not an error.
+    ///
+    /// # Errors
+    /// `InvalidUrl` for an `origin` that isn't an http(s) link; `Storage`
+    /// when the Keychain refuses.
+    pub async fn remove_credentials(&self, origin: &str) -> Result<()> {
+        self.inner.ensure_open()?;
+        self.inner.logins.remove(&parse_origin(origin)?).await
+    }
+
     /// Current settings.
     pub async fn settings(&self) -> Settings {
         self.inner.settings.read().await.clone()
@@ -379,7 +516,8 @@ impl Manager {
     ///
     /// # Errors
     /// `InvalidSettings` for `max_concurrent` outside 1–10, `max_segments`
-    /// outside 1–32, or a relative download folder; `Storage`.
+    /// outside 1–32, a relative download folder, or a proxy
+    /// [`http::check_proxy`] refuses; `Storage`.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings> {
         let inner = &self.inner;
         if !MAX_CONCURRENT_RANGE.contains(&settings.max_concurrent) {
@@ -400,10 +538,38 @@ impl Manager {
                 "downloadDir must be an absolute path",
             ));
         }
+        if let Some(dir) = settings
+            .category_folders
+            .set()
+            .find(|d| !Path::new(d).is_absolute())
+        {
+            return Err(CoreError::new(
+                ErrorCode::InvalidSettings,
+                format!("category folders must be absolute paths: {dir}"),
+            ));
+        }
+        // Held to the end, so racing saves leave the client on the saved proxy.
+        let mut current = inner.settings.write().await;
+        // Built before anything is saved: it also checks the proxy.
+        let client = if settings.proxy == current.proxy {
+            None
+        } else {
+            Some(http::client(&settings.proxy, false)?)
+        };
         inner.store.save_settings(&settings)?;
         *inner.tools.write().await = ToolPaths::resolve(&settings, &inner.data_dir.join(BIN_DIR));
         inner.limiter.set_rate(settings.speed_limit.saturating_mul(1024));
-        *inner.settings.write().await = settings.clone();
+        inner
+            .max_segments
+            .store(segments_setting(&settings), Ordering::Relaxed);
+        if let Some(client) = client {
+            *inner
+                .client
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+        }
+        *current = settings.clone();
+        drop(current);
         inner.kick.notify_one();
         Ok(settings)
     }
@@ -505,16 +671,70 @@ impl Inner {
     fn set_state(&self, d: &mut Download, state: DownloadState) {
         d.state = state;
         d.updated_at = now_ms();
-        if let Err(e) = self.store.save(d) {
+        if let Err(e) = self.write(d) {
             tracing::error!(id = %d.id, error = %e, "could not save download");
         }
         self.emit_updated(d);
     }
 
-    fn save_progress(&self, d: &Download) {
-        if let Err(e) = self.store.save(d) {
+    fn save_progress(&self, d: &mut Download) {
+        if let Err(e) = self.write(d) {
             tracing::warn!(id = %d.id, error = %e, "could not save progress");
         }
+    }
+
+    /// The category folders for a download whose folder is still to be
+    /// chosen, when `sortByCategory` is on; `None` keeps its folder.
+    async fn placement(&self, d: &Download) -> Option<CategoryFolders> {
+        let s = self.settings.read().await;
+        (d.folder_pending && s.sort_by_category).then(|| s.category_folders.clone())
+    }
+
+    /// The HTTP client for a download: the shared one (a cheap handle to its
+    /// pool), or, with `ignore_certificate_errors`, a new one through the same
+    /// proxy, whose connections no verified download shares.
+    async fn client(&self, ignore_certificate_errors: bool) -> Result<reqwest::Client> {
+        if ignore_certificate_errors {
+            return http::client(&self.settings.read().await.proxy, true);
+        }
+        Ok(self
+            .client
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone())
+    }
+
+    /// [`http::probe`] of a download's link, with the saved logins.
+    async fn probe(&self, client: &reqwest::Client, url: &str) -> Result<Probe> {
+        match Url::parse(url) {
+            Ok(url) => http::probe(client, &url, &self.logins).await,
+            Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
+        }
+    }
+
+    /// A pasted link, checked, with a login in it kept for this session.
+    async fn take_link(&self, input: &str) -> Result<String> {
+        let (url, login) = normalize_link(input)?;
+        if let Some((origin, login)) = login {
+            self.logins.save(&origin, login, false).await?;
+        }
+        Ok(url)
+    }
+
+    fn limits(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Limiter>>> {
+        self.limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Save a download, with the current limit when it is running (changed
+    /// by [`Manager::set_speed_limit`] since the job read it).
+    fn write(&self, d: &mut Download) -> Result<()> {
+        let limits = self.limits();
+        if let Some(limiter) = limits.get(&d.id) {
+            d.speed_limit = limiter.rate() / 1024;
+        }
+        self.store.save(d)
     }
 
     fn push_progress(&self, update: ProgressUpdate) {
@@ -587,9 +807,19 @@ impl Inner {
         mut stop: oneshot::Receiver<Stop>,
         done: watch::Sender<bool>,
     ) {
-        let finished = match self.get(&id) {
-            Ok(mut d) => {
-                let outcome = self.execute(&mut d, &mut stop).await;
+        // Read the download and register its limit under one lock, so a
+        // limit set in between isn't lost.
+        let started = {
+            let mut limits = self.limits();
+            self.get(&id).map(|d| {
+                let limit = Arc::new(Limiter::new(d.speed_limit.saturating_mul(1024)));
+                limits.insert(id.clone(), Arc::clone(&limit));
+                (d, limit)
+            })
+        };
+        let finished = match started {
+            Ok((mut d, limit)) => {
+                let outcome = self.execute(&mut d, &limit, &mut stop).await;
                 let state = self.settle(&mut d, outcome).await;
                 Some((d, state))
             }
@@ -604,6 +834,7 @@ impl Inner {
         if let Some((mut d, state)) = finished {
             self.set_state(&mut d, state);
         }
+        self.limits().remove(&id);
         reg.jobs.remove(&id);
         drop(reg);
         let _ = done.send(true);
@@ -612,7 +843,13 @@ impl Inner {
 
     /// Run one download until it finishes, fails or is stopped: probe the URL
     /// (unless an earlier run decided), then the file engine or yt-dlp.
-    async fn execute(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
+    /// `limit` is the download's own speed limit.
+    async fn execute(
+        &self,
+        d: &mut Download,
+        limit: &Arc<Limiter>,
+        stop: &mut oneshot::Receiver<Stop>,
+    ) -> Outcome {
         self.set_state(d, DownloadState::Starting);
         let kind = match d.kind {
             Some(kind) => Some(kind),
@@ -621,36 +858,42 @@ impl Inner {
             None => None,
         };
         if kind != Some(DownloadKind::Media) {
-            let probe = match Url::parse(&d.url) {
-                Ok(url) => tokio::select! {
-                    s = &mut *stop => return Outcome::Stopped(s.unwrap_or(Stop::Pause)),
-                    p = http::probe(&self.client, &url) => p,
-                },
-                Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
+            let client = match self.client(d.ignore_certificate_errors).await {
+                Ok(client) => client,
+                Err(e) => return Outcome::Failed(e),
             };
-            let audio_only = matches!(d.format, FormatChoice::AudioOnly { .. });
-            let target = probe.as_ref().ok().and_then(|p| p.target(audio_only));
+            let probe = tokio::select! {
+                s = &mut *stop => return Outcome::Stopped(s.unwrap_or(Stop::Pause)),
+                p = self.probe(&client, &d.url) => p,
+            };
+            let target = route(&probe, &d.format);
             match (kind, target) {
                 // Once a file, always the engine: a failed probe keeps the part file.
                 (Some(DownloadKind::File), _) | (None, Some(Target::File)) => {
-                    return self.execute_file(d, probe, stop).await;
+                    return self.execute_file(d, &client, probe, limit, stop).await;
                 }
-                (None, Some(Target::Page)) => {
-                    d.kind = Some(DownloadKind::Media);
-                    self.save_progress(d);
-                }
-                // No conclusive answer: yt-dlp this time, probe again next time.
                 _ => {}
             }
+            if let Some(e) = login_error(&probe, target) {
+                return Outcome::Failed(e);
+            }
+            if target == Some(Target::Page) {
+                d.kind = Some(DownloadKind::Media);
+                self.save_progress(d);
+            }
+            // Otherwise no conclusive answer: yt-dlp this time, probe again next time.
         }
         self.execute_media(d, stop).await
     }
 
-    /// Download a plain file with the segmented engine.
+    /// Download a plain file with the segmented engine, through `client`, which
+    /// made `probe`.
     async fn execute_file(
         &self,
         d: &mut Download,
+        client: &reqwest::Client,
         probe: Result<Probe>,
+        limit: &Arc<Limiter>,
         stop: &mut oneshot::Receiver<Stop>,
     ) -> Outcome {
         let url = match Url::parse(&d.url) {
@@ -661,26 +904,36 @@ impl Inner {
             d.kind = Some(DownloadKind::File);
             self.save_progress(d);
         }
-        let max_segments = self.settings.read().await.max_segments.clamp(1, 32) as usize;
         let output_dir = PathBuf::from(&d.output_dir);
         let stem = d.filename.clone();
+        let overwrite = self.settings.read().await.overwrite_existing;
+        let folders = self.placement(d).await;
         let job = FileJob {
             id: &d.id.clone(),
             url: &url,
             output_dir: &output_dir,
+            category_folders: folders.as_ref(),
             stem: stem.as_deref(),
-            max_segments,
-            client: &self.client,
-            limiter: &self.limiter,
+            overwrite,
+            max_segments: &self.max_segments,
+            client,
+            logins: &self.logins,
+            limiters: [&self.limiter, limit],
             store: &self.store,
         };
         let mut on_event = |event: engine::Event| match event {
             engine::Event::Confirmed {
                 name,
+                dir,
                 total,
                 resumable,
                 downloaded,
             } => {
+                // The part file's folder, on every run: the row follows it
+                // even if a crash came between the journal and the row.
+                d.output_dir = dir.to_string_lossy().into_owned();
+                d.folder_pending = false;
+                d.category = Some(categories::category_of(&name));
                 d.title = Some(name);
                 d.total_bytes = total;
                 d.resumable = Some(resumable);
@@ -692,10 +945,12 @@ impl Inner {
                 total,
                 speed,
                 connections,
+                segments,
             } => {
                 d.downloaded_bytes = downloaded;
                 d.total_bytes = total;
-                self.push_progress(file_progress(&d.id, downloaded, total, speed, connections));
+                let update = file_progress(&d.id, downloaded, total, speed, connections, segments);
+                self.push_progress(update);
             }
             engine::Event::Saved { downloaded } => {
                 d.downloaded_bytes = downloaded;
@@ -712,7 +967,10 @@ impl Inner {
     /// Run yt-dlp for one download until it finishes, fails or is stopped.
     async fn execute_media(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
         let tools = self.tools.read().await.clone();
-        let cookies = self.settings.read().await.cookies_from_browser.clone();
+        let (cookies, proxy) = {
+            let s = self.settings.read().await;
+            (s.cookies_from_browser.clone(), s.proxy.clone())
+        };
         if let Err(e) = check_tools(&tools, &d.format) {
             return Outcome::Failed(e);
         }
@@ -731,6 +989,8 @@ impl Inner {
                 work_dir: &work,
                 filename: d.filename.as_deref(),
                 cookies_from_browser: cookies.as_deref(),
+                proxy: proxy.yt_dlp_value(),
+                ignore_certificate_errors: d.ignore_certificate_errors,
             },
             &tools,
         );
@@ -845,9 +1105,20 @@ impl Inner {
         }
         match outcome {
             Outcome::Completed(file, name) => {
-                match move_to_destination(file, PathBuf::from(&d.output_dir), name).await {
+                let overwrite = self.settings.read().await.overwrite_existing;
+                // A file's was set when the server answered; media's is known now.
+                let category = d.category.unwrap_or_else(|| media_category(&d.format, &name));
+                let base = PathBuf::from(&d.output_dir);
+                let dest = match self.placement(d).await {
+                    Some(folders) => folders.folder(category, &base),
+                    None => base,
+                };
+                match move_to_destination(file, dest.clone(), name, overwrite).await {
                     Ok((path, size)) => {
                         self.remove_work_dir(&d.id).await;
+                        d.output_dir = dest.to_string_lossy().into_owned();
+                        d.folder_pending = false;
+                        d.category = Some(category);
                         d.file_path = Some(path.to_string_lossy().into_owned());
                         d.downloaded_bytes = size;
                         d.total_bytes = Some(size);
@@ -918,6 +1189,57 @@ async fn wait_done(mut done: watch::Receiver<bool>) {
     let _ = done.wait_for(|d| *d).await;
 }
 
+/// Where a probed link goes: the engine (`File`) or yt-dlp (`Page`); `None`
+/// when the probe says neither.
+fn route(probe: &Result<Probe>, format: &FormatChoice) -> Option<Target> {
+    let audio_only = matches!(format, FormatChoice::AudioOnly { .. });
+    probe.as_ref().ok().and_then(|p| p.target(audio_only))
+}
+
+/// Why a link behind a site's login can't go to yt-dlp, which never gets
+/// the login: none is saved (or it was refused), or the answer isn't the
+/// plain file `target` says the engine would take.
+fn login_error(probe: &Result<Probe>, target: Option<Target>) -> Option<CoreError> {
+    match probe {
+        Err(e) if e.code == ErrorCode::CredentialsRequired => Some(e.clone()),
+        Ok(p) if p.logged_in => Some(match target {
+            None => http::status_error(p.status),
+            Some(_) => CoreError::new(
+                ErrorCode::UnsupportedUrl,
+                "the link needs a login, which Gravix uses for plain files only, not pages or streams",
+            ),
+        }),
+        _ => None,
+    }
+}
+
+/// The macOS Keychain, for remembered logins; elsewhere, and should it fail
+/// to open, logins last for the session.
+fn keychain() -> Option<Arc<keyring_core::CredentialStore>> {
+    #[cfg(target_os = "macos")]
+    match apple_native_keyring_store::keychain::Store::new() {
+        Ok(store) => return Some(store),
+        Err(_) => tracing::warn!("the Keychain could not be opened; logins last for this session"),
+    }
+    None
+}
+
+/// A finished media file's category: music for an audio-only format, whose
+/// best audio may be `.webm`; otherwise from the file's extension.
+fn media_category(format: &FormatChoice, name: &str) -> Category {
+    match format {
+        FormatChoice::AudioOnly { .. } => Category::Music,
+        _ => categories::category_of(name),
+    }
+}
+
+/// `maxSegments` within its range (a stored value is not validated again).
+fn segments_setting(settings: &Settings) -> usize {
+    settings
+        .max_segments
+        .clamp(*MAX_SEGMENTS_RANGE.start(), *MAX_SEGMENTS_RANGE.end()) as usize
+}
+
 /// yt-dlp must exist, and ffmpeg too when the format merges or converts.
 fn check_tools(tools: &ToolPaths, format: &FormatChoice) -> Result<()> {
     require_yt_dlp(tools)?;
@@ -962,11 +1284,31 @@ fn find_file(dir: &Path) -> Option<PathBuf> {
 /// Move the finished file into `dest_dir` under a name nobody has: `name.ext`,
 /// else `name (1).ext`, `name (2).ext`, … The name is reserved with
 /// `create_new` before the rename, so two downloads can't pick the same one.
+/// With `overwrite`, that file then replaces any file at `name`; if it can't,
+/// it keeps its numbered name, so a failure never costs the existing file.
 /// Returns the final path and the file size.
-async fn move_to_destination(src: PathBuf, dest_dir: PathBuf, name: String) -> Result<(PathBuf, u64)> {
-    tokio::task::spawn_blocking(move || move_blocking(&src, &dest_dir, &name))
-        .await
-        .map_err(|e| CoreError::new(ErrorCode::Io, format!("moving the file failed: {e}")))?
+async fn move_to_destination(
+    src: PathBuf,
+    dest_dir: PathBuf,
+    name: String,
+    overwrite: bool,
+) -> Result<(PathBuf, u64)> {
+    tokio::task::spawn_blocking(move || {
+        let (moved, size) = move_blocking(&src, &dest_dir, &name)?;
+        let wanted = dest_dir.join(&name);
+        if !overwrite || moved == wanted {
+            return Ok((moved, size));
+        }
+        match std::fs::rename(&moved, &wanted) {
+            Ok(()) => Ok((wanted, size)),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not replace {}; kept {}", wanted.display(), moved.display());
+                Ok((moved, size))
+            }
+        }
+    })
+    .await
+    .map_err(|e| CoreError::new(ErrorCode::Io, format!("moving the file failed: {e}")))?
 }
 
 fn move_blocking(src: &Path, dest_dir: &Path, name: &str) -> Result<(PathBuf, u64)> {
@@ -1036,6 +1378,7 @@ fn file_progress(
     total: Option<u64>,
     speed: Option<f64>,
     connections: u32,
+    segments: Vec<SegmentProgress>,
 ) -> ProgressUpdate {
     let percent = total
         .filter(|t| *t > 0)
@@ -1055,6 +1398,7 @@ fn file_progress(
         stream_index: 1,
         stream_count: 1,
         connections: Some(connections),
+        segments: Some(segments),
     }
 }
 
@@ -1066,6 +1410,14 @@ fn is_cross_device(e: &std::io::Error) -> bool {
 mod tests {
     use super::*;
 
+    /// Opening the store only builds a handle; no Keychain item is read or
+    /// written.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn logins_are_remembered_in_the_keychain_on_macos() {
+        assert!(keychain().is_some());
+    }
+
     #[rstest::rstest]
     #[case::half_done(500, Some(1000), Some(50.0))]
     #[case::total_zero(0, Some(0), None)]
@@ -1076,7 +1428,10 @@ mod tests {
         #[case] total: Option<u64>,
         #[case] percent: Option<f64>,
     ) {
-        assert_eq!(file_progress("d", downloaded, total, None, 1).percent, percent);
+        assert_eq!(
+            file_progress("d", downloaded, total, None, 1, Vec::new()).percent,
+            percent
+        );
     }
 
     #[rstest::rstest]
@@ -1090,7 +1445,10 @@ mod tests {
         #[case] speed: Option<f64>,
         #[case] eta: Option<u64>,
     ) {
-        assert_eq!(file_progress("d", downloaded, total, speed, 1).eta, eta);
+        assert_eq!(
+            file_progress("d", downloaded, total, speed, 1, Vec::new()).eta,
+            eta
+        );
     }
 
     mod move_to_destination {
@@ -1111,7 +1469,9 @@ mod tests {
         async fn keeps_the_name_when_free() {
             let (_dir, src, dest) = setup();
 
-            let (path, _) = move_to_destination(src, dest.clone(), NAME.into()).await.unwrap();
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), false)
+                .await
+                .unwrap();
 
             assert_eq!(path, dest.join("Video [id].mp4"));
         }
@@ -1122,7 +1482,9 @@ mod tests {
             std::fs::create_dir_all(&dest).unwrap();
             std::fs::write(dest.join("Video [id].mp4"), b"old").unwrap();
 
-            let (path, _) = move_to_destination(src, dest.clone(), NAME.into()).await.unwrap();
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), false)
+                .await
+                .unwrap();
 
             assert_eq!(path, dest.join("Video [id] (1).mp4"));
         }
@@ -1133,7 +1495,9 @@ mod tests {
             std::fs::create_dir_all(&dest).unwrap();
             std::fs::write(dest.join("Video [id].mp4"), b"old").unwrap();
 
-            move_to_destination(src, dest.clone(), NAME.into()).await.unwrap();
+            move_to_destination(src, dest.clone(), NAME.into(), false)
+                .await
+                .unwrap();
 
             assert_eq!(std::fs::read(dest.join("Video [id].mp4")).unwrap(), b"old");
         }
@@ -1142,7 +1506,7 @@ mod tests {
         async fn reports_the_file_size() {
             let (_dir, src, dest) = setup();
 
-            let (_, size) = move_to_destination(src, dest, NAME.into()).await.unwrap();
+            let (_, size) = move_to_destination(src, dest, NAME.into(), false).await.unwrap();
 
             assert_eq!(size, 3);
         }
@@ -1151,7 +1515,7 @@ mod tests {
         async fn uses_the_given_name_not_the_sources() {
             let (_dir, src, dest) = setup();
 
-            let (path, _) = move_to_destination(src, dest.clone(), "a.zip".into())
+            let (path, _) = move_to_destination(src, dest.clone(), "a.zip".into(), false)
                 .await
                 .unwrap();
 
@@ -1159,10 +1523,54 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn overwrite_replaces_the_existing_file() {
+            let (_dir, src, dest) = setup();
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(dest.join(NAME), b"old").unwrap();
+
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), true)
+                .await
+                .unwrap();
+
+            assert_eq!(path, dest.join(NAME));
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        }
+
+        #[tokio::test]
+        async fn overwrite_keeps_a_free_name() {
+            let (_dir, src, dest) = setup();
+
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), true)
+                .await
+                .unwrap();
+
+            assert_eq!(path, dest.join(NAME));
+        }
+
+        /// A folder at the name can't be replaced by a file: the download keeps
+        /// its numbered name and the folder stays.
+        #[tokio::test]
+        async fn overwrite_that_fails_keeps_the_numbered_file() {
+            let (_dir, src, dest) = setup();
+            std::fs::create_dir_all(dest.join(NAME).join("inside")).unwrap();
+
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), true)
+                .await
+                .unwrap();
+
+            assert_eq!(path, dest.join("Video [id] (1).mp4"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert!(dest.join(NAME).join("inside").is_dir());
+        }
+
+        #[tokio::test]
         async fn removes_the_source() {
             let (_dir, src, dest) = setup();
 
-            move_to_destination(src.clone(), dest, NAME.into()).await.unwrap();
+            move_to_destination(src.clone(), dest, NAME.into(), false)
+                .await
+                .unwrap();
 
             assert!(!src.exists());
         }

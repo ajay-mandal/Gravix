@@ -12,8 +12,14 @@ type CmdResult<T> = Result<T, CoreError>;
 
 /// Title, formats and playlist entries of a page.
 #[tauri::command]
-async fn fetch_metadata(manager: State<'_, Manager>, url: String) -> CmdResult<MediaInfo> {
-    manager.fetch_metadata(&url).await
+async fn fetch_metadata(
+    manager: State<'_, Manager>,
+    url: String,
+    ignore_certificate_errors: Option<bool>,
+) -> CmdResult<MediaInfo> {
+    manager
+        .fetch_metadata(&url, ignore_certificate_errors.unwrap_or(false))
+        .await
 }
 
 /// Queue a download; progress arrives as events.
@@ -50,6 +56,13 @@ async fn retry_download(manager: State<'_, Manager>, id: String) -> CmdResult<Do
     manager.retry(&id).await
 }
 
+/// Set a download's own speed limit in KiB/s (0 = none); a running file
+/// download follows at once.
+#[tauri::command]
+async fn set_speed_limit(manager: State<'_, Manager>, id: String, speed_limit: u64) -> CmdResult<Download> {
+    manager.set_speed_limit(&id, speed_limit).await
+}
+
 /// Remove a download from the list, optionally deleting the finished file.
 #[tauri::command]
 async fn remove_download(manager: State<'_, Manager>, id: String, delete_file: bool) -> CmdResult<()> {
@@ -80,6 +93,27 @@ async fn update_settings(manager: State<'_, Manager>, settings: Settings) -> Cmd
     manager.update_settings(settings).await
 }
 
+/// Save a site's user name and password (`origin`: any link to the site);
+/// `remember` keeps it in the Keychain, otherwise it lasts for this session.
+#[tauri::command]
+async fn save_credentials(
+    manager: State<'_, Manager>,
+    origin: String,
+    username: String,
+    password: String,
+    remember: bool,
+) -> CmdResult<()> {
+    manager
+        .save_credentials(&origin, &username, &password, remember)
+        .await
+}
+
+/// Forget a site's user name and password.
+#[tauri::command]
+async fn remove_credentials(manager: State<'_, Manager>, origin: String) -> CmdResult<()> {
+    manager.remove_credentials(&origin).await
+}
+
 /// Where yt-dlp, ffmpeg and Deno were found; `refresh` searches again first.
 #[tauri::command]
 async fn tools_status(manager: State<'_, Manager>, refresh: Option<bool>) -> CmdResult<ToolsStatus> {
@@ -101,10 +135,13 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         cancel_download,
         retry_download,
         remove_download,
+        set_speed_limit,
         list_downloads,
         get_download,
         get_settings,
         update_settings,
+        save_credentials,
+        remove_credentials,
         tools_status,
     ])
 }
@@ -218,6 +255,8 @@ mod tests {
         app: tauri::App<MockRuntime>,
         webview: WebviewWindow<MockRuntime>,
         server: server::TestServer,
+        /// Stands in for the Keychain.
+        logins: Arc<keyring_core::CredentialStore>,
     }
 
     fn harness() -> Harness {
@@ -234,7 +273,10 @@ mod tests {
             )
             .unwrap();
         }
-        let manager = tauri::async_runtime::block_on(Manager::open(&data)).unwrap();
+        // Tests never touch the Keychain.
+        let logins: Arc<keyring_core::CredentialStore> = keyring_core::mock::Store::new().unwrap();
+        let manager =
+            tauri::async_runtime::block_on(Manager::open_with(&data, Some(Arc::clone(&logins)))).unwrap();
         let app = with_commands(mock_builder())
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -249,6 +291,7 @@ mod tests {
             app,
             webview,
             server,
+            logins,
         }
     }
 
@@ -372,6 +415,54 @@ mod tests {
     }
 
     #[test]
+    fn category_sorting_is_off_by_default() {
+        let h = harness();
+        let s = invoke(&h, "get_settings", json!({})).unwrap();
+
+        assert_eq!(
+            (s["sortByCategory"].clone(), s["categoryFolders"].clone()),
+            (json!(false), json!({}))
+        );
+    }
+
+    #[test]
+    fn update_settings_takes_category_folders() {
+        let h = harness();
+        let mut settings = invoke(&h, "get_settings", json!({})).unwrap();
+        settings["sortByCategory"] = json!(true);
+        settings["categoryFolders"] = json!({ "music": "/tmp/music" });
+
+        let saved = invoke(&h, "update_settings", json!({ "settings": settings })).unwrap();
+
+        assert_eq!(
+            (saved["sortByCategory"].clone(), saved["categoryFolders"].clone()),
+            (json!(true), json!({ "music": "/tmp/music" }))
+        );
+    }
+
+    #[test]
+    fn default_proxy_is_the_systems() {
+        let h = harness();
+
+        assert_eq!(
+            invoke(&h, "get_settings", json!({})).unwrap()["proxy"],
+            json!({ "mode": "system" })
+        );
+    }
+
+    #[test]
+    fn update_settings_takes_a_manual_proxy() {
+        let h = harness();
+        let mut settings = invoke(&h, "get_settings", json!({})).unwrap();
+        let proxy = json!({ "mode": "manual", "url": "socks5h://127.0.0.1:1080" });
+        settings["proxy"] = proxy.clone();
+
+        let saved = invoke(&h, "update_settings", json!({ "settings": settings })).unwrap();
+
+        assert_eq!(saved["proxy"], proxy);
+    }
+
+    #[test]
     fn update_settings_error_is_a_code_and_message_object() {
         let h = harness();
         let mut settings = invoke(&h, "get_settings", json!({})).unwrap();
@@ -385,6 +476,89 @@ mod tests {
         );
     }
 
+    /// A file that wants the Basic login me:pw.
+    fn locked_file(h: &Harness) -> String {
+        let mut r = server::Resource::new(1024);
+        r.auth = Some(server::Auth::basic("Basic bWU6cHc="));
+        h.server.file("/app.bin", r)
+    }
+
+    fn save_login(h: &Harness) -> Result<Value, Value> {
+        let args = json!({ "origin": h.server.base, "username": "me", "password": "pw", "remember": true });
+        invoke(h, "save_credentials", args)
+    }
+
+    #[test]
+    fn credentials_required_error_names_the_site() {
+        let h = harness();
+        let url = locked_file(&h);
+
+        let err = invoke(&h, "fetch_metadata", json!({ "url": url })).unwrap_err();
+
+        assert_eq!(
+            (err["code"].clone(), err["origin"].clone()),
+            (json!("credentials_required"), json!(h.server.base))
+        );
+    }
+
+    #[test]
+    fn other_errors_have_no_origin() {
+        let h = harness();
+
+        let err = invoke(&h, "fetch_metadata", json!({ "url": "ftp://x" })).unwrap_err();
+
+        assert_eq!(err.get("origin"), None);
+    }
+
+    #[test]
+    fn save_credentials_opens_a_locked_file() {
+        let h = harness();
+        let url = locked_file(&h);
+
+        let saved = save_login(&h);
+
+        assert_eq!(
+            (
+                saved,
+                invoke(&h, "fetch_metadata", json!({ "url": url })).unwrap()["kind"].clone()
+            ),
+            (Ok(Value::Null), json!("file"))
+        );
+    }
+
+    /// `remember: true` reaches the Keychain: another manager on the same
+    /// store finds the login.
+    #[test]
+    fn remembered_credentials_reach_the_keychain() {
+        let h = harness();
+        let url = locked_file(&h);
+        save_login(&h).unwrap();
+
+        let other = tauri::async_runtime::block_on(async {
+            let m = Manager::open_with(&h.dir.path().join("other"), Some(Arc::clone(&h.logins))).await?;
+            m.fetch_metadata(&url, false).await
+        });
+
+        assert_eq!(other.map(|info| info.title), Ok(Some("app.bin".into())));
+    }
+
+    #[test]
+    fn remove_credentials_forgets_the_login() {
+        let h = harness();
+        let url = locked_file(&h);
+        save_login(&h).unwrap();
+
+        let removed = invoke(&h, "remove_credentials", json!({ "origin": h.server.base }));
+
+        assert_eq!(
+            (
+                removed,
+                error_code(invoke(&h, "fetch_metadata", json!({ "url": url })))
+            ),
+            (Ok(Value::Null), json!("credentials_required"))
+        );
+    }
+
     #[test]
     fn fetch_metadata_rejects_a_non_web_link() {
         let h = harness();
@@ -392,6 +566,44 @@ mod tests {
         assert_eq!(
             error_code(invoke(&h, "fetch_metadata", json!({ "url": "ftp://x" }))),
             json!("invalid_url")
+        );
+    }
+
+    #[test]
+    fn fetch_metadata_takes_ignore_certificate_errors() {
+        let h = harness();
+        let args = json!({ "url": h.server.url("/ok"), "ignoreCertificateErrors": true });
+
+        assert_eq!(
+            invoke(&h, "fetch_metadata", args).unwrap()["title"],
+            json!("Fake Video")
+        );
+    }
+
+    #[test]
+    fn start_download_keeps_ignore_certificate_errors() {
+        let h = harness();
+        let out = h.dir.path().join("out").to_string_lossy().into_owned();
+        let options = json!({ "outputDir": out, "ignoreCertificateErrors": true });
+        let args = json!({ "url": h.server.url("/slow"), "options": options });
+
+        let d = invoke(&h, "start_download", args).unwrap();
+
+        assert_eq!(d["ignoreCertificateErrors"], json!(true));
+    }
+
+    /// A new download has no category yet and, without an `outputDir`, its
+    /// folder is still to be chosen.
+    #[test]
+    fn started_download_has_its_folder_pending() {
+        let h = harness();
+        let args = json!({ "url": h.server.url("/slow") });
+
+        let d = invoke(&h, "start_download", args).unwrap();
+
+        assert_eq!(
+            (d["category"].clone(), d["folderPending"].clone()),
+            (json!(null), json!(true))
         );
     }
 
@@ -423,6 +635,18 @@ mod tests {
 
         assert_eq!(
             error_code(invoke(&h, "get_download", json!({ "id": "x" }))),
+            json!("not_found")
+        );
+    }
+
+    #[test]
+    fn set_speed_limit_of_unknown_id_is_not_found() {
+        let h = harness();
+        let args = json!({ "id": "x", "speedLimit": 100 });
+
+        // Not an argument error: the camelCase names deserialized.
+        assert_eq!(
+            error_code(invoke(&h, "set_speed_limit", args)),
             json!("not_found")
         );
     }

@@ -17,4 +17,13 @@ outputDir?: string,
  * File name without extension. Defaults to `"<title> [<id>]"` for media,
  * and to the server's name for files (whose extension is kept).
  */
-filename?: string, };
+filename?: string, 
+/**
+ * This download's own speed limit in KiB/s (files only); 0 or absent = none.
+ */
+speedLimit?: number, 
+/**
+ * Accept any TLS certificate for this download (self-signed, expired,
+ * another site's), as after a `certificate` error. Kept with the download.
+ */
+ignoreCertificateErrors?: boolean, };

@@ -124,6 +124,7 @@ impl ProgressTracker {
             stream_index: u32::try_from(self.current + 1).unwrap_or(count).min(count),
             stream_count: count,
             connections: None,
+            segments: None,
         }
     }
 }
@@ -297,5 +298,14 @@ mod tests {
         t.update(&finished("18", Some(10.0)));
 
         assert_eq!(t.snapshot("x", DownloadState::Processing).speed, None);
+    }
+
+    #[test]
+    fn media_progress_has_no_segments() {
+        let t = two_streams();
+
+        let p = t.snapshot("x", DownloadState::Downloading);
+
+        assert_eq!((p.connections, p.segments), (None, None));
     }
 }

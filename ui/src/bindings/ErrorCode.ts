@@ -4,4 +4,4 @@
  * Stable, machine-readable error category. The frontend switches on this;
  * `CoreError::message` is for humans.
  */
-export type ErrorCode = "invalid_url" | "unsupported_url" | "unavailable" | "login_required" | "live_stream" | "playlist_not_supported" | "network" | "forbidden" | "format_unavailable" | "disk_full" | "tool_missing" | "not_found" | "invalid_state" | "invalid_settings" | "timeout" | "storage" | "io" | "busy" | "unknown";
+export type ErrorCode = "invalid_url" | "unsupported_url" | "unavailable" | "login_required" | "live_stream" | "playlist_not_supported" | "network" | "certificate" | "credentials_required" | "forbidden" | "format_unavailable" | "disk_full" | "tool_missing" | "not_found" | "invalid_state" | "invalid_settings" | "timeout" | "storage" | "io" | "busy" | "unknown";

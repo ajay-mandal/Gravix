@@ -52,6 +52,9 @@ pub struct Resource {
     pub delay: Duration,
     /// Answer these statuses (in order) before serving normally.
     pub fail_first: VecDeque<u16>,
+    /// Answer these statuses (in order) to requests that resume from a byte
+    /// offset; probes (`bytes=0-`) are served normally.
+    pub fail_resumes: VecDeque<u16>,
     /// At most this many bodies in flight; extra requests get the status.
     pub max_conns: Option<(usize, u16)>,
     /// Only serve requests whose query is exactly this; others get
@@ -64,6 +67,27 @@ pub struct Resource {
     pub ignore_if_range: bool,
     /// Sent as `Content-Encoding`; the body is served as is.
     pub content_encoding: Option<String>,
+    /// Ask for a Basic login: requests without it get a 401.
+    pub auth: Option<Auth>,
+}
+
+/// The Basic login a resource asks for.
+#[derive(Debug, Clone)]
+pub struct Auth {
+    /// The `Authorization` value that gets in, e.g. `Basic bWU6cHc=` (me:pw).
+    pub expected: String,
+    /// The 401's `WWW-Authenticate` headers, one per entry.
+    pub challenges: Vec<String>,
+}
+
+impl Auth {
+    /// `expected`, challenged with `Basic realm="files"`.
+    pub fn basic(expected: &str) -> Self {
+        Self {
+            expected: expected.into(),
+            challenges: vec![r#"Basic realm="files""#.into()],
+        }
+    }
 }
 
 /// How a broken server misreports a range.
@@ -89,12 +113,14 @@ impl Resource {
             drop_after: None,
             delay: Duration::ZERO,
             fail_first: VecDeque::new(),
+            fail_resumes: VecDeque::new(),
             max_conns: None,
             require_query: None,
             expired_status: 403,
             bad_range: None,
             ignore_if_range: false,
             content_encoding: None,
+            auth: None,
         }
     }
 }
@@ -104,6 +130,9 @@ pub enum Route {
     File(Box<Resource>),
     /// 302 to each target in turn (paths on this server, with query).
     Redirect(Vec<String>),
+    /// 302 to the target for the right login; otherwise 401 with its
+    /// challenges.
+    LockedRedirect(Auth, String),
     Html,
     Status(u16),
     /// Close the connection without answering (as when the network drops).
@@ -118,6 +147,10 @@ pub struct Logged {
     pub range: Option<String>,
     pub if_range: Option<String>,
     pub accept_encoding: Option<String>,
+    /// Reached as a proxy: `http://<host>` for an HTTP proxy request,
+    /// `socks5://<host>:<port>` for a SOCKS5 connection.
+    pub via: Option<String>,
+    pub authorization: Option<String>,
 }
 
 #[derive(Default)]
@@ -198,9 +231,46 @@ struct Request {
     path: String,
     query: Option<String>,
     headers: HashMap<String, String>,
+    via: Option<String>,
+}
+
+/// A SOCKS5 greeting and CONNECT (no authentication): answer as if connected,
+/// then serve the tunnelled HTTP request ourselves. Returns `socks5://host:port`.
+async fn socks5_handshake(sock: &mut TcpStream) -> Option<String> {
+    let mut head = [0u8; 2];
+    sock.read_exact(&mut head).await.ok()?;
+    let mut methods = vec![0u8; usize::from(head[1])];
+    sock.read_exact(&mut methods).await.ok()?;
+    sock.write_all(&[5, 0]).await.ok()?;
+    let mut req = [0u8; 4];
+    sock.read_exact(&mut req).await.ok()?;
+    let host = match req[3] {
+        1 => {
+            let mut ip = [0u8; 4];
+            sock.read_exact(&mut ip).await.ok()?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            sock.read_exact(&mut len).await.ok()?;
+            let mut name = vec![0u8; usize::from(len[0])];
+            sock.read_exact(&mut name).await.ok()?;
+            String::from_utf8(name).ok()?
+        }
+        _ => return None,
+    };
+    let mut port = [0u8; 2];
+    sock.read_exact(&mut port).await.ok()?;
+    sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
+    Some(format!("socks5://{host}:{}", u16::from_be_bytes(port)))
 }
 
 async fn read_request(sock: &mut TcpStream) -> Option<Request> {
+    let mut first = [0u8; 1];
+    let mut via = None;
+    if sock.peek(&mut first).await.ok()? == 1 && first[0] == 5 {
+        via = Some(socks5_handshake(sock).await?);
+    }
     let mut buf = Vec::new();
     let mut byte = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -212,7 +282,13 @@ async fn read_request(sock: &mut TcpStream) -> Option<Request> {
     }
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.split("\r\n");
-    let target = lines.next()?.split(' ').nth(1)?.to_string();
+    let mut target = lines.next()?.split(' ').nth(1)?.to_string();
+    // An HTTP proxy request names the whole URL: serve its path.
+    if let Some(rest) = target.strip_prefix("http://") {
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        via = Some(format!("http://{host}"));
+        target = if path.is_empty() { "/".into() } else { path.into() };
+    }
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), Some(q.to_string())),
         None => (target, None),
@@ -221,7 +297,12 @@ async fn read_request(sock: &mut TcpStream) -> Option<Request> {
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
-    Some(Request { path, query, headers })
+    Some(Request {
+        path,
+        query,
+        headers,
+        via,
+    })
 }
 
 async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<AtomicUsize>) {
@@ -236,6 +317,8 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
             range: req.headers.get("range").cloned(),
             if_range: req.headers.get("if-range").cloned(),
             accept_encoding: req.headers.get("accept-encoding").cloned(),
+            via: req.via.clone(),
+            authorization: req.headers.get("authorization").cloned(),
         });
         let route = st.routes.get(&req.path).cloned().unwrap_or(Route::Html);
         match route {
@@ -248,8 +331,22 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
                 *turn += 1;
                 Step::Redirect(target)
             }
+            Route::LockedRedirect(auth, target) => {
+                if req.headers.get("authorization") == Some(&auth.expected) {
+                    Step::Redirect(target)
+                } else {
+                    Step::Challenge(auth)
+                }
+            }
             Route::File(mut r) => {
-                let status = r.fail_first.pop_front();
+                let resumes = req
+                    .headers
+                    .get("range")
+                    .is_some_and(|h| !h.starts_with("bytes=0-"));
+                let status = r
+                    .fail_first
+                    .pop_front()
+                    .or_else(|| if resumes { r.fail_resumes.pop_front() } else { None });
                 let drop = match r.drop_after {
                     Some((at, n)) if n > 0 => {
                         r.drop_after = Some((at, n - 1));
@@ -278,6 +375,7 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
             )
             .await
         }
+        Step::Challenge(auth) => challenge(&mut sock, &auth).await,
         Step::Status(code) => write_head(&mut sock, code, &[("Content-Length", "0".into())]).await,
         Step::Html => {
             let page = b"<!doctype html><html><body>page</body></html>";
@@ -298,10 +396,22 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
 
 enum Step {
     Redirect(String),
+    Challenge(Auth),
     Status(u16),
     Html,
     File(Box<Resource>, Option<u64>),
     HangUp,
+}
+
+/// 401 with the login's challenges.
+async fn challenge(sock: &mut TcpStream, auth: &Auth) -> std::io::Result<()> {
+    let mut head: Vec<(&str, String)> = auth
+        .challenges
+        .iter()
+        .map(|c| ("WWW-Authenticate", c.clone()))
+        .collect();
+    head.push(("Content-Length", "0".into()));
+    write_head(sock, 401, &head).await
 }
 
 /// Parse `bytes=a-b` / `bytes=a-` against a length.
@@ -323,6 +433,11 @@ async fn serve_file(
     drop: Option<u64>,
     in_flight: &AtomicUsize,
 ) -> std::io::Result<()> {
+    if let Some(auth) = &r.auth
+        && req.headers.get("authorization") != Some(&auth.expected)
+    {
+        return challenge(sock, auth).await;
+    }
     if let Some(q) = &r.require_query
         && req.query.as_ref() != Some(q)
     {

@@ -12,15 +12,19 @@
 use std::assert_matches;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gravix_core::{
     CoreError, CoreEvent, Download, DownloadOptions, DownloadState, ErrorCode, Manager, MediaKind, Settings,
 };
+use keyring_core::CredentialStore;
 use tokio::sync::broadcast::Receiver;
 
 #[path = "support/server.rs"]
 mod server;
+#[path = "support/tls.rs"]
+mod tls;
 
 use server::{Resource, TestServer};
 
@@ -34,6 +38,9 @@ struct Env {
     manager: Manager,
     events: Receiver<CoreEvent>,
     server: TestServer,
+    /// Stands in for the Keychain, which tests never touch; kept across
+    /// `reopen`.
+    logins: Arc<CredentialStore>,
 }
 
 fn install(bin: &Path, name: &str, source: Option<&str>) {
@@ -53,7 +60,10 @@ async fn env_with(settings: impl FnOnce(Settings) -> Settings) -> Env {
     std::fs::create_dir_all(&bin).unwrap();
     install(&bin, "yt-dlp", Some(FAKE));
     install(&bin, "ffmpeg", None);
-    let manager = Manager::open(&data).await.unwrap();
+    let logins: Arc<CredentialStore> = keyring_core::mock::Store::new().unwrap();
+    let manager = Manager::open_with(&data, Some(Arc::clone(&logins)))
+        .await
+        .unwrap();
     let defaults = Settings {
         download_dir: out.to_string_lossy().into_owned(),
         ..manager.settings().await
@@ -67,6 +77,7 @@ async fn env_with(settings: impl FnOnce(Settings) -> Settings) -> Env {
         manager,
         events,
         server: TestServer::start().await,
+        logins,
     }
 }
 
@@ -199,6 +210,40 @@ mod downloading {
         env.wait_for(&second.id, DownloadState::Completed).await;
 
         assert!(Path::new(&first.file_path.unwrap()).exists());
+    }
+
+    /// The stored row follows a running download (every 2 s), so a crash
+    /// keeps its progress.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_media_download_saves_its_progress() {
+        let mut env = env().await;
+        let d = env.start("trickle").await;
+        env.wait_for(&d.id, DownloadState::Downloading).await;
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        assert!(env.manager.get(&d.id).await.unwrap().downloaded_bytes > 0);
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn same_video_twice_with_overwrite_replaces_the_first() {
+        let mut env = env_with(|s| Settings {
+            overwrite_existing: true,
+            ..s
+        })
+        .await;
+        let first = env.start("ok").await;
+        env.wait_for(&first.id, DownloadState::Completed).await;
+        let second = env.start("ok").await;
+
+        let done = env.wait_for(&second.id, DownloadState::Completed).await;
+
+        let files = std::fs::read_dir(&env.out).unwrap().count();
+        assert_eq!(
+            (done.file_path.map(PathBuf::from), files),
+            (Some(env.out.join("Fake Video [ok].mp4")), 1)
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -609,7 +654,7 @@ mod metadata {
     async fn video_lists_its_formats() {
         let env = env().await;
 
-        let info = env.manager.fetch_metadata(&env.url("ok")).await.unwrap();
+        let info = env.manager.fetch_metadata(&env.url("ok"), false).await.unwrap();
 
         assert_eq!(info.formats.len(), 2);
     }
@@ -618,7 +663,11 @@ mod metadata {
     async fn one_entry_playlist_is_unwrapped_to_the_video() {
         let env = env().await;
 
-        let info = env.manager.fetch_metadata(&env.url("playlist1")).await.unwrap();
+        let info = env
+            .manager
+            .fetch_metadata(&env.url("playlist1"), false)
+            .await
+            .unwrap();
 
         assert_eq!((info.kind, info.formats.len()), (MediaKind::Video, 2));
     }
@@ -627,7 +676,11 @@ mod metadata {
     async fn two_entry_playlist_lists_its_entries() {
         let env = env().await;
 
-        let info = env.manager.fetch_metadata(&env.url("playlist2")).await.unwrap();
+        let info = env
+            .manager
+            .fetch_metadata(&env.url("playlist2"), false)
+            .await
+            .unwrap();
 
         assert_eq!((info.kind, info.entries.len()), (MediaKind::Playlist, 2));
     }
@@ -637,7 +690,7 @@ mod metadata {
         let env = env().await;
 
         assert_eq!(
-            code(env.manager.fetch_metadata(&env.url("zip")).await),
+            code(env.manager.fetch_metadata(&env.url("zip"), false).await),
             ErrorCode::UnsupportedUrl
         );
     }
@@ -647,7 +700,7 @@ mod metadata {
         let env = env().await;
 
         assert_eq!(
-            code(env.manager.fetch_metadata(&env.url("private")).await),
+            code(env.manager.fetch_metadata(&env.url("private"), false).await),
             ErrorCode::Unavailable
         );
     }
@@ -666,8 +719,6 @@ mod metadata {
 }
 
 mod files {
-    use std::sync::Arc;
-
     use gravix_core::{AudioFormat, DownloadKind, FormatChoice};
     use server::{Route, body};
 
@@ -693,6 +744,44 @@ mod files {
     }
 
     impl Env {
+        /// Shut the manager down and open the same data folder again. The
+        /// background tasks may hold the folder for up to one more tick.
+        async fn reopen(self) -> Env {
+            let Env {
+                _dir,
+                data,
+                out,
+                manager,
+                events,
+                server,
+                logins,
+            } = self;
+            manager.shutdown().await;
+            drop((manager, events));
+            let manager = tokio::time::timeout(WAIT, async {
+                loop {
+                    match Manager::open_with(&data, Some(Arc::clone(&logins))).await {
+                        Err(e) if e.code == ErrorCode::Busy => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        other => return other.unwrap(),
+                    }
+                }
+            })
+            .await
+            .expect("the data folder stayed busy");
+            let events = manager.subscribe();
+            Env {
+                _dir,
+                data,
+                out,
+                manager,
+                events,
+                server,
+                logins,
+            }
+        }
+
         async fn start_url(&self, url: &str) -> Download {
             self.manager
                 .start_download(url, DownloadOptions::default())
@@ -702,13 +791,20 @@ mod files {
 
         /// Wait for a progress row for `id` with at least `bytes` downloaded.
         async fn wait_for_bytes(&mut self, id: &str, bytes: u64) -> gravix_core::ProgressUpdate {
+            self.wait_for_progress(id, |u| u.downloaded_bytes >= bytes).await
+        }
+
+        /// Wait for a progress row for `id` that `ok` accepts.
+        async fn wait_for_progress(
+            &mut self,
+            id: &str,
+            ok: impl Fn(&gravix_core::ProgressUpdate) -> bool,
+        ) -> gravix_core::ProgressUpdate {
             let events = &mut self.events;
             tokio::time::timeout(WAIT, async {
                 loop {
                     if let Ok(CoreEvent::Progress { updates }) = events.recv().await
-                        && let Some(u) = updates
-                            .into_iter()
-                            .find(|u| u.id == id && u.downloaded_bytes >= bytes)
+                        && let Some(u) = updates.into_iter().find(|u| u.id == id && ok(u))
                     {
                         return u;
                     }
@@ -717,6 +813,218 @@ mod files {
             .await
             .expect("no progress")
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_link_with_overwrite_replaces_an_existing_file() {
+        let mut env = env_with(|s| Settings {
+            overwrite_existing: true,
+            ..s
+        })
+        .await;
+        std::fs::create_dir_all(&env.out).unwrap();
+        std::fs::write(env.out.join("app.dmg"), b"old").unwrap();
+        let url = env.server.file("/files/app.dmg", Resource::new(MIB));
+        let d = env.start_url(&url).await;
+
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        let files = std::fs::read_dir(&env.out).unwrap().count();
+        assert_eq!(
+            (done.file_path.map(PathBuf::from), files),
+            (Some(env.out.join("app.dmg")), 1)
+        );
+        assert!(std::fs::read(env.out.join("app.dmg")).unwrap() == body(MIB));
+    }
+
+    /// The stored row follows a running download (every 2 s), so a crash
+    /// keeps its progress.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_file_download_saves_its_progress() {
+        let mut env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 1).await;
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        assert!(env.manager.get(&d.id).await.unwrap().downloaded_bytes > 0);
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_option_holds_the_rate() {
+        let mut env = env().await;
+        let url = env.server.file("/l.bin", Resource::new(384 * 1024));
+        let start = std::time::Instant::now();
+        let options = DownloadOptions {
+            speed_limit: Some(128),
+            ..Default::default()
+        };
+        let d = env.manager.start_download(&url, options).await.unwrap();
+
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        // A full 128 KiB bucket, then 256 KiB at 128 KiB/s: about 2 s.
+        assert_eq!(done.speed_limit, 128);
+        assert!(
+            start.elapsed() >= Duration::from_millis(1800),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// The limit changed while the download runs slows it at once, and the
+    /// job's own saves keep the new value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_changed_mid_download_applies_and_is_kept() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 256 * 1024).await;
+
+        let set = env.manager.set_speed_limit(&d.id, 64).await.unwrap();
+        let announced = env.wait_for(&d.id, DownloadState::Downloading).await;
+        // Past the bucket and the batches already in flight.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let from = env.manager.get(&d.id).await.unwrap().downloaded_bytes;
+        let before = env.wait_for_bytes(&d.id, from).await.downloaded_bytes;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after = env.wait_for_bytes(&d.id, before).await.downloaded_bytes;
+        let paused = env.manager.pause(&d.id).await.unwrap();
+
+        // About 128 KiB in 2 s at 64 KiB/s; unlimited it would be megabytes.
+        assert!(after - before < 512 * 1024, "{} bytes", after - before);
+        assert_eq!(
+            (set.speed_limit, announced.speed_limit, paused.speed_limit),
+            (64, 64, 64)
+        );
+        assert_eq!(env.manager.get(&d.id).await.unwrap().speed_limit, 64);
+    }
+
+    /// Clearing a limit wakes the connections waiting at the old rate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_cleared_mid_download_applies_at_once() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 256 * 1024).await;
+        env.manager.set_speed_limit(&d.id, 8).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        env.manager.set_speed_limit(&d.id, 0).await.unwrap();
+
+        // At 8 KiB/s the rest would take many minutes.
+        let done = tokio::time::timeout(
+            Duration::from_secs(3),
+            env.wait_for(&d.id, DownloadState::Completed),
+        )
+        .await;
+        assert!(done.is_ok(), "still limited");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_of_an_idle_download_is_kept_for_its_next_start() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 1).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.set_speed_limit(&d.id, 32).await.unwrap();
+        let resumed = env.manager.resume(&d.id).await.unwrap();
+
+        assert_eq!(resumed.speed_limit, 32);
+        let running = env.wait_for(&d.id, DownloadState::Downloading).await;
+        assert_eq!(running.speed_limit, 32);
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    /// `set_speed_limit` racing `remove` (parallel tasks) never brings the
+    /// removed download back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn speed_limit_racing_remove_never_restores_the_download() {
+        let env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        // Holds the only slot, so the downloads below stay queued.
+        env.start("hang").await;
+        let mut restored = 0;
+        for _ in 0..300 {
+            let d = env.start("hang").await;
+            let (a, b) = (env.manager.clone(), env.manager.clone());
+            let (id_a, id_b) = (d.id.clone(), d.id.clone());
+            let set = tokio::spawn(async move { a.set_speed_limit(&id_a, 64).await });
+            let remove = tokio::spawn(async move { b.remove(&id_b, false).await });
+            let _ = set.await.unwrap();
+            remove.await.unwrap().unwrap();
+            if env.manager.get(&d.id).await.is_ok() {
+                restored += 1;
+            }
+        }
+        assert_eq!(restored, 0);
+    }
+
+    /// `set_speed_limit` racing `resume` (parallel tasks) is never lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn speed_limit_racing_resume_is_kept() {
+        let env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        // Holds the only slot, so the download below stays queued when resumed.
+        env.start("hang").await;
+        let d = env.start("hang").await;
+        let mut lost = 0;
+        for limit in 1..=300 {
+            env.manager.pause(&d.id).await.unwrap();
+            let (a, b) = (env.manager.clone(), env.manager.clone());
+            let (id_a, id_b) = (d.id.clone(), d.id.clone());
+            let set = tokio::spawn(async move { a.set_speed_limit(&id_a, limit).await });
+            let resume = tokio::spawn(async move { b.resume(&id_b).await });
+            set.await.unwrap().unwrap();
+            resume.await.unwrap().unwrap();
+            if env.manager.get(&d.id).await.unwrap().speed_limit != limit {
+                lost += 1;
+            }
+        }
+        assert_eq!(lost, 0);
+    }
+
+    /// `set_speed_limit` racing a job's start (parallel tasks) is never lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn speed_limit_racing_a_start_is_kept() {
+        let env = env().await;
+        let d = env.start("hang").await;
+        let mut lost = 0;
+        for limit in 1..=100 {
+            env.manager.pause(&d.id).await.unwrap();
+            let (a, b) = (env.manager.clone(), env.manager.clone());
+            let (id_a, id_b) = (d.id.clone(), d.id.clone());
+            let set = tokio::spawn(async move { a.set_speed_limit(&id_a, limit).await });
+            let resume = tokio::spawn(async move { b.resume(&id_b).await });
+            set.await.unwrap().unwrap();
+            resume.await.unwrap().unwrap();
+            // Stopping the job saves it one last time, with its limit.
+            if env.manager.pause(&d.id).await.unwrap().speed_limit != limit {
+                lost += 1;
+            }
+            env.manager.resume(&d.id).await.unwrap();
+        }
+        assert_eq!(lost, 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_of_an_unknown_download_is_not_found() {
+        let env = env().await;
+
+        assert_eq!(
+            code(env.manager.set_speed_limit("nope", 1).await),
+            ErrorCode::NotFound
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -767,6 +1075,72 @@ mod files {
         let d = env.start_url(&url).await;
 
         env.wait_for(&d.id, DownloadState::Completed).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_link_starts_without_yt_dlp() {
+        let mut env = env_with(|s| Settings {
+            yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+            ..s
+        })
+        .await;
+        let url = env.server.file("/files/app.dmg", Resource::new(MIB));
+        let d = env.start_url(&url).await;
+
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert!(std::fs::read(env.out.join("app.dmg")).unwrap() == body(MIB));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_link_starts_without_ffmpeg() {
+        let mut env = env_with(|s| Settings {
+            ffmpeg_path: Some("/nonexistent/ffmpeg".into()),
+            ..s
+        })
+        .await;
+        let url = env.server.file("/files/app.dmg", Resource::new(MIB));
+        let d = env.start_url(&url).await;
+
+        env.wait_for(&d.id, DownloadState::Completed).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_link_without_yt_dlp_is_refused() {
+        let env = env_with(|s| Settings {
+            yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+            ..s
+        })
+        .await;
+
+        let result = env
+            .manager
+            .start_download(&env.url("ok"), DownloadOptions::default())
+            .await;
+
+        assert_eq!(code(result), ErrorCode::ToolMissing);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn audio_file_as_audio_only_without_yt_dlp_is_refused() {
+        let env = env_with(|s| Settings {
+            yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+            ..s
+        })
+        .await;
+        let mut r = Resource::new(MIB);
+        r.content_type = "audio/mpeg".into();
+        let url = env.server.file("/files/song.mp3", r);
+        let opts = DownloadOptions {
+            format: Some(FormatChoice::AudioOnly {
+                format: AudioFormat::Best,
+            }),
+            ..DownloadOptions::default()
+        };
+
+        let result = env.manager.start_download(&url, opts).await;
+
+        assert_eq!(code(result), ErrorCode::ToolMissing);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -863,6 +1237,58 @@ mod files {
         let p = env.wait_for_bytes(&d.id, 1).await;
 
         assert!(p.connections.is_some_and(|c| c >= 1));
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn progress_reports_the_segment_map() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+
+        let p = env
+            .wait_for_progress(&d.id, |u| u.segments.as_ref().is_some_and(|s| s.len() > 1))
+            .await;
+
+        let written: u64 = p.segments.unwrap().iter().map(|s| s.written).sum();
+        assert_eq!(written, p.downloaded_bytes);
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_max_segments_applies_after_a_restart() {
+        let env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+        let mut env = env.reopen().await;
+        let url = env.server.file("/big.bin", paced(2 * MIB));
+        let d = env.start_url(&url).await;
+
+        let busy = env
+            .wait_for_progress(&d.id, |u| {
+                u.connections.is_some_and(|c| c > 1) || u.downloaded_bytes >= MIB as u64
+            })
+            .await;
+
+        assert_eq!(busy.connections, Some(1));
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn raised_max_segments_applies_to_a_running_download() {
+        let mut env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        let before = env.wait_for_bytes(&d.id, 256 * 1024).await;
+        let s = env.manager.settings().await;
+
+        env.manager
+            .update_settings(Settings { max_segments: 4, ..s })
+            .await
+            .unwrap();
+
+        let after = env
+            .wait_for_progress(&d.id, |u| u.connections.is_some_and(|c| c > 1))
+            .await;
+        assert_eq!((before.connections, after.connections.is_some()), (Some(1), true));
         env.manager.cancel(&d.id).await.unwrap();
     }
 
@@ -996,7 +1422,7 @@ mod files {
         let env = env().await;
         let url = env.server.file("/files/app.dmg", Resource::new(1234));
 
-        let info = env.manager.fetch_metadata(&url).await.unwrap();
+        let info = env.manager.fetch_metadata(&url, false).await.unwrap();
 
         assert_eq!(info.kind, MediaKind::File);
         let file = info.file.unwrap();
@@ -1013,9 +1439,31 @@ mod files {
         r.content_type = "video/mp4".into();
         env.server.file("/ok", r);
 
-        let info = env.manager.fetch_metadata(&env.url("ok")).await.unwrap();
+        let info = env.manager.fetch_metadata(&env.url("ok"), false).await.unwrap();
 
         assert_eq!(info.kind, MediaKind::Video);
+    }
+
+    #[rstest::rstest]
+    #[case::video("video/mp4", "/clip.mp4")]
+    #[case::audio("audio/mpeg", "/song.mp3")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_metadata_of_a_media_file_without_yt_dlp_describes_a_file(
+        #[case] mime: &str,
+        #[case] path: &str,
+    ) {
+        let env = env_with(|s| Settings {
+            yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+            ..s
+        })
+        .await;
+        let mut r = Resource::new(1000);
+        r.content_type = mime.into();
+        let url = env.server.file(path, r);
+
+        let info = env.manager.fetch_metadata(&url, false).await.unwrap();
+
+        assert_eq!(info.kind, MediaKind::File);
     }
 
     #[rstest::rstest]
@@ -1047,5 +1495,1385 @@ mod files {
         };
 
         assert!(env.manager.update_settings(s).await.is_ok());
+    }
+
+    mod proxy {
+        use gravix_core::ProxySetting;
+
+        use super::*;
+
+        fn manual(url: &str) -> ProxySetting {
+            ProxySetting::Manual { url: url.into() }
+        }
+
+        impl Env {
+            /// The test server's `host:port`.
+            fn server_addr(&self) -> &str {
+                self.server.base.trim_start_matches("http://")
+            }
+
+            async fn set_proxy(&self, proxy: ProxySetting) {
+                let s = Settings {
+                    proxy,
+                    ..self.manager.settings().await
+                };
+                self.manager.update_settings(s).await.unwrap();
+            }
+
+            /// How each request for `path` reached the server.
+            fn vias(&self, path: &str) -> Vec<Option<String>> {
+                self.server.requests(path).into_iter().map(|l| l.via).collect()
+            }
+
+            /// Download `url` (served as `/app.bin`) and return how it was reached.
+            async fn download_app(&mut self, url: &str) -> Vec<Option<String>> {
+                self.server.file("/app.bin", Resource::new(MIB));
+                let d = self.start_url(url).await;
+                self.wait_for(&d.id, DownloadState::Completed).await;
+                let mut vias = self.vias("/app.bin");
+                vias.dedup();
+                vias
+            }
+        }
+
+        /// The test server is also the proxy: it serves the path of a request
+        /// for another host, so the file only arrives through the proxy.
+        #[rstest::rstest]
+        #[case::http("http://{addr}", "http://files.invalid/app.bin", "http://files.invalid")]
+        #[case::socks5h(
+            "socks5h://{addr}",
+            "http://files.invalid/app.bin",
+            "socks5://files.invalid:80"
+        )]
+        #[case::socks5("socks5://{addr}", "http://127.0.0.1:9/app.bin", "socks5://127.0.0.1:9")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn manual_proxy_carries_file_downloads(
+            #[case] proxy: &str,
+            #[case] url: &str,
+            #[case] via: &str,
+        ) {
+            let mut env = env().await;
+            env.set_proxy(manual(&proxy.replace("{addr}", env.server_addr())))
+                .await;
+
+            assert_eq!(env.download_app(url).await, [Some(via.to_owned())]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn turning_the_proxy_off_connects_directly() {
+            let mut env = env().await;
+            env.set_proxy(manual(&env.server.base)).await;
+            env.set_proxy(ProxySetting::None).await;
+            let url = env.server.url("/app.bin");
+
+            assert_eq!(env.download_app(&url).await, [None]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn saved_proxy_applies_after_a_restart() {
+            let env = env().await;
+            env.set_proxy(manual(&env.server.base)).await;
+            let mut env = env.reopen().await;
+
+            assert_eq!(
+                env.download_app("http://files.invalid/app.bin").await,
+                [Some("http://files.invalid".to_owned())]
+            );
+        }
+
+        /// A stored proxy the check refuses (the database edited by hand, or a
+        /// stricter check in a later version) still lets the app open: it
+        /// connects as the system settings say until the setting is fixed.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn unusable_saved_proxy_falls_back_to_the_systems() {
+            let env = env().await;
+            rusqlite::Connection::open(env.data.join("gravix.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE settings SET value = json_set(value, '$.proxy', \
+                     json('{\"mode\":\"manual\",\"url\":\"ftp://127.0.0.1:21\"}'))",
+                    [],
+                )
+                .unwrap();
+            let mut env = env.reopen().await;
+            let url = env.server.url("/app.bin");
+
+            let file = env.download_app(&url).await;
+            let page = env
+                .manager
+                .fetch_metadata(&env.url("proxy"), false)
+                .await
+                .unwrap()
+                .title;
+            assert_eq!(
+                (file, page, env.manager.settings().await.proxy),
+                (vec![None], Some("proxy unset".to_owned()), ProxySetting::System)
+            );
+        }
+
+        /// The fake yt-dlp names the `--proxy` it got in the title: fetching a
+        /// page, fetching a playlist's entry again, and downloading.
+        #[rstest::rstest]
+        #[case::system(None, "proxy unset")]
+        #[case::none(Some(ProxySetting::None), "proxy direct")]
+        #[case::manual(Some(manual("socks5h://127.0.0.1:1080")), "proxy socks5h://127.0.0.1:1080")]
+        #[case::manual_padded(Some(manual(" socks5h://127.0.0.1:1080 ")), "proxy socks5h://127.0.0.1:1080")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn proxy_setting_reaches_yt_dlp(#[case] proxy: Option<ProxySetting>, #[case] title: &str) {
+            let mut env = env().await;
+            if let Some(proxy) = proxy {
+                env.set_proxy(proxy).await;
+            }
+            // No proxy listens at 1080: the probe ahead of yt-dlp fails and
+            // leaves the page to yt-dlp.
+            let url = env.url("proxy");
+
+            let page = env.manager.fetch_metadata(&url, false).await.unwrap().title;
+            let entry = env
+                .manager
+                .fetch_metadata(&env.url("playlist-proxy"), false)
+                .await
+                .unwrap()
+                .title;
+            let d = env.start("proxy").await;
+            let done = env.wait_for(&d.id, DownloadState::Completed).await.title;
+
+            let title = Some(title.to_owned());
+            assert_eq!((page, entry, done), (title.clone(), title.clone(), title));
+        }
+
+        #[rstest::rstest]
+        #[case::not_a_url("127.0.0.1:1080 proxy")]
+        #[case::no_scheme_host("http://")]
+        #[case::ftp("ftp://127.0.0.1:21")]
+        #[case::socks4("socks4://127.0.0.1:1080")]
+        #[case::no_host("socks5://:1080")]
+        #[case::one_slash("socks5:/127.0.0.1:1080")]
+        #[case::no_port("socks5://127.0.0.1")]
+        #[case::user("http://me@127.0.0.1:8080")]
+        #[case::password("http://:secret@127.0.0.1:8080")]
+        #[case::user_and_password("socks5h://me:secret@127.0.0.1:1080")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn unusable_proxy_is_refused(#[case] url: &str) {
+            let env = env().await;
+            let s = Settings {
+                proxy: manual(url),
+                ..env.manager.settings().await
+            };
+
+            assert_eq!(
+                code(env.manager.update_settings(s).await),
+                ErrorCode::InvalidSettings
+            );
+        }
+
+        /// A refused proxy's password stays out of the error, which is shown
+        /// and logged: each refusal, not only the one for credentials.
+        #[rstest::rstest]
+        #[case::not_a_url("http://me:secret@")]
+        #[case::scheme("ftp://me:secret@127.0.0.1:21")]
+        #[case::no_port("socks5://me:secret@127.0.0.1")]
+        #[case::credentials("socks5h://me:secret@127.0.0.1:1080")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn refused_proxy_error_leaves_out_the_password(#[case] url: &str) {
+            let env = env().await;
+            let s = Settings {
+                proxy: manual(url),
+                ..env.manager.settings().await
+            };
+
+            let e = env.manager.update_settings(s).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.message.contains("secret")),
+                (ErrorCode::InvalidSettings, false)
+            );
+        }
+
+        /// http and https have a default port.
+        #[rstest::rstest]
+        #[case("http://127.0.0.1:8080")]
+        #[case("http://proxy.test")]
+        #[case("https://proxy.test")]
+        #[case("socks5://127.0.0.1:1080")]
+        #[case("socks5h://proxy.test:1080")]
+        #[case(" http://127.0.0.1:8080 ")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn usable_proxy_is_saved(#[case] url: &str) {
+            let env = env().await;
+            let s = Settings {
+                proxy: manual(url),
+                ..env.manager.settings().await
+            };
+
+            assert_eq!(env.manager.update_settings(s).await.unwrap().proxy, manual(url));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn refused_proxy_keeps_the_saved_settings() {
+            let env = env().await;
+            let before = env.manager.settings().await;
+            let s = Settings {
+                proxy: manual("ftp://127.0.0.1:21"),
+                max_concurrent: 5,
+                ..before.clone()
+            };
+            let _ = env.manager.update_settings(s).await;
+
+            assert_eq!(env.manager.settings().await, before);
+        }
+    }
+
+    /// A self-signed HTTPS front (`tests/support/tls.rs`) on the test server.
+    mod certificates {
+        use std::time::Instant;
+
+        use gravix_core::ProxySetting;
+
+        use super::super::tls::TlsFront;
+        use super::*;
+
+        impl Env {
+            async fn front(&self) -> TlsFront {
+                TlsFront::start(&self.server.base).await
+            }
+
+            async fn start_with(&self, url: &str, ignore: bool) -> Download {
+                let options = DownloadOptions {
+                    ignore_certificate_errors: Some(ignore),
+                    ..DownloadOptions::default()
+                };
+                self.manager.start_download(url, options).await.unwrap()
+            }
+
+            /// Wait for `id` to complete or fail.
+            pub(super) async fn finish(&mut self, id: &str) -> Download {
+                let events = &mut self.events;
+                tokio::time::timeout(WAIT, async {
+                    loop {
+                        if let Ok(CoreEvent::DownloadUpdated { download }) = events.recv().await
+                            && download.id == id
+                            && matches!(download.state, DownloadState::Completed | DownloadState::Failed)
+                        {
+                            return *download;
+                        }
+                    }
+                })
+                .await
+                .expect("the download never finished")
+            }
+
+            /// Start `url` and return how it ended.
+            async fn outcome_of(&mut self, url: &str, ignore: bool) -> Result<(), ErrorCode> {
+                let d = self.start_with(url, ignore).await;
+                outcome(&self.finish(&d.id).await)
+            }
+        }
+
+        fn outcome(d: &Download) -> Result<(), ErrorCode> {
+            match d.state {
+                DownloadState::Completed => Ok(()),
+                _ => Err(d.error.as_ref().map_or(ErrorCode::Unknown, |e| e.code)),
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn self_signed_file_fails_with_a_certificate_error() {
+            let mut env = env().await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(MIB));
+
+            let outcome = env.outcome_of(&front.url("/app.bin"), false).await;
+
+            assert_eq!(
+                (outcome, env.server.requests("/app.bin").len()),
+                (Err(ErrorCode::Certificate), 0)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn self_signed_file_downloads_when_certificate_errors_are_ignored() {
+            let mut env = env().await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(MIB));
+            let d = env.start_with(&front.url("/app.bin"), true).await;
+
+            let done = env.finish(&d.id).await;
+
+            assert_eq!(outcome(&done), Ok(()));
+            assert!(std::fs::read(done.file_path.unwrap()).unwrap() == body(MIB));
+        }
+
+        /// The option's client is the download's own: the next download to
+        /// the same site, without it, is still refused.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn ignoring_certificate_errors_stays_with_its_download() {
+            let mut env = env().await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(MIB));
+            let url = front.url("/app.bin");
+
+            let first = env.outcome_of(&url, true).await;
+            let second = env.outcome_of(&url, false).await;
+
+            assert_eq!((first, second), (Ok(()), Err(ErrorCode::Certificate)));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn ignored_certificate_errors_survive_a_pause_and_a_restart() {
+            let mut env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+            let front = env.front().await;
+            env.server.file("/big.bin", paced(2 * MIB));
+            let d = env.start_with(&front.url("/big.bin"), true).await;
+            env.wait_for_bytes(&d.id, 1).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.wait_for(&d.id, DownloadState::Paused).await;
+            env.server.update("/big.bin", |r| r.delay = Duration::ZERO);
+            let mut env = env.reopen().await;
+
+            env.manager.resume(&d.id).await.unwrap();
+
+            assert_eq!(outcome(&env.finish(&d.id).await), Ok(()));
+        }
+
+        /// Waiting out an outage can't fix a certificate: a resume refused by
+        /// one fails at once (here the proxy's, an https one).
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_refused_by_a_certificate_fails_at_once() {
+            let mut env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+            let front = env.front().await;
+            let url = env.server.file("/big.bin", paced(2 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, 1).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.wait_for(&d.id, DownloadState::Paused).await;
+            let s = Settings {
+                proxy: ProxySetting::Manual {
+                    url: front.base.clone(),
+                },
+                ..env.manager.settings().await
+            };
+            env.manager.update_settings(s).await.unwrap();
+            let started = Instant::now();
+
+            env.manager.resume(&d.id).await.unwrap();
+
+            let outcome = outcome(&env.finish(&d.id).await);
+            assert_eq!(
+                (outcome, started.elapsed() < Duration::from_secs(3)),
+                (Err(ErrorCode::Certificate), true)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn ignoring_certificate_errors_covers_an_https_proxy() {
+            let mut env = env().await;
+            let front = env.front().await;
+            let s = Settings {
+                proxy: ProxySetting::Manual {
+                    url: front.base.clone(),
+                },
+                ..env.manager.settings().await
+            };
+            env.manager.update_settings(s).await.unwrap();
+            env.server.file("/app.bin", Resource::new(MIB));
+
+            let outcome = env.outcome_of("http://files.invalid/app.bin", true).await;
+
+            let via = env.server.requests("/app.bin").into_iter().map(|l| l.via).next();
+            assert_eq!(
+                (outcome, via),
+                (Ok(()), Some(Some("http://files.invalid".to_owned())))
+            );
+        }
+
+        /// Without yt-dlp a link is checked before it is queued (only a file
+        /// can go without it): the option applies to that check too.
+        #[rstest::rstest]
+        #[case(true, Ok(()))]
+        #[case(false, Err(ErrorCode::ToolMissing))]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn self_signed_file_without_yt_dlp(
+            #[case] ignore: bool,
+            #[case] expected: Result<(), ErrorCode>,
+        ) {
+            let mut env = env_with(|s| Settings {
+                yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+                ..s
+            })
+            .await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(MIB));
+            let options = DownloadOptions {
+                ignore_certificate_errors: Some(ignore),
+                ..DownloadOptions::default()
+            };
+
+            let got = match env.manager.start_download(&front.url("/app.bin"), options).await {
+                Ok(d) => outcome(&env.finish(&d.id).await),
+                Err(e) => Err(e.code),
+            };
+
+            assert_eq!(got, expected);
+        }
+
+        #[rstest::rstest]
+        #[case(false, Err(ErrorCode::Certificate))]
+        #[case(true, Ok(MediaKind::File))]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metadata_of_a_self_signed_file(
+            #[case] ignore: bool,
+            #[case] expected: Result<MediaKind, ErrorCode>,
+        ) {
+            let env = env().await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(1000));
+
+            let got = env.manager.fetch_metadata(&front.url("/app.bin"), ignore).await;
+
+            assert_eq!(got.map(|i| i.kind).map_err(|e| e.code), expected);
+        }
+
+        /// yt-dlp checks certificates unless told not to: fetching a page,
+        /// fetching a playlist's entry again, and downloading.
+        #[rstest::rstest]
+        #[case(true, Ok(()))]
+        #[case(false, Err(ErrorCode::Certificate))]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn yt_dlp_follows_the_option(#[case] ignore: bool, #[case] expected: Result<(), ErrorCode>) {
+            let mut env = env().await;
+            let front = env.front().await;
+            let fetch = async |path: &str| {
+                env.manager
+                    .fetch_metadata(&front.url(path), ignore)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.code)
+            };
+            let page = fetch("/ok").await;
+            let entry = fetch("/playlist-tls").await;
+
+            let download = env.outcome_of(&front.url("/ok"), ignore).await;
+
+            assert_eq!([page, entry, download], [expected; 3]);
+        }
+    }
+
+    /// `sortByCategory`: each download without an `outputDir` goes to its
+    /// category's folder, chosen once its file name is known.
+    mod sorting {
+        use gravix_core::{Category, CategoryFolders};
+
+        use super::*;
+
+        async fn sorted() -> Env {
+            env_with(|s| Settings {
+                sort_by_category: true,
+                ..s
+            })
+            .await
+        }
+
+        impl Env {
+            async fn start_with_options(&self, url: &str, options: DownloadOptions) -> Download {
+                self.manager.start_download(url, options).await.unwrap()
+            }
+
+            async fn set_category_folders(&self, folders: CategoryFolders) {
+                let s = Settings {
+                    category_folders: folders,
+                    ..self.manager.settings().await
+                };
+                self.manager.update_settings(s).await.unwrap();
+            }
+        }
+
+        /// A completed download's file, folder, category and whether its
+        /// folder is still pending.
+        fn placed(d: &Download) -> (Option<PathBuf>, PathBuf, Option<Category>, bool) {
+            (
+                d.file_path.as_ref().map(PathBuf::from),
+                PathBuf::from(&d.output_dir),
+                d.category,
+                d.folder_pending,
+            )
+        }
+
+        /// What [`placed`] gives for a file at `path` in `category`.
+        fn at(path: PathBuf, category: Category) -> (Option<PathBuf>, PathBuf, Option<Category>, bool) {
+            let dir = path.parent().unwrap().to_path_buf();
+            (Some(path), dir, Some(category), false)
+        }
+
+        /// A file's category and folder are known as soon as the server
+        /// answers, before it finishes.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn downloading_file_already_has_its_category_and_folder() {
+            let mut env = env_with(|s| Settings {
+                sort_by_category: true,
+                max_segments: 1,
+                ..s
+            })
+            .await;
+            let url = env.server.file("/files/big.zip", paced(4 * MIB));
+            let d = env.start_url(&url).await;
+
+            let running = env.wait_for(&d.id, DownloadState::Downloading).await;
+
+            assert_eq!(
+                (
+                    running.category,
+                    PathBuf::from(&running.output_dir),
+                    running.folder_pending
+                ),
+                (Some(Category::Compressed), env.out.join("Compressed"), false)
+            );
+            env.manager.cancel(&d.id).await.unwrap();
+        }
+
+        #[rstest::rstest]
+        #[case::compressed("/files/app.zip", "Compressed/app.zip", Category::Compressed)]
+        #[case::programs("/files/Setup.DMG", "Programs/Setup.DMG", Category::Programs)]
+        #[case::other_stays_in_the_base("/files/data.xyz", "data.xyz", Category::Other)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_goes_to_its_category_folder(
+            #[case] path: &str,
+            #[case] file: &str,
+            #[case] category: Category,
+        ) {
+            let mut env = sorted().await;
+            let url = env.server.file(path, Resource::new(MIB));
+            let d = env.start_url(&url).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(placed(&done), at(env.out.join(file), category));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn video_goes_to_videos() {
+            let mut env = sorted().await;
+            let d = env.start("ok").await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                placed(&done),
+                at(env.out.join("Videos/Fake Video [ok].mp4"), Category::Videos)
+            );
+        }
+
+        /// Best audio may come as .webm (the fake writes .mp4): the format decides.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn audio_only_download_goes_to_music() {
+            let mut env = sorted().await;
+            let options = DownloadOptions {
+                format: Some(FormatChoice::AudioOnly {
+                    format: AudioFormat::Best,
+                }),
+                ..DownloadOptions::default()
+            };
+            let d = env.start_with_options(&env.url("ok"), options).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                placed(&done),
+                at(env.out.join("Music/Fake Video [ok].mp4"), Category::Music)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn chosen_output_folder_wins() {
+            let mut env = sorted().await;
+            let url = env.server.file("/files/app.zip", Resource::new(MIB));
+            let chosen = env.out.join("chosen");
+            let options = DownloadOptions {
+                output_dir: Some(chosen.to_string_lossy().into_owned()),
+                ..DownloadOptions::default()
+            };
+            let d = env.start_with_options(&url, options).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(placed(&done), at(chosen.join("app.zip"), Category::Compressed));
+        }
+
+        /// The category is still set, for the sidebar.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn unsorted_file_stays_in_the_download_folder() {
+            let mut env = env().await;
+            let url = env.server.file("/files/app.zip", Resource::new(MIB));
+            let d = env.start_url(&url).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(placed(&done), at(env.out.join("app.zip"), Category::Compressed));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn own_category_folder_is_used() {
+            let mut env = sorted().await;
+            let own = env.out.join("archives");
+            env.set_category_folders(CategoryFolders {
+                compressed: Some(own.to_string_lossy().into_owned()),
+                ..CategoryFolders::default()
+            })
+            .await;
+            let url = env.server.file("/files/app.zip", Resource::new(MIB));
+            let d = env.start_url(&url).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(placed(&done), at(own.join("app.zip"), Category::Compressed));
+        }
+
+        /// Once chosen, a folder stays: a settings change and a restart don't
+        /// move a download in progress.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn chosen_folder_survives_a_settings_change_and_a_restart() {
+            let mut env = env_with(|s| Settings {
+                sort_by_category: true,
+                max_segments: 1,
+                ..s
+            })
+            .await;
+            env.server.file("/files/big.zip", paced(2 * MIB));
+            let d = env.start_url(&env.server.url("/files/big.zip")).await;
+            env.wait_for_bytes(&d.id, 1).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.wait_for(&d.id, DownloadState::Paused).await;
+            let elsewhere = env.out.join("elsewhere");
+            env.set_category_folders(CategoryFolders {
+                compressed: Some(elsewhere.to_string_lossy().into_owned()),
+                ..CategoryFolders::default()
+            })
+            .await;
+            env.server.update("/files/big.zip", |r| r.delay = Duration::ZERO);
+            let mut env = env.reopen().await;
+
+            env.manager.resume(&d.id).await.unwrap();
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+            let compressed = env.out.join("Compressed");
+            assert_eq!(
+                (
+                    done.file_path.map(PathBuf::from),
+                    part_files(&compressed),
+                    elsewhere.exists()
+                ),
+                (Some(compressed.join("big.zip")), vec![], false)
+            );
+        }
+
+        /// A download saved before categories has no `folderPending`: it keeps
+        /// its stored folder even with sorting on.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn download_saved_before_categories_keeps_its_folder() {
+            let mut env = sorted().await;
+            let d = env.start("resumable").await;
+            env.wait_for_pids(&d.id).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.wait_for(&d.id, DownloadState::Paused).await;
+            rusqlite::Connection::open(env.data.join("gravix.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE downloads SET data = json_remove(data, '$.folderPending', '$.category')",
+                    [],
+                )
+                .unwrap();
+            let mut env = env.reopen().await;
+
+            env.manager.resume(&d.id).await.unwrap();
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+            assert_eq!(
+                done.file_path.map(PathBuf::from),
+                Some(env.out.join("Fake Video [resumable].mp4"))
+            );
+        }
+
+        #[rstest::rstest]
+        #[case("documents")]
+        #[case("compressed")]
+        #[case("music")]
+        #[case("programs")]
+        #[case("videos")]
+        #[case("other")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn relative_category_folder_is_refused(#[case] category: &str) {
+            let env = env().await;
+            let folders: CategoryFolders =
+                serde_json::from_value(serde_json::json!({ category: "relative/dir" })).unwrap();
+            let s = Settings {
+                category_folders: folders,
+                ..env.manager.settings().await
+            };
+
+            assert_eq!(
+                code(env.manager.update_settings(s).await),
+                ErrorCode::InvalidSettings
+            );
+        }
+    }
+
+    mod logins {
+        use std::any::Any;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use keyring_core::api::CredentialStoreApi;
+        use keyring_core::{CredentialStore, Entry};
+        use server::Auth;
+
+        use super::*;
+
+        /// `Authorization` for me:pw.
+        const ME_PW: &str = "Basic bWU6cHc=";
+
+        fn locked(len: usize) -> Resource {
+            let mut r = Resource::new(len);
+            r.auth = Some(Auth::basic(ME_PW));
+            r
+        }
+
+        impl Env {
+            async fn save_login(&self, user: &str, password: &str, remember: bool) {
+                self.manager
+                    .save_credentials(&self.server.base, user, password, remember)
+                    .await
+                    .unwrap();
+            }
+
+            /// Start `url` and return how it ended: `Ok` with the file's
+            /// bytes, or the download's error.
+            async fn result_of(&mut self, url: &str, options: DownloadOptions) -> Result<Vec<u8>, CoreError> {
+                let d = self.manager.start_download(url, options).await.unwrap();
+                let done = self.finish(&d.id).await;
+                match done.state {
+                    DownloadState::Completed => Ok(std::fs::read(done.file_path.unwrap()).unwrap()),
+                    _ => Err(done.error.unwrap()),
+                }
+            }
+
+            /// The `Authorization` headers the server got for `path`, in order.
+            fn authorizations(&self, path: &str) -> Vec<Option<String>> {
+                self.server
+                    .requests(path)
+                    .into_iter()
+                    .map(|r| r.authorization)
+                    .collect()
+            }
+        }
+
+        /// Counts the entries asked of a store: every read or write of a
+        /// login builds one.
+        struct Counting {
+            inner: Arc<CredentialStore>,
+            builds: AtomicUsize,
+        }
+
+        impl CredentialStoreApi for Counting {
+            fn vendor(&self) -> String {
+                self.inner.vendor()
+            }
+
+            fn id(&self) -> String {
+                self.inner.id()
+            }
+
+            fn build(
+                &self,
+                service: &str,
+                user: &str,
+                modifiers: Option<&HashMap<&str, &str>>,
+            ) -> keyring_core::Result<Entry> {
+                self.builds.fetch_add(1, Ordering::SeqCst);
+                self.inner.build(service, user, modifiers)
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        /// An environment whose Manager counts its store calls.
+        async fn counted() -> (Env, Arc<Counting>) {
+            let env = env().await;
+            let counting = Arc::new(Counting {
+                inner: keyring_core::mock::Store::new().unwrap(),
+                builds: AtomicUsize::new(0),
+            });
+            let store: Arc<CredentialStore> = counting.clone();
+            let env = Env { logins: store, ..env }.reopen().await;
+            (env, counting)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_behind_a_login_asks_for_one() {
+            let mut env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+
+            let e = env.result_of(&url, DownloadOptions::default()).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.origin),
+                (ErrorCode::CredentialsRequired, Some(env.server.base.clone()))
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn saving_the_login_then_retrying_completes() {
+            let mut env = env().await;
+            let url = env.server.file("/app.bin", locked(4 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for(&d.id, DownloadState::Failed).await;
+            env.save_login("me", "pw", false).await;
+
+            env.manager.retry(&d.id).await.unwrap();
+            let done = env.finish(&d.id).await;
+
+            assert!(std::fs::read(done.file_path.unwrap()).unwrap() == body(4 * MIB));
+        }
+
+        /// Only each run's first request goes without the login; every
+        /// segment, after a pause too, carries it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn every_segment_carries_the_login_across_a_pause() {
+            let mut env = env().await;
+            let mut r = paced(8 * MIB);
+            r.auth = Some(Auth::basic(ME_PW));
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", true).await;
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, 256 * 1024).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.server.update("/app.bin", |r| r.delay = Duration::ZERO);
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.finish(&d.id).await;
+
+            let signed = env.authorizations("/app.bin");
+            assert!(std::fs::read(done.file_path.unwrap()).unwrap() == body(8 * MIB));
+            assert_eq!(
+                (
+                    signed.iter().filter(|a| a.is_none()).count(),
+                    signed.iter().filter(|a| a.as_deref() == Some(ME_PW)).count() > 2,
+                    signed.iter().flatten().all(|a| a == ME_PW)
+                ),
+                (2, true, true),
+                "{signed:?}"
+            );
+        }
+
+        /// A segment refused part-way (the server forgot the session) follows
+        /// the link again, logs in again, and goes on with the login.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn refused_segment_logs_in_again() {
+            let mut env = env().await;
+            let mut r = locked(4 * MIB);
+            r.fail_resumes = [401].into();
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", false).await;
+
+            let got = env.result_of(&url, DownloadOptions::default()).await;
+
+            assert!(got.unwrap() == body(4 * MIB));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn refused_login_is_sent_once() {
+            let mut env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+            env.save_login("me", "wrong", false).await;
+
+            let e = env.result_of(&url, DownloadOptions::default()).await.unwrap_err();
+
+            assert_eq!(
+                (
+                    e.code,
+                    e.message.contains("refused"),
+                    env.authorizations("/app.bin")
+                ),
+                (
+                    ErrorCode::CredentialsRequired,
+                    true,
+                    vec![None, Some("Basic bWU6d3Jvbmc=".into())]
+                )
+            );
+        }
+
+        /// A login goes to its own site only: a redirect to another site
+        /// asks for that site's.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn login_stays_with_its_site_across_a_redirect() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            other.file("/app.bin", locked(MIB));
+            env.server
+                .route("/go", Route::Redirect(vec![other.url("/app.bin")]));
+            env.save_login("me", "pw", false).await;
+
+            let e = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await
+                .unwrap_err();
+
+            let sent: Vec<_> = other
+                .requests("/app.bin")
+                .into_iter()
+                .map(|r| r.authorization)
+                .collect();
+            assert_eq!(
+                (e.code, e.origin, sent),
+                (
+                    ErrorCode::CredentialsRequired,
+                    Some(other.base.clone()),
+                    vec![None]
+                )
+            );
+        }
+
+        /// The login is looked up for the site that asked, after redirects.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn redirected_site_gets_its_own_login() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            other.file("/app.bin", locked(MIB));
+            env.server
+                .route("/go", Route::Redirect(vec![other.url("/app.bin")]));
+            env.manager
+                .save_credentials(&other.url("/anything"), "me", "pw", false)
+                .await
+                .unwrap();
+
+            let got = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await;
+
+            assert!(got.unwrap() == body(MIB));
+        }
+
+        /// A site that takes the login, then redirects to another (a signed
+        /// CDN link, say), never has its login sent there.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn login_stays_behind_when_the_site_redirects_after_it() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            other.file("/app.bin", Resource::new(4 * MIB));
+            env.server.route(
+                "/go",
+                Route::LockedRedirect(Auth::basic(ME_PW), other.url("/app.bin")),
+            );
+            env.save_login("me", "pw", false).await;
+
+            let got = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await;
+
+            let sent = other.requests("/app.bin");
+            assert_eq!(
+                (
+                    got.unwrap() == body(4 * MIB),
+                    sent.len() > 1,
+                    sent.iter().filter(|r| r.authorization.is_some()).count()
+                ),
+                (true, true, 0)
+            );
+        }
+
+        /// The first site's login can't be sent on, and a chain of logins is
+        /// not supported.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn site_asking_for_a_login_after_another_is_unsupported() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            other.file("/app.bin", locked(MIB));
+            env.server.route(
+                "/go",
+                Route::LockedRedirect(Auth::basic(ME_PW), other.url("/app.bin")),
+            );
+            env.save_login("me", "pw", false).await;
+
+            let e = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await
+                .unwrap_err();
+
+            let sent: Vec<_> = other
+                .requests("/app.bin")
+                .into_iter()
+                .map(|r| r.authorization)
+                .collect();
+            assert_eq!(
+                (e.code, e.origin, sent),
+                (ErrorCode::UnsupportedUrl, None, vec![None])
+            );
+        }
+
+        /// A page reached through a login still needs it, though the login
+        /// stays behind at the redirect: not for yt-dlp.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn page_reached_through_a_login_and_a_redirect_is_not_for_yt_dlp() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            env.server.route(
+                "/go",
+                Route::LockedRedirect(Auth::basic(ME_PW), other.url("/watch")),
+            );
+            env.save_login("me", "pw", false).await;
+
+            let e = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await
+                .unwrap_err();
+
+            assert_eq!(e.code, ErrorCode::UnsupportedUrl);
+        }
+
+        #[rstest::rstest]
+        #[case::remembered(true, true)]
+        #[case::session_only(false, false)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn login_after_a_restart(#[case] remember: bool, #[case] kept: bool) {
+            let env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+            env.save_login("me", "pw", remember).await;
+            let mut env = env.reopen().await;
+
+            let got = env.result_of(&url, DownloadOptions::default()).await;
+
+            assert_eq!(got.map(|_| ()).map_err(|e| e.code).is_ok(), kept);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn removed_login_is_asked_for_again() {
+            let mut env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+            env.save_login("me", "pw", true).await;
+            env.save_login("me", "pw", false).await;
+
+            env.manager.remove_credentials(&env.server.base).await.unwrap();
+
+            let e = env.result_of(&url, DownloadOptions::default()).await.unwrap_err();
+            assert_eq!(e.code, ErrorCode::CredentialsRequired);
+        }
+
+        /// Only a Basic challenge is answered with a login; others keep
+        /// going to yt-dlp, which doesn't know the (fake) site.
+        #[rstest::rstest]
+        #[case::lowercase(&[r#"basic realm="files""#], Ok(()))]
+        #[case::after_digest(&[r#"Digest realm="a", nonce="b", Basic realm="c""#], Ok(()))]
+        #[case::second_header(&[r#"Digest realm="a""#, r#"Basic realm="c""#], Ok(()))]
+        #[case::digest_only(&[r#"Digest realm="a", nonce="b""#], Err(ErrorCode::UnsupportedUrl))]
+        #[case::no_challenge(&[], Err(ErrorCode::UnsupportedUrl))]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn challenge_decides_whether_the_login_is_sent(
+            #[case] challenges: &[&str],
+            #[case] expected: Result<(), ErrorCode>,
+        ) {
+            let mut env = env().await;
+            let mut r = locked(MIB);
+            r.auth = Some(Auth {
+                expected: ME_PW.into(),
+                challenges: challenges.iter().map(|c| (*c).to_owned()).collect(),
+            });
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", false).await;
+
+            let got = env.result_of(&url, DownloadOptions::default()).await;
+
+            assert_eq!(got.map(|_| ()).map_err(|e| e.code), expected);
+        }
+
+        /// A link's user name and password (percent-encoded here) log in,
+        /// and neither they nor their Basic form are kept anywhere.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn pasted_login_logs_in_and_is_kept_nowhere() {
+            let mut env = env().await;
+            let expected = "Basic bWVAaG9tZS5uZXQ6czNjcjN0OnB3";
+            let mut r = Resource::new(MIB);
+            r.auth = Some(Auth::basic(expected));
+            env.server.file("/app.bin", r);
+            let url = env
+                .server
+                .url("/app.bin")
+                .replacen("://", "://me%40home.net:s3cr3t%3Apw@", 1);
+            let mut seen = Vec::new();
+
+            let info = env.manager.fetch_metadata(&url, false).await.unwrap();
+            let d = env.start_url(&url).await;
+            let done = loop {
+                let event = tokio::time::timeout(WAIT, env.events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                seen.push(serde_json::to_string(&event).unwrap());
+                if let CoreEvent::DownloadUpdated { download } = event
+                    && download.id == d.id
+                    && download.state == DownloadState::Completed
+                {
+                    break *download;
+                }
+            };
+            env.manager.shutdown().await;
+
+            let mut kept = seen.join("\n").into_bytes();
+            kept.extend(serde_json::to_vec(&(&info, &d, &done)).unwrap());
+            for entry in std::fs::read_dir(&env.data).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    kept.extend(std::fs::read(path).unwrap());
+                }
+            }
+            let found: Vec<&str> = ["s3cr3t", "czNjcjN0", "bWVAaG9tZS5uZXQ6czNjcjN0OnB3", "home.net"]
+                .into_iter()
+                .filter(|needle| kept.windows(needle.len()).any(|w| w == needle.as_bytes()))
+                .collect();
+            assert_eq!(
+                (
+                    info.kind,
+                    d.url,
+                    found,
+                    env.authorizations("/app.bin").contains(&Some(expected.into()))
+                ),
+                (
+                    MediaKind::File,
+                    env.server.url("/app.bin"),
+                    Vec::<&str>::new(),
+                    true
+                )
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn pasted_login_lasts_for_the_session_only() {
+            let env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+            let pasted = url.replacen("://", "://me:pw@", 1);
+            env.manager.fetch_metadata(&pasted, false).await.unwrap();
+            let env = env.reopen().await;
+
+            let e = env.manager.fetch_metadata(&url, false).await.unwrap_err();
+
+            assert_eq!(e.code, ErrorCode::CredentialsRequired);
+        }
+
+        /// A file whose session login is gone after a restart asks for it at
+        /// once on resume, without the outage retries, and keeps its part.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_after_a_restart_asks_for_the_session_login_at_once() {
+            let mut env = env().await;
+            let mut r = paced(8 * MIB);
+            r.auth = Some(Auth::basic(ME_PW));
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", false).await;
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, 256 * 1024).await;
+            env.manager.pause(&d.id).await.unwrap();
+            let mut env = env.reopen().await;
+            env.server.clear_log();
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.finish(&d.id).await;
+
+            assert_eq!(
+                (
+                    done.error.map(|e| e.code),
+                    env.authorizations("/app.bin"),
+                    part_files(&env.out).len()
+                ),
+                (Some(ErrorCode::CredentialsRequired), vec![None], 1)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metadata_of_a_file_behind_a_login_asks_for_one() {
+            let env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+
+            let e = env.manager.fetch_metadata(&url, false).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.origin),
+                (ErrorCode::CredentialsRequired, Some(env.server.base.clone()))
+            );
+        }
+
+        /// yt-dlp never gets a login, so a media file behind one is a plain
+        /// file, even though yt-dlp is installed.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metadata_of_media_behind_a_login_describes_a_file() {
+            let env = env().await;
+            let mut r = locked(MIB);
+            r.content_type = "video/mp4".into();
+            let url = env.server.file("/clip.mp4", r);
+            env.save_login("me", "pw", false).await;
+
+            let info = env.manager.fetch_metadata(&url, false).await.unwrap();
+
+            assert_eq!(info.kind, MediaKind::File);
+        }
+
+        /// A page or a stream behind a login would need yt-dlp, which never
+        /// gets the login.
+        #[rstest::rstest]
+        #[case::page("text/html", FormatChoice::Best)]
+        #[case::audio_only("video/mp4", FormatChoice::AudioOnly { format: AudioFormat::Mp3 })]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn page_behind_a_login_is_not_for_yt_dlp(
+            #[case] content_type: &str,
+            #[case] format: FormatChoice,
+        ) {
+            let mut env = env().await;
+            let mut r = locked(MIB);
+            r.content_type = content_type.into();
+            let url = env.server.file("/watch", r);
+            env.save_login("me", "pw", false).await;
+            let options = DownloadOptions {
+                format: Some(format),
+                ..DownloadOptions::default()
+            };
+
+            let e = env.result_of(&url, options).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.message.contains("login")),
+                (ErrorCode::UnsupportedUrl, true)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metadata_of_a_page_behind_a_login_is_not_for_yt_dlp() {
+            let env = env().await;
+            let mut r = locked(MIB);
+            r.content_type = "text/html".into();
+            let url = env.server.file("/watch", r);
+            env.save_login("me", "pw", false).await;
+
+            let e = env.manager.fetch_metadata(&url, false).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.message.contains("login")),
+                (ErrorCode::UnsupportedUrl, true)
+            );
+        }
+
+        /// A login that gets in to a link that then fails says how it failed.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn failing_link_behind_a_login_keeps_its_status() {
+            let env = env().await;
+            let mut r = locked(MIB);
+            // Checked after the login: logged in, the link answers 404.
+            r.require_query = Some("signed".into());
+            r.expired_status = 404;
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", false).await;
+
+            let e = env.manager.fetch_metadata(&url, false).await.unwrap_err();
+
+            assert_eq!(e.code, ErrorCode::Unavailable);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_behind_a_login_without_yt_dlp_asks_for_one() {
+            let env = env_with(|s| Settings {
+                yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+                ..s
+            })
+            .await;
+            let url = env.server.file("/app.bin", locked(MIB));
+
+            let e = env
+                .manager
+                .start_download(&url, DownloadOptions::default())
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                (e.code, e.origin),
+                (ErrorCode::CredentialsRequired, Some(env.server.base.clone()))
+            );
+        }
+
+        /// Downloads that no site asks a login for never read the store.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn ordinary_downloads_never_read_the_logins() {
+            let (mut env, counting) = counted().await;
+            let file = env.server.file("/app.bin", Resource::new(MIB));
+            let page = env.url("ok");
+
+            env.result_of(&file, DownloadOptions::default()).await.unwrap();
+            env.result_of(&page, DownloadOptions::default()).await.unwrap();
+            env.manager.fetch_metadata(&file, false).await.unwrap();
+
+            assert_eq!(counting.builds.load(Ordering::SeqCst), 0);
+        }
+
+        /// The counter above sees a lookup: a site that asks is looked up.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn site_asking_for_a_login_reads_the_logins() {
+            let (mut env, counting) = counted().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+
+            let _ = env.result_of(&url, DownloadOptions::default()).await;
+
+            assert_eq!(counting.builds.load(Ordering::SeqCst), 1);
+        }
+
+        #[rstest::rstest]
+        #[case::not_a_link("files.test", ErrorCode::InvalidUrl)]
+        #[case::ftp("ftp://files.test", ErrorCode::InvalidUrl)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn login_for_something_that_is_no_site_is_refused(
+            #[case] origin: &str,
+            #[case] expected: ErrorCode,
+        ) {
+            let env = env().await;
+
+            let saved = env.manager.save_credentials(origin, "me", "pw", false).await;
+            let removed = env.manager.remove_credentials(origin).await;
+
+            assert_eq!((code(saved), code(removed)), (expected, expected));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn logins_after_shutdown_are_refused() {
+            let env = env().await;
+            env.manager.shutdown().await;
+
+            let saved = env
+                .manager
+                .save_credentials(&env.server.base, "me", "pw", false)
+                .await;
+            let removed = env.manager.remove_credentials(&env.server.base).await;
+
+            assert_eq!(
+                (code(saved), code(removed)),
+                (ErrorCode::InvalidState, ErrorCode::InvalidState)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn user_name_with_a_colon_is_refused() {
+            let env = env().await;
+
+            let saved = env
+                .manager
+                .save_credentials(&env.server.base, "me:you", "pw", false)
+                .await;
+
+            assert_eq!(code(saved), ErrorCode::InvalidSettings);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn pasted_user_name_with_a_colon_is_refused() {
+            let env = env().await;
+            let url = env.server.url("/app.bin").replacen("://", "://me%3Ayou:pw@", 1);
+
+            let started = env.manager.start_download(&url, DownloadOptions::default()).await;
+
+            assert_eq!(code(started), ErrorCode::InvalidSettings);
+        }
     }
 }

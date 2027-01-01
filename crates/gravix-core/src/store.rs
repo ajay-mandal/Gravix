@@ -268,6 +268,28 @@ mod tests {
         assert_eq!(s.get("a").unwrap(), Some(d));
     }
 
+    /// Rows saved before a field existed still load, with its default (no
+    /// limit, certificates checked, no category, the stored folder kept).
+    #[rstest]
+    #[case("speedLimit")]
+    #[case("ignoreCertificateErrors")]
+    #[case("category")]
+    #[case("folderPending")]
+    fn download_saved_without_a_later_field_loads_with_its_default(#[case] field: &str) {
+        let (_dir, s) = store();
+        let d = download("a", 1, DownloadState::Paused);
+        s.save(&d).unwrap();
+        let conn = s.conn().unwrap();
+        conn.execute(
+            "UPDATE downloads SET data = json_remove(data, '$.' || ?1)",
+            [field],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(s.get("a").unwrap(), Some(d));
+    }
+
     #[test]
     fn save_replaces_existing_row() {
         let (_dir, s) = store();

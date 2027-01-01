@@ -16,6 +16,7 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -25,12 +26,15 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use super::limiter::Limiter;
+use super::limiter::{Limiter, MAX_BATCH};
 use super::naming;
-use super::probe::{Probe, Target};
-use super::segments::{SegmentRecord, SegmentTable, UNKNOWN_END};
+use super::probe::{Probe, Target, with_login};
+use super::segments::{SegmentRecord, SegmentTable, UNKNOWN_END, backoff};
 use super::{parse_content_range, retryable_status, status_error, transport_error};
+use crate::categories::category_of;
+use crate::credentials::{Credentials, Logins};
 use crate::error::{CoreError, ErrorCode, Result};
+use crate::model::{CategoryFolders, SegmentProgress};
 use crate::store::Store;
 
 /// XDM's `minSegmentSize`: a remainder smaller than this is not split.
@@ -66,12 +70,25 @@ pub(crate) struct FileJob<'a> {
     pub id: &'a str,
     /// The URL the user gave (redirects are resolved again on every run).
     pub url: &'a Url,
+    /// The download's folder; with `category_folders`, only the base for a
+    /// new part file, which goes to its category's folder.
     pub output_dir: &'a Path,
+    /// Set while the download's folder is still to be chosen from its
+    /// category (`sortByCategory` on).
+    pub category_folders: Option<&'a CategoryFolders>,
     /// The user's file name without extension.
     pub stem: Option<&'a str>,
-    pub max_segments: usize,
+    /// `overwriteExisting`: a file already at the final name doesn't make
+    /// the part file take a numbered name.
+    pub overwrite: bool,
+    /// The user's `maxSegments`, read on every planning pass, so a change
+    /// applies to a running download.
+    pub max_segments: &'a AtomicUsize,
     pub client: &'a Client,
-    pub limiter: &'a Arc<Limiter>,
+    /// Saved logins, read when the site asks for one.
+    pub logins: &'a Arc<Logins>,
+    /// The global speed limit, then this download's own.
+    pub limiters: [&'a Arc<Limiter>; 2],
     pub store: &'a Store,
 }
 
@@ -81,6 +98,8 @@ pub(crate) enum Event {
     /// The server answered and the part file is ready (again after a restart).
     Confirmed {
         name: String,
+        /// The part file's folder, where the finished file goes.
+        dir: PathBuf,
         total: Option<u64>,
         resumable: bool,
         downloaded: u64,
@@ -91,6 +110,7 @@ pub(crate) enum Event {
         total: Option<u64>,
         speed: Option<f64>,
         connections: u32,
+        segments: Vec<SegmentProgress>,
     },
     /// The journal was saved with this many bytes on disk.
     Saved { downloaded: u64 },
@@ -124,12 +144,20 @@ where
     let mut probe = first;
     let mut restarted = false;
     loop {
+        probe = match wait_for_an_answer(job, probe, stop).await {
+            Ok(p) => p,
+            Err(s) => return Outcome::Stopped(s),
+        };
         let prepared = match prepare(job, probe).await {
             Ok(p) => p,
             Err(e) => return Outcome::Failed(e),
         };
+        let part = &prepared.journal.part_path;
         emit(Event::Confirmed {
             name: prepared.journal.file_name.clone(),
+            dir: part
+                .parent()
+                .map_or_else(|| job.output_dir.to_path_buf(), Path::to_path_buf),
             total: prepared.journal.total,
             resumable: prepared.journal.resumable,
             downloaded: prepared.table.written_total(),
@@ -156,11 +184,42 @@ where
                 restarted = true;
                 probe = tokio::select! {
                     s = &mut *stop => return Outcome::Stopped(s),
-                    p = super::probe(job.client, job.url) => p,
+                    p = super::probe(job.client, job.url, job.logins) => p,
                 };
             }
         }
     }
+}
+
+/// A probe error means no response (the network is down), so probe again,
+/// with the segments' backoff, until [`OFFLINE_LIMIT`] has passed: the rule a
+/// run follows for an outage. A refused certificate or login is returned at
+/// once.
+/// `Err` is `stop`'s output.
+async fn wait_for_an_answer<F: Future + Unpin>(
+    job: &FileJob<'_>,
+    mut probe: Result<Probe>,
+    stop: &mut F,
+) -> std::result::Result<Result<Probe>, F::Output> {
+    let started = Instant::now();
+    let mut fails = 0;
+    while probe
+        .as_ref()
+        .is_err_and(|e| !matches!(e.code, ErrorCode::Certificate | ErrorCode::CredentialsRequired))
+        && started.elapsed() < OFFLINE_LIMIT
+    {
+        fails += 1;
+        tracing::info!(id = job.id, fails, "no answer from the server; trying again");
+        let again = async {
+            tokio::time::sleep(backoff(fails)).await;
+            super::probe(job.client, job.url, job.logins).await
+        };
+        probe = tokio::select! {
+            s = &mut *stop => return Err(s),
+            p = again => p,
+        };
+    }
+    Ok(probe)
 }
 
 /// Delete a download's part file and journal (cancel, retry, remove, restart).
@@ -202,6 +261,7 @@ struct Prepared {
     /// The probe's response, streamed by the first segment of a fresh download.
     first: Option<Response>,
     final_url: Url,
+    login: Option<Credentials>,
 }
 
 /// Whether a server answer still describes the journal's file: same length,
@@ -252,7 +312,8 @@ async fn prepare(job: &FileJob<'_>, probe: Result<Probe>) -> Result<Prepared> {
                 Ok(file) => {
                     let table = SegmentTable::from_records(&journal.segments);
                     if let Some(total) = journal.total {
-                        ensure_space(job.output_dir, total.saturating_sub(table.written_total()))?;
+                        let dir = journal.part_path.parent().unwrap_or(job.output_dir);
+                        ensure_space(dir, total.saturating_sub(table.written_total()))?;
                     }
                     return Ok(Prepared {
                         journal,
@@ -260,6 +321,7 @@ async fn prepare(job: &FileJob<'_>, probe: Result<Probe>) -> Result<Prepared> {
                         table,
                         first: None,
                         final_url: probe.final_url,
+                        login: probe.login,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -278,13 +340,16 @@ async fn prepare(job: &FileJob<'_>, probe: Result<Probe>) -> Result<Prepared> {
         discard(job.store, job.id).await;
     }
     let name = probe.file_name(job.stem);
-    let dir = job.output_dir.to_path_buf();
+    let dir = match job.category_folders {
+        Some(folders) => folders.folder(category_of(&name), job.output_dir),
+        None => job.output_dir.to_path_buf(),
+    };
     tokio::fs::create_dir_all(&dir).await?;
     if let Some(total) = probe.total {
         ensure_space(&dir, total)?;
     }
-    let total = probe.total;
-    let (part_path, file) = tokio::task::spawn_blocking(move || create_part(&dir, &name, total))
+    let (total, overwrite) = (probe.total, job.overwrite);
+    let (part_path, file) = tokio::task::spawn_blocking(move || create_part(&dir, &name, total, overwrite))
         .await
         .map_err(|e| CoreError::new(ErrorCode::Io, format!("creating the part file failed: {e}")))??;
     let table = SegmentTable::new(total);
@@ -308,6 +373,7 @@ async fn prepare(job: &FileJob<'_>, probe: Result<Probe>) -> Result<Prepared> {
         table,
         first: probe.response.take(),
         final_url: probe.final_url,
+        login: probe.login,
     })
 }
 
@@ -320,12 +386,13 @@ fn file_name_of(part: &Path) -> String {
     name.strip_suffix(".part").map(String::from).unwrap_or(name)
 }
 
-/// Reserve `<name>.part` (or a numbered name free as both file and part) and
-/// preallocate it. `set_len` makes a sparse file on APFS.
-fn create_part(dir: &Path, name: &str, total: Option<u64>) -> Result<(PathBuf, File)> {
+/// Reserve `<name>.part` (or a numbered name free as both file and part, or
+/// only as a part with `overwrite`) and preallocate it. `set_len` makes a
+/// sparse file on APFS.
+fn create_part(dir: &Path, name: &str, total: Option<u64>, overwrite: bool) -> Result<(PathBuf, File)> {
     for n in 0..10_000u32 {
         let candidate = naming::numbered(name, n);
-        if dir.join(&candidate).exists() {
+        if !overwrite && dir.join(&candidate).exists() {
             continue;
         }
         let part = dir.join(format!("{candidate}.part"));
@@ -413,31 +480,42 @@ struct Shared {
     table: Mutex<SegmentTable>,
     file: Arc<File>,
     client: Client,
+    logins: Arc<Logins>,
     original: Url,
-    /// The probe's final URL, pinned for the run; re-resolved on 401/403/404/410.
-    url: Mutex<Url>,
+    /// The probe's final URL and the login its site accepted, pinned
+    /// together for the run; re-resolved on 401/403/404/410.
+    pinned: Mutex<(Url, Option<Credentials>)>,
     total: Option<u64>,
     etag: Option<String>,
     last_modified: Option<String>,
-    limiter: Arc<Limiter>,
+    /// Every write waits for both: the global limit and the download's own.
+    limiters: [Arc<Limiter>; 2],
 }
 
 impl Shared {
+    /// Bytes to buffer per write: the smaller of the limits' batches.
+    fn batch(&self) -> usize {
+        self.limiters.iter().map(|l| l.batch()).min().unwrap_or(MAX_BATCH)
+    }
+
     fn table(&self) -> MutexGuard<'_, SegmentTable> {
         self.table
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn url(&self) -> Url {
-        self.url
+    fn pinned(&self) -> (Url, Option<Credentials>) {
+        self.pinned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    fn set_url(&self, url: Url) {
-        *self.url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = url;
+    fn pin(&self, url: Url, login: Option<Credentials>) {
+        *self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (url, login);
     }
 
     /// `If-Range` needs a strong ETag (RFC 9110 §13.1.5); otherwise
@@ -502,19 +580,23 @@ where
         table,
         mut first,
         final_url,
+        login,
     } = prepared;
     let split = journal.resumable && journal.total.is_some();
-    let mut cap = if split { job.max_segments.max(1) } else { 1 };
+    // The connections the server accepts, learned from refusals; the user's
+    // `maxSegments` limits it further on each pass.
+    let mut cap = if split { usize::MAX } else { 1 };
     let shared = Arc::new(Shared {
         table: Mutex::new(table),
         file,
         client: job.client.clone(),
+        logins: Arc::clone(job.logins),
         original: job.url.clone(),
-        url: Mutex::new(final_url),
+        pinned: Mutex::new((final_url, login)),
         total: journal.total,
         etag: journal.etag.clone(),
         last_modified: journal.last_modified.clone(),
-        limiter: Arc::clone(job.limiter),
+        limiters: job.limiters.map(Arc::clone),
     });
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut workers: JoinSet<(u32, End)> = JoinSet::new();
@@ -528,7 +610,8 @@ where
         if shared.table().all_finished() {
             break Transfer::Done(journal.clone());
         }
-        let planned = shared.table().plan(cap, MIN_SEGMENT, split, Instant::now());
+        let max = cap.min(job.max_segments.load(Ordering::Relaxed).max(1));
+        let planned = shared.table().plan(max, MIN_SEGMENT, split, Instant::now());
         for id in planned {
             let stream = if id == 0 { first.take() } else { None };
             workers.spawn(worker(Arc::clone(&shared), id, stream, cancel_rx.clone()));
@@ -566,9 +649,9 @@ where
                 }
             }
             _ = tick.tick() => {
-                let (downloaded, connections) = {
+                let (downloaded, connections, segments) = {
                     let t = shared.table();
-                    (t.written_total(), u32::try_from(t.active_count()).unwrap_or(u32::MAX))
+                    (t.written_total(), u32::try_from(t.active_count()).unwrap_or(u32::MAX), t.progress())
                 };
                 if downloaded != last_bytes {
                     (last_data, last_bytes) = (Instant::now(), downloaded);
@@ -578,6 +661,7 @@ where
                     total: journal.total,
                     speed: speed.update(Instant::now(), downloaded),
                     connections,
+                    segments,
                 });
                 if last_save.elapsed() >= SAVE_INTERVAL {
                     match checkpoint(job, &shared, &mut journal).await {
@@ -756,7 +840,8 @@ async fn work(
                 } else {
                     format!("bytes={from}-{}", end - 1)
                 };
-                let mut req = shared.client.get(shared.url()).header(RANGE, range);
+                let (url, login) = shared.pinned();
+                let mut req = with_login(shared.client.get(url), login.as_ref()).header(RANGE, range);
                 if let Some(v) = shared.if_range() {
                     req = req.header(IF_RANGE, v);
                 }
@@ -866,12 +951,12 @@ fn same_validators(shared: &Shared, response: &Response) -> bool {
 }
 
 /// Follow the original URL again (a signed link may have expired). Pins the
-/// new final URL when it still serves the same file.
+/// new final URL, with its login, when it still serves the same file.
 async fn reresolve(shared: &Shared, cancel: &mut watch::Receiver<bool>) -> bool {
     let probe = tokio::select! {
         biased;
         () = cancelled(cancel) => return false,
-        p = super::probe(&shared.client, &shared.original) => p,
+        p = super::probe(&shared.client, &shared.original, &shared.logins) => p,
     };
     match probe {
         Ok(p)
@@ -883,7 +968,7 @@ async fn reresolve(shared: &Shared, cancel: &mut watch::Receiver<bool>) -> bool 
                     &p,
                 ) =>
         {
-            shared.set_url(p.final_url);
+            shared.pin(p.final_url, p.login);
             true
         }
         _ => false,
@@ -905,8 +990,7 @@ async fn stream(
     sent_to: u64,
     cancel: &mut watch::Receiver<bool>,
 ) -> Streamed {
-    let batch = shared.limiter.batch();
-    let mut buf: Vec<u8> = Vec::with_capacity(batch);
+    let mut buf: Vec<u8> = Vec::with_capacity(shared.batch());
     loop {
         let chunk = tokio::select! {
             biased;
@@ -916,7 +1000,8 @@ async fn stream(
         match chunk {
             Ok(Some(bytes)) => {
                 buf.extend_from_slice(&bytes);
-                if buf.len() >= batch {
+                // Read each time: a limit may change while the stream runs.
+                if buf.len() >= shared.batch() {
                     match flush(shared, id, &mut buf, cancel).await {
                         Flushed::More => {}
                         Flushed::Done => return Streamed::End(End::Finished),
@@ -972,10 +1057,16 @@ enum Flushed {
 /// neighbour after it when it can (XDM's needy-chunk merge) and keeps streaming.
 async fn flush(shared: &Shared, id: u32, buf: &mut Vec<u8>, cancel: &mut watch::Receiver<bool>) -> Flushed {
     if !buf.is_empty() {
+        let n = buf.len();
+        let allowed = async {
+            for limiter in &shared.limiters {
+                limiter.acquire(n).await;
+            }
+        };
         tokio::select! {
             biased;
             () = cancelled(cancel) => return Flushed::End(End::Cancelled),
-            () = shared.limiter.acquire(buf.len()) => {}
+            () = allowed => {}
         }
     }
     let mut data = std::mem::take(buf);
