@@ -693,6 +693,30 @@ mod files {
     }
 
     impl Env {
+        /// Shut the manager down and open the same data folder again.
+        async fn reopen(self) -> Env {
+            let Env {
+                _dir,
+                data,
+                out,
+                manager,
+                events,
+                server,
+            } = self;
+            manager.shutdown().await;
+            drop((manager, events));
+            let manager = Manager::open(&data).await.unwrap();
+            let events = manager.subscribe();
+            Env {
+                _dir,
+                data,
+                out,
+                manager,
+                events,
+                server,
+            }
+        }
+
         async fn start_url(&self, url: &str) -> Download {
             self.manager
                 .start_download(url, DownloadOptions::default())
@@ -936,6 +960,23 @@ mod files {
         let p = env.wait_for_bytes(&d.id, 1).await;
 
         assert!(p.connections.is_some_and(|c| c >= 1));
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn saved_max_segments_applies_after_a_restart() {
+        let env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+        let mut env = env.reopen().await;
+        let url = env.server.file("/big.bin", paced(2 * MIB));
+        let d = env.start_url(&url).await;
+
+        let busy = env
+            .wait_for_progress(&d.id, |u| {
+                u.connections.is_some_and(|c| c > 1) || u.downloaded_bytes >= MIB as u64
+            })
+            .await;
+
+        assert_eq!(busy.connections, Some(1));
         env.manager.cancel(&d.id).await.unwrap();
     }
 
