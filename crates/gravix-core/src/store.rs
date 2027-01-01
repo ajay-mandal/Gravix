@@ -1,7 +1,8 @@
-//! SQLite persistence: downloads and settings.
+//! SQLite persistence: downloads, settings and the engine's resume journal.
 //!
 //! A download row keeps the whole `Download` as JSON in `data`, with `state`,
 //! `created_at` and `pid` as real columns for sorting and crash recovery.
+//! `engine_state` keeps one JSON journal per direct-file download.
 
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -11,7 +12,7 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::model::{Download, DownloadState, Settings};
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 
 /// One SQLite connection behind a mutex. Queries are short, so holding a
 /// `std` mutex from async code is fine.
@@ -128,6 +129,40 @@ impl Store {
         .collect()
     }
 
+    /// Save a download's engine journal (JSON).
+    ///
+    /// # Errors
+    /// `Storage`.
+    pub(crate) fn save_journal(&self, id: &str, json: &str) -> Result<()> {
+        self.conn()?.execute(
+            "INSERT INTO engine_state (id, data) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+            [id, json],
+        )?;
+        Ok(())
+    }
+
+    /// A download's engine journal, if it has one.
+    ///
+    /// # Errors
+    /// `Storage`.
+    pub(crate) fn load_journal(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn()?
+            .query_row("SELECT data FROM engine_state WHERE id = ?1", [id], |r| r.get(0))
+            .optional()?)
+    }
+
+    /// Forget a download's engine journal.
+    ///
+    /// # Errors
+    /// `Storage`.
+    pub(crate) fn delete_journal(&self, id: &str) -> Result<()> {
+        self.conn()?
+            .execute("DELETE FROM engine_state WHERE id = ?1", [id])?;
+        Ok(())
+    }
+
     /// Saved settings, if any.
     ///
     /// # Errors
@@ -174,6 +209,14 @@ fn migrate(conn: &Connection) -> Result<()> {
              CREATE INDEX IF NOT EXISTS downloads_created ON downloads (created_at);
              CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
              PRAGMA user_version = 1;
+             COMMIT;",
+        )?;
+    }
+    if version < 2 {
+        conn.execute_batch(
+            "BEGIN;
+             CREATE TABLE IF NOT EXISTS engine_state (id TEXT PRIMARY KEY, data TEXT NOT NULL);
+             PRAGMA user_version = 2;
              COMMIT;",
         )?;
     }
@@ -325,6 +368,55 @@ mod tests {
         let (_dir, s) = store();
 
         assert_eq!(s.load_settings().unwrap(), None);
+    }
+
+    #[test]
+    fn journal_round_trip() {
+        let (_dir, s) = store();
+        s.save_journal("a", "{\"x\":1}").unwrap();
+
+        assert_eq!(s.load_journal("a").unwrap().as_deref(), Some("{\"x\":1}"));
+    }
+
+    #[test]
+    fn journal_save_replaces() {
+        let (_dir, s) = store();
+        s.save_journal("a", "1").unwrap();
+        s.save_journal("a", "2").unwrap();
+
+        assert_eq!(s.load_journal("a").unwrap().as_deref(), Some("2"));
+    }
+
+    #[test]
+    fn journal_missing_is_none() {
+        let (_dir, s) = store();
+
+        assert_eq!(s.load_journal("a").unwrap(), None);
+    }
+
+    #[test]
+    fn journal_delete_removes_it() {
+        let (_dir, s) = store();
+        s.save_journal("a", "1").unwrap();
+        s.delete_journal("a").unwrap();
+
+        assert_eq!(s.load_journal("a").unwrap(), None);
+    }
+
+    #[test]
+    fn version_one_database_gains_the_journal_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gravix.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE downloads (id TEXT); CREATE TABLE settings (key TEXT); PRAGMA user_version = 1;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let s = Store::open(&path).unwrap();
+
+        assert!(s.save_journal("a", "1").is_ok());
     }
 
     #[test]

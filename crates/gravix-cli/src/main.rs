@@ -33,9 +33,9 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// Show a page's title, formats and playlist entries.
+    /// Show a page's title, formats and playlist entries, or a file's name and size.
     Info { url: String },
-    /// Download a page and follow its progress (Ctrl-C pauses).
+    /// Download a page or a file and follow its progress (Ctrl-C pauses).
     Get {
         url: String,
         /// default | best | audio | m4a | mp3 | <height>p | <format id>
@@ -263,11 +263,13 @@ fn print_progress(p: &ProgressUpdate, json: bool) -> Result<()> {
     let eta = p
         .eta
         .map_or_else(String::new, |e| format!("ETA {}:{:02}", e / 60, e % 60));
+    let detail = match p.connections {
+        Some(c) => format!("{c} connection{}", if c == 1 { "" } else { "s" }),
+        None => format!("stream {}/{}", p.stream_index, p.stream_count),
+    };
     eprint!(
-        "\r\x1b[2K{percent} {} / {total}  {speed}  {eta}  stream {}/{}",
-        bytes(p.downloaded_bytes),
-        p.stream_index,
-        p.stream_count
+        "\r\x1b[2K{percent} {} / {total}  {speed}  {eta}  {detail}",
+        bytes(p.downloaded_bytes)
     );
     std::io::stderr().flush()?;
     Ok(())
@@ -302,6 +304,14 @@ fn print_info(info: &MediaInfo) {
     }
     if info.is_live {
         println!("live stream");
+    }
+    if let Some(file) = &info.file {
+        println!(
+            "file · {} · {}{}",
+            file.size.map_or_else(|| "size unknown".into(), bytes),
+            file.mime_type.as_deref().unwrap_or("unknown type"),
+            if file.resumable { "" } else { " · can't resume" }
+        );
     }
     for f in &info.formats {
         let kind = match (f.has_video, f.has_audio) {

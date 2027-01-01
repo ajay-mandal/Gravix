@@ -2,6 +2,7 @@
 name = "gravix-cli"
 version.workspace = true
 edition.workspace = true
+license.workspace = true
 
 [[bin]]
 name = "gravix"
@@ -15,6 +16,10 @@ gravix-core = { version = "0.1.0", path = "../gravix-core" }
 serde_json = "1.0.158"
 tokio = { version = "1.55.1", features = ["rt-multi-thread", "macros", "signal"] }
 tracing-subscriber = { version = "0.3.24", features = ["env-filter"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.55.1", features = ["net", "io-util", "time", "rt-multi-thread", "macros", "sync"] }
 
 [lints]
 workspace = true

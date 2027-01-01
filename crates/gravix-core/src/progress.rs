@@ -123,6 +123,7 @@ impl ProgressTracker {
             eta: if self.all_finished() { None } else { eta },
             stream_index: u32::try_from(self.current + 1).unwrap_or(count).min(count),
             stream_count: count,
+            connections: None,
         }
     }
 }

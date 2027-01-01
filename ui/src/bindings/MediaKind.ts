@@ -3,4 +3,4 @@
 /**
  * What a URL points at.
  */
-export type MediaKind = "video" | "playlist";
+export type MediaKind = "video" | "playlist" | "file";

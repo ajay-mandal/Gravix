@@ -5,6 +5,7 @@ members = ["crates/gravix-core", "crates/gravix-cli", "src-tauri"]
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
+license = "GPL-3.0-or-later"
 
 [workspace.lints.rust]
 future_incompatible = { level = "warn", priority = -1 }

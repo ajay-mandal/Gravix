@@ -1,6 +1,6 @@
 //! Gravix desktop app: thin Tauri commands over `gravix_core::Manager`, plus
 //! the bridge that turns core events into frontend events. All logic lives in
-//! `gravix-core`; see `docs/api.md` for the contract.
+//! `gravix-core`; see `docs/api/api.md` for the contract.
 
 use gravix_core::{
     CoreError, CoreEvent, Download, DownloadOptions, Manager, MediaInfo, Settings, ToolsStatus, events,
@@ -185,6 +185,12 @@ fn attach_manager<R: Runtime>(app: &tauri::App<R>) -> Result<(), String> {
     Ok(())
 }
 
+/// The core's fault-injecting test server; its unknown paths answer a web
+/// page, so they go to the fake yt-dlp.
+#[cfg(test)]
+#[path = "../../crates/gravix-core/tests/support/server.rs"]
+mod test_server;
+
 #[cfg(test)]
 mod tests {
     use std::os::unix::fs::PermissionsExt;
@@ -198,6 +204,8 @@ mod tests {
 
     use super::*;
 
+    use crate::test_server as server;
+
     const FAKE: &str = concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../crates/gravix-core/tests/fixtures/fake-yt-dlp"
@@ -209,6 +217,7 @@ mod tests {
         dir: tempfile::TempDir,
         app: tauri::App<MockRuntime>,
         webview: WebviewWindow<MockRuntime>,
+        server: server::TestServer,
     }
 
     fn harness() -> Harness {
@@ -234,7 +243,13 @@ mod tests {
         let webview = WebviewWindowBuilder::new(&app, "main", Default::default())
             .build()
             .unwrap();
-        Harness { dir, app, webview }
+        let server = tauri::async_runtime::block_on(server::TestServer::start());
+        Harness {
+            dir,
+            app,
+            webview,
+            server,
+        }
     }
 
     /// Every event emitted under `names`, as (name, payload) in arrival order.
@@ -264,7 +279,7 @@ mod tests {
 
     fn start_slow(h: &Harness) -> String {
         let out = h.dir.path().join("out").to_string_lossy().into_owned();
-        let args = json!({ "url": "https://fake.test/slow", "options": { "outputDir": out } });
+        let args = json!({ "url": h.server.url("/slow"), "options": { "outputDir": out } });
         invoke(h, "start_download", args).unwrap()["id"]
             .as_str()
             .unwrap()

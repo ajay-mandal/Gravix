@@ -1,0 +1,8 @@
+# Changed-line coverage gate (see CLAUDE.md, "Checking the tests").
+# A failure lists the changed lines no test runs: each needs a test or a stated reason.
+[[gates]]
+name = "changed-source"
+include = "**/src/**/*.rs"
+exclude = "**/tests.rs"
+fail-under-lines = 100
+fail-under-regions = 100
