@@ -24,7 +24,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 
 | Command | Arguments | Resolves to | Notable errors |
 |---|---|---|---|
-| `fetch_metadata` | `url: string` | `MediaInfo` | `invalid_url`, `unsupported_url`, `unavailable`, `login_required`, `network`, `timeout`, `tool_missing` |
+| `fetch_metadata` | `url: string`, `ignoreCertificateErrors?: boolean` | `MediaInfo` | `invalid_url`, `unsupported_url`, `unavailable`, `login_required`, `network`, `certificate`, `timeout`, `tool_missing` |
 | `start_download` | `url: string`, `options?: DownloadOptions` | `Download` (state `queued`) | `invalid_url`, `tool_missing`, `invalid_settings` |
 | `pause_download` | `id: string` | `Download` | `not_found`, `invalid_state` |
 | `resume_download` | `id: string` | `Download` (state `queued`) | `not_found`, `invalid_state` |
@@ -46,6 +46,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
   - A playlist link returns `kind: "playlist"` with `entries` (each with its own page `url`) and no formats. Start each entry separately.
   - A playlist that wraps a single video returns that video.
   - `isLive: true` means the link can't be downloaded yet.
+  - `ignoreCertificateErrors: true` accepts any TLS certificate, as the download option does. Offer it after a `certificate` error.
 - **`start_download`** needs only the URL. `options` may set:
   - `format`, a `FormatChoice`:
     - `{ kind: "default" }`: H.264 + AAC MP4 that plays everywhere
@@ -56,6 +57,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
   - `outputDir`: an absolute folder. Defaults to the download-folder setting.
   - `filename`: without extension. For a file, the server's extension is kept.
   - `speedLimit`: this download's own limit in KiB/s, on top of the global `speedLimit` setting (the smaller one holds). `0` or absent = none. Files only, like the global limit. Stored as `Download.speedLimit`.
+  - `ignoreCertificateErrors`: accept any TLS certificate for this download: self-signed, expired, or issued for another site. For the file engine and yt-dlp (`--no-check-certificates`) alike, redirect targets and an `https://` proxy included. Offer it, with a warning, after a `certificate` error; the connection is no longer protected against impersonation. Stored as `Download.ignoreCertificateErrors`, so resumes and restarts keep it. A download started without it can't gain it: start the link again with it.
   - A plain file link starts even when yt-dlp or ffmpeg is missing (the engine needs neither); a page link then fails with `tool_missing`.
 
   The first start requests the URL to decide who downloads it, and records the decision in `Download.kind`:
@@ -134,6 +136,7 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 | `live_stream` | live or upcoming stream |
 | `playlist_not_supported` | a playlist link was started; start its entries instead |
 | `network` | DNS, connection, TLS or server error; for files, after 7 failed attempts in a row on the last connection, or 5 minutes without a byte while the server can't be reached |
+| `certificate` | the site's (or an https proxy's) TLS certificate was refused: self-signed, expired, or issued for another site. Not retried; starting the link again with `ignoreCertificateErrors` gets past it |
 | `forbidden` | HTTP 403 |
 | `format_unavailable` | the requested format doesn't exist for this video |
 | `disk_full` | no space left (files are checked before they start) |

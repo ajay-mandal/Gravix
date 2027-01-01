@@ -35,6 +35,9 @@ mod ytdlp;
 #[cfg(test)]
 #[path = "../tests/support/server.rs"]
 mod test_server;
+#[cfg(test)]
+#[path = "../tests/support/tls.rs"]
+mod test_tls;
 
 pub use error::{CoreError, ErrorCode, Result};
 pub use manager::{Manager, read_downloads};

@@ -357,6 +357,13 @@ pub(crate) fn classify_error(stderr: &[String], exit_code: Option<i32>) -> CoreE
     } else if has(&["http error 403", "forbidden"]) {
         ErrorCode::Forbidden
     } else if has(&[
+        // Python's ssl module (urllib, requests), yt-dlp's own error class, curl.
+        "certificate verify failed",
+        "certificateverifyerror",
+        "ssl certificate problem",
+    ]) {
+        ErrorCode::Certificate
+    } else if has(&[
         "unable to download",
         "getaddrinfo",
         "name or service not known",
@@ -755,6 +762,18 @@ mod tests {
         #[case::disk(
             "ERROR: unable to write data: [Errno 28] No space left on device",
             ErrorCode::DiskFull
+        )]
+        #[case::cert_urllib(
+            "ERROR: [generic] Unable to download webpage: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate (_ssl.c:1006)>",
+            ErrorCode::Certificate
+        )]
+        #[case::cert_class(
+            "ERROR: [generic] Unable to download webpage: (caused by CertificateVerifyError('hostname mismatch'))",
+            ErrorCode::Certificate
+        )]
+        #[case::cert_curl(
+            "ERROR: [generic] Unable to download webpage: curl: (60) SSL certificate problem: certificate has expired",
+            ErrorCode::Certificate
         )]
         #[case::other("ERROR: something odd", ErrorCode::Unknown)]
         fn maps_error_line(#[case] line: &str, #[case] code: ErrorCode) {

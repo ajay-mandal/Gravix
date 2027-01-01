@@ -12,8 +12,14 @@ type CmdResult<T> = Result<T, CoreError>;
 
 /// Title, formats and playlist entries of a page.
 #[tauri::command]
-async fn fetch_metadata(manager: State<'_, Manager>, url: String) -> CmdResult<MediaInfo> {
-    manager.fetch_metadata(&url).await
+async fn fetch_metadata(
+    manager: State<'_, Manager>,
+    url: String,
+    ignore_certificate_errors: Option<bool>,
+) -> CmdResult<MediaInfo> {
+    manager
+        .fetch_metadata(&url, ignore_certificate_errors.unwrap_or(false))
+        .await
 }
 
 /// Queue a download; progress arrives as events.
@@ -423,6 +429,29 @@ mod tests {
             error_code(invoke(&h, "fetch_metadata", json!({ "url": "ftp://x" }))),
             json!("invalid_url")
         );
+    }
+
+    #[test]
+    fn fetch_metadata_takes_ignore_certificate_errors() {
+        let h = harness();
+        let args = json!({ "url": h.server.url("/ok"), "ignoreCertificateErrors": true });
+
+        assert_eq!(
+            invoke(&h, "fetch_metadata", args).unwrap()["title"],
+            json!("Fake Video")
+        );
+    }
+
+    #[test]
+    fn start_download_keeps_ignore_certificate_errors() {
+        let h = harness();
+        let out = h.dir.path().join("out").to_string_lossy().into_owned();
+        let options = json!({ "outputDir": out, "ignoreCertificateErrors": true });
+        let args = json!({ "url": h.server.url("/slow"), "options": options });
+
+        let d = invoke(&h, "start_download", args).unwrap();
+
+        assert_eq!(d["ignoreCertificateErrors"], json!(true));
     }
 
     #[test]

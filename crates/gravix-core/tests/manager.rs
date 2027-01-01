@@ -21,6 +21,8 @@ use tokio::sync::broadcast::Receiver;
 
 #[path = "support/server.rs"]
 mod server;
+#[path = "support/tls.rs"]
+mod tls;
 
 use server::{Resource, TestServer};
 
@@ -643,7 +645,7 @@ mod metadata {
     async fn video_lists_its_formats() {
         let env = env().await;
 
-        let info = env.manager.fetch_metadata(&env.url("ok")).await.unwrap();
+        let info = env.manager.fetch_metadata(&env.url("ok"), false).await.unwrap();
 
         assert_eq!(info.formats.len(), 2);
     }
@@ -652,7 +654,11 @@ mod metadata {
     async fn one_entry_playlist_is_unwrapped_to_the_video() {
         let env = env().await;
 
-        let info = env.manager.fetch_metadata(&env.url("playlist1")).await.unwrap();
+        let info = env
+            .manager
+            .fetch_metadata(&env.url("playlist1"), false)
+            .await
+            .unwrap();
 
         assert_eq!((info.kind, info.formats.len()), (MediaKind::Video, 2));
     }
@@ -661,7 +667,11 @@ mod metadata {
     async fn two_entry_playlist_lists_its_entries() {
         let env = env().await;
 
-        let info = env.manager.fetch_metadata(&env.url("playlist2")).await.unwrap();
+        let info = env
+            .manager
+            .fetch_metadata(&env.url("playlist2"), false)
+            .await
+            .unwrap();
 
         assert_eq!((info.kind, info.entries.len()), (MediaKind::Playlist, 2));
     }
@@ -671,7 +681,7 @@ mod metadata {
         let env = env().await;
 
         assert_eq!(
-            code(env.manager.fetch_metadata(&env.url("zip")).await),
+            code(env.manager.fetch_metadata(&env.url("zip"), false).await),
             ErrorCode::UnsupportedUrl
         );
     }
@@ -681,7 +691,7 @@ mod metadata {
         let env = env().await;
 
         assert_eq!(
-            code(env.manager.fetch_metadata(&env.url("private")).await),
+            code(env.manager.fetch_metadata(&env.url("private"), false).await),
             ErrorCode::Unavailable
         );
     }
@@ -1403,7 +1413,7 @@ mod files {
         let env = env().await;
         let url = env.server.file("/files/app.dmg", Resource::new(1234));
 
-        let info = env.manager.fetch_metadata(&url).await.unwrap();
+        let info = env.manager.fetch_metadata(&url, false).await.unwrap();
 
         assert_eq!(info.kind, MediaKind::File);
         let file = info.file.unwrap();
@@ -1420,7 +1430,7 @@ mod files {
         r.content_type = "video/mp4".into();
         env.server.file("/ok", r);
 
-        let info = env.manager.fetch_metadata(&env.url("ok")).await.unwrap();
+        let info = env.manager.fetch_metadata(&env.url("ok"), false).await.unwrap();
 
         assert_eq!(info.kind, MediaKind::Video);
     }
@@ -1442,7 +1452,7 @@ mod files {
         r.content_type = mime.into();
         let url = env.server.file(path, r);
 
-        let info = env.manager.fetch_metadata(&url).await.unwrap();
+        let info = env.manager.fetch_metadata(&url, false).await.unwrap();
 
         assert_eq!(info.kind, MediaKind::File);
     }
@@ -1580,7 +1590,12 @@ mod files {
             let url = env.server.url("/app.bin");
 
             let file = env.download_app(&url).await;
-            let page = env.manager.fetch_metadata(&env.url("proxy")).await.unwrap().title;
+            let page = env
+                .manager
+                .fetch_metadata(&env.url("proxy"), false)
+                .await
+                .unwrap()
+                .title;
             assert_eq!(
                 (file, page, env.manager.settings().await.proxy),
                 (vec![None], Some("proxy unset".to_owned()), ProxySetting::System)
@@ -1604,10 +1619,10 @@ mod files {
             // leaves the page to yt-dlp.
             let url = env.url("proxy");
 
-            let page = env.manager.fetch_metadata(&url).await.unwrap().title;
+            let page = env.manager.fetch_metadata(&url, false).await.unwrap().title;
             let entry = env
                 .manager
-                .fetch_metadata(&env.url("playlist-proxy"))
+                .fetch_metadata(&env.url("playlist-proxy"), false)
                 .await
                 .unwrap()
                 .title;
@@ -1697,6 +1712,241 @@ mod files {
             let _ = env.manager.update_settings(s).await;
 
             assert_eq!(env.manager.settings().await, before);
+        }
+    }
+
+    /// A self-signed HTTPS front (`tests/support/tls.rs`) on the test server.
+    mod certificates {
+        use std::time::Instant;
+
+        use gravix_core::ProxySetting;
+
+        use super::super::tls::TlsFront;
+        use super::*;
+
+        impl Env {
+            async fn front(&self) -> TlsFront {
+                TlsFront::start(&self.server.base).await
+            }
+
+            async fn start_with(&self, url: &str, ignore: bool) -> Download {
+                let options = DownloadOptions {
+                    ignore_certificate_errors: Some(ignore),
+                    ..DownloadOptions::default()
+                };
+                self.manager.start_download(url, options).await.unwrap()
+            }
+
+            /// Wait for `id` to complete or fail.
+            async fn finish(&mut self, id: &str) -> Download {
+                let events = &mut self.events;
+                tokio::time::timeout(WAIT, async {
+                    loop {
+                        if let Ok(CoreEvent::DownloadUpdated { download }) = events.recv().await
+                            && download.id == id
+                            && matches!(download.state, DownloadState::Completed | DownloadState::Failed)
+                        {
+                            return *download;
+                        }
+                    }
+                })
+                .await
+                .expect("the download never finished")
+            }
+
+            /// Start `url` and return how it ended.
+            async fn outcome_of(&mut self, url: &str, ignore: bool) -> Result<(), ErrorCode> {
+                let d = self.start_with(url, ignore).await;
+                outcome(&self.finish(&d.id).await)
+            }
+        }
+
+        fn outcome(d: &Download) -> Result<(), ErrorCode> {
+            match d.state {
+                DownloadState::Completed => Ok(()),
+                _ => Err(d.error.as_ref().map_or(ErrorCode::Unknown, |e| e.code)),
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn self_signed_file_fails_with_a_certificate_error() {
+            let mut env = env().await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(MIB));
+
+            let outcome = env.outcome_of(&front.url("/app.bin"), false).await;
+
+            assert_eq!(
+                (outcome, env.server.requests("/app.bin").len()),
+                (Err(ErrorCode::Certificate), 0)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn self_signed_file_downloads_when_certificate_errors_are_ignored() {
+            let mut env = env().await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(MIB));
+            let d = env.start_with(&front.url("/app.bin"), true).await;
+
+            let done = env.finish(&d.id).await;
+
+            assert_eq!(outcome(&done), Ok(()));
+            assert!(std::fs::read(done.file_path.unwrap()).unwrap() == body(MIB));
+        }
+
+        /// The option's client is the download's own: the next download to
+        /// the same site, without it, is still refused.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn ignoring_certificate_errors_stays_with_its_download() {
+            let mut env = env().await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(MIB));
+            let url = front.url("/app.bin");
+
+            let first = env.outcome_of(&url, true).await;
+            let second = env.outcome_of(&url, false).await;
+
+            assert_eq!((first, second), (Ok(()), Err(ErrorCode::Certificate)));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn ignored_certificate_errors_survive_a_pause_and_a_restart() {
+            let mut env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+            let front = env.front().await;
+            env.server.file("/big.bin", paced(2 * MIB));
+            let d = env.start_with(&front.url("/big.bin"), true).await;
+            env.wait_for_bytes(&d.id, 1).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.wait_for(&d.id, DownloadState::Paused).await;
+            env.server.update("/big.bin", |r| r.delay = Duration::ZERO);
+            let mut env = env.reopen().await;
+
+            env.manager.resume(&d.id).await.unwrap();
+
+            assert_eq!(outcome(&env.finish(&d.id).await), Ok(()));
+        }
+
+        /// Waiting out an outage can't fix a certificate: a resume refused by
+        /// one fails at once (here the proxy's, an https one).
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_refused_by_a_certificate_fails_at_once() {
+            let mut env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+            let front = env.front().await;
+            let url = env.server.file("/big.bin", paced(2 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, 1).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.wait_for(&d.id, DownloadState::Paused).await;
+            let s = Settings {
+                proxy: ProxySetting::Manual {
+                    url: front.base.clone(),
+                },
+                ..env.manager.settings().await
+            };
+            env.manager.update_settings(s).await.unwrap();
+            let started = Instant::now();
+
+            env.manager.resume(&d.id).await.unwrap();
+
+            let outcome = outcome(&env.finish(&d.id).await);
+            assert_eq!(
+                (outcome, started.elapsed() < Duration::from_secs(3)),
+                (Err(ErrorCode::Certificate), true)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn ignoring_certificate_errors_covers_an_https_proxy() {
+            let mut env = env().await;
+            let front = env.front().await;
+            let s = Settings {
+                proxy: ProxySetting::Manual {
+                    url: front.base.clone(),
+                },
+                ..env.manager.settings().await
+            };
+            env.manager.update_settings(s).await.unwrap();
+            env.server.file("/app.bin", Resource::new(MIB));
+
+            let outcome = env.outcome_of("http://files.invalid/app.bin", true).await;
+
+            let via = env.server.requests("/app.bin").into_iter().map(|l| l.via).next();
+            assert_eq!(
+                (outcome, via),
+                (Ok(()), Some(Some("http://files.invalid".to_owned())))
+            );
+        }
+
+        /// Without yt-dlp a link is checked before it is queued (only a file
+        /// can go without it): the option applies to that check too.
+        #[rstest::rstest]
+        #[case(true, Ok(()))]
+        #[case(false, Err(ErrorCode::ToolMissing))]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn self_signed_file_without_yt_dlp(
+            #[case] ignore: bool,
+            #[case] expected: Result<(), ErrorCode>,
+        ) {
+            let mut env = env_with(|s| Settings {
+                yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+                ..s
+            })
+            .await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(MIB));
+            let options = DownloadOptions {
+                ignore_certificate_errors: Some(ignore),
+                ..DownloadOptions::default()
+            };
+
+            let got = match env.manager.start_download(&front.url("/app.bin"), options).await {
+                Ok(d) => outcome(&env.finish(&d.id).await),
+                Err(e) => Err(e.code),
+            };
+
+            assert_eq!(got, expected);
+        }
+
+        #[rstest::rstest]
+        #[case(false, Err(ErrorCode::Certificate))]
+        #[case(true, Ok(MediaKind::File))]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metadata_of_a_self_signed_file(
+            #[case] ignore: bool,
+            #[case] expected: Result<MediaKind, ErrorCode>,
+        ) {
+            let env = env().await;
+            let front = env.front().await;
+            env.server.file("/app.bin", Resource::new(1000));
+
+            let got = env.manager.fetch_metadata(&front.url("/app.bin"), ignore).await;
+
+            assert_eq!(got.map(|i| i.kind).map_err(|e| e.code), expected);
+        }
+
+        /// yt-dlp checks certificates unless told not to: fetching a page,
+        /// fetching a playlist's entry again, and downloading.
+        #[rstest::rstest]
+        #[case(true, Ok(()))]
+        #[case(false, Err(ErrorCode::Certificate))]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn yt_dlp_follows_the_option(#[case] ignore: bool, #[case] expected: Result<(), ErrorCode>) {
+            let mut env = env().await;
+            let front = env.front().await;
+            let fetch = async |path: &str| {
+                env.manager
+                    .fetch_metadata(&front.url(path), ignore)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| e.code)
+            };
+            let page = fetch("/ok").await;
+            let entry = fetch("/playlist-tls").await;
+
+            let download = env.outcome_of(&front.url("/ok"), ignore).await;
+
+            assert_eq!([page, entry, download], [expected; 3]);
         }
     }
 }

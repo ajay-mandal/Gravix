@@ -178,7 +178,8 @@ where
 
 /// A probe error means no response (the network is down), so probe again,
 /// with the segments' backoff, until [`OFFLINE_LIMIT`] has passed: the rule a
-/// run follows for an outage. `Err` is `stop`'s output.
+/// run follows for an outage. A refused certificate is returned at once.
+/// `Err` is `stop`'s output.
 async fn wait_for_an_answer<F: Future + Unpin>(
     job: &FileJob<'_>,
     mut probe: Result<Probe>,
@@ -186,7 +187,8 @@ async fn wait_for_an_answer<F: Future + Unpin>(
 ) -> std::result::Result<Result<Probe>, F::Output> {
     let started = Instant::now();
     let mut fails = 0;
-    while probe.is_err() && started.elapsed() < OFFLINE_LIMIT {
+    while probe.as_ref().is_err_and(|e| e.code != ErrorCode::Certificate) && started.elapsed() < OFFLINE_LIMIT
+    {
         fails += 1;
         tracing::info!(id = job.id, fails, "no answer from the server; trying again");
         let again = async {

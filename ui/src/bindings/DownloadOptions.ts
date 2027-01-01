@@ -21,4 +21,9 @@ filename?: string,
 /**
  * This download's own speed limit in KiB/s (files only); 0 or absent = none.
  */
-speedLimit?: number, };
+speedLimit?: number, 
+/**
+ * Accept any TLS certificate for this download (self-signed, expired,
+ * another site's), as after a `certificate` error. Kept with the download.
+ */
+ignoreCertificateErrors?: boolean, };

@@ -43,7 +43,7 @@ impl Env {
             out: dir.path().join("out"),
             _dir: dir,
             store,
-            client: super::super::client(&crate::model::ProxySetting::System).unwrap(),
+            client: super::super::client(&crate::model::ProxySetting::System, false).unwrap(),
             limiter: Arc::new(Limiter::new(0)),
             own_limiter: Arc::new(Limiter::new(0)),
             max_segments: AtomicUsize::new(8),

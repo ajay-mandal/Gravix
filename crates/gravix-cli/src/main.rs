@@ -34,7 +34,12 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     /// Show a page's title, formats and playlist entries, or a file's name and size.
-    Info { url: String },
+    Info {
+        url: String,
+        /// Accept any TLS certificate (self-signed, expired, another site's).
+        #[arg(long)]
+        ignore_certificate_errors: bool,
+    },
     /// Download a page or a file and follow its progress (Ctrl-C pauses).
     Get {
         url: String,
@@ -50,6 +55,9 @@ enum Command {
         /// This download's speed limit in KiB/s (files only).
         #[arg(long)]
         limit: Option<u64>,
+        /// Accept any TLS certificate (self-signed, expired, another site's).
+        #[arg(long)]
+        ignore_certificate_errors: bool,
     },
     /// Resume a paused or failed download and follow it.
     Resume { id: String },
@@ -97,8 +105,11 @@ async fn main() -> Result<()> {
 
 async fn run(manager: &Manager, data_dir: &Path, command: Command, json: bool) -> Result<()> {
     match command {
-        Command::Info { url } => {
-            let info = manager.fetch_metadata(&url).await?;
+        Command::Info {
+            url,
+            ignore_certificate_errors,
+        } => {
+            let info = manager.fetch_metadata(&url, ignore_certificate_errors).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&info)?);
             } else {
@@ -111,6 +122,7 @@ async fn run(manager: &Manager, data_dir: &Path, command: Command, json: bool) -
             out,
             name,
             limit,
+            ignore_certificate_errors,
         } => {
             let format = format.as_deref().map(parse_format).transpose()?;
             let output_dir = out
@@ -126,6 +138,7 @@ async fn run(manager: &Manager, data_dir: &Path, command: Command, json: bool) -
                         output_dir,
                         filename: name,
                         speed_limit: limit,
+                        ignore_certificate_errors: Some(ignore_certificate_errors),
                     },
                 )
                 .await?;

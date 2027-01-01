@@ -97,7 +97,9 @@ expiring URLs); each run starts again from the pasted URL. When the pinned URL a
 404 or 410, it is re-resolved once from the original URL before the status counts as an error
 (signed CDN links expire mid-download).
 
-HTTP/2-only servers and per-download TLS opt-out are follow-ups.
+HTTP/2-only servers are a follow-up. A download started with `ignoreCertificateErrors` gets a
+client of its own with certificate checks off (through the same proxy), so no verified download
+shares its connections; a refused certificate is the `certificate` error, never retried.
 
 ## 5. Segment table and workers
 
@@ -397,7 +399,9 @@ Follow-ups (not in this phase):
   - per-download speed limit: done, the `speedLimit` download option and `set_speed_limit`
   - "overwrite" duplicate action: done, the `overwriteExisting` setting (XDM's checkbox)
   - categories
-  - per-download TLS opt-out
+  - per-download TLS opt-out: done, the `ignoreCertificateErrors` option of `start_download` and
+    `fetch_metadata` (also yt-dlp's `--no-check-certificates`) and the `certificate` error code.
+    Turning it on for an existing download is a follow-up; starting the link again covers it.
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
 - **Live `maxSegments` changes.** Done: running downloads read it on every planning pass, kept

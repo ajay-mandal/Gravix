@@ -160,12 +160,12 @@ impl Manager {
         let tools = ToolPaths::resolve(&settings, &data_dir.join(BIN_DIR));
         // A stored proxy was checked when saved; should it fail anyway, the
         // system's keeps the app usable, for yt-dlp too, until it is fixed.
-        let client = match http::client(&settings.proxy) {
+        let client = match http::client(&settings.proxy, false) {
             Ok(client) => client,
             Err(e) => {
                 tracing::warn!(error = %e.message, "the proxy setting is unusable; using the system's");
                 settings.proxy = ProxySetting::System;
-                http::client(&settings.proxy)?
+                http::client(&settings.proxy, false)?
             }
         };
         let limiter = Arc::new(Limiter::new(settings.speed_limit.saturating_mul(1024)));
@@ -221,17 +221,20 @@ impl Manager {
     /// Title, formats and (for playlists) entries of a page; name, size and
     /// resume support of a plain file (`kind: file`). Audio and video files
     /// are described by yt-dlp, so audio-only choices stay available; without
-    /// yt-dlp they are described as plain files.
+    /// yt-dlp they are described as plain files. `ignore_certificate_errors`
+    /// accepts any TLS certificate, as the download option does.
     ///
     /// # Errors
     /// `InvalidUrl`, `ToolMissing`, `Timeout`, `UnsupportedUrl`, or the error
-    /// yt-dlp reported (`Unavailable`, `LoginRequired`, `Network`, …).
-    pub async fn fetch_metadata(&self, url: &str) -> Result<MediaInfo> {
+    /// yt-dlp reported (`Unavailable`, `LoginRequired`, `Network`,
+    /// `Certificate`, …).
+    pub async fn fetch_metadata(&self, url: &str, ignore_certificate_errors: bool) -> Result<MediaInfo> {
         self.inner.ensure_open()?;
         let url = normalize_url(url)?;
         let tools = self.inner.tools.read().await.clone();
+        let client = self.inner.client(ignore_certificate_errors).await?;
         if let Ok(parsed) = Url::parse(&url)
-            && let Ok(probe) = http::probe(&self.inner.client(), &parsed).await
+            && let Ok(probe) = http::probe(&client, &parsed).await
             && probe.target(false) == Some(Target::File)
             && (!probe.is_media() || tools.yt_dlp.is_none())
         {
@@ -241,7 +244,14 @@ impl Manager {
             let s = self.inner.settings.read().await;
             (s.cookies_from_browser.clone(), s.proxy.clone())
         };
-        ytdlp::fetch_metadata(&url, &tools, cookies.as_deref(), proxy.yt_dlp_value()).await
+        ytdlp::fetch_metadata(
+            &url,
+            &tools,
+            cookies.as_deref(),
+            proxy.yt_dlp_value(),
+            ignore_certificate_errors,
+        )
+        .await
     }
 
     /// Queue a download of a page or a plain file. It starts as soon as a slot is free.
@@ -256,11 +266,12 @@ impl Manager {
         let url = normalize_url(url)?;
         let settings = inner.settings.read().await.clone();
         let format = options.format.unwrap_or(settings.default_format);
+        let ignore_certificate_errors = options.ignore_certificate_errors.unwrap_or(false);
         let tools = check_tools(&*inner.tools.read().await, &format);
         if let Err(e) = tools {
             // A plain file goes to the engine, which needs neither tool.
             let probe = match Url::parse(&url) {
-                Ok(parsed) => http::probe(&inner.client(), &parsed).await,
+                Ok(parsed) => http::probe(&inner.client(ignore_certificate_errors).await?, &parsed).await,
                 Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
             };
             if route(&probe, &format) != Some(Target::File) {
@@ -289,6 +300,7 @@ impl Manager {
             output_dir,
             filename: non_blank(options.filename),
             speed_limit: options.speed_limit.unwrap_or(0),
+            ignore_certificate_errors,
             file_path: None,
             state: DownloadState::Queued,
             error: None,
@@ -468,7 +480,7 @@ impl Manager {
         let client = if settings.proxy == current.proxy {
             None
         } else {
-            Some(http::client(&settings.proxy)?)
+            Some(http::client(&settings.proxy, false)?)
         };
         inner.store.save_settings(&settings)?;
         *inner.tools.write().await = ToolPaths::resolve(&settings, &inner.data_dir.join(BIN_DIR));
@@ -597,12 +609,18 @@ impl Inner {
         }
     }
 
-    /// The current HTTP client (a cheap handle to a shared pool).
-    fn client(&self) -> reqwest::Client {
-        self.client
+    /// The HTTP client for a download: the shared one (a cheap handle to its
+    /// pool), or, with `ignore_certificate_errors`, a new one through the same
+    /// proxy, whose connections no verified download shares.
+    async fn client(&self, ignore_certificate_errors: bool) -> Result<reqwest::Client> {
+        if ignore_certificate_errors {
+            return http::client(&self.settings.read().await.proxy, true);
+        }
+        Ok(self
+            .client
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .clone())
     }
 
     fn limits(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Limiter>>> {
@@ -742,7 +760,10 @@ impl Inner {
             None => None,
         };
         if kind != Some(DownloadKind::Media) {
-            let client = self.client();
+            let client = match self.client(d.ignore_certificate_errors).await {
+                Ok(client) => client,
+                Err(e) => return Outcome::Failed(e),
+            };
             let probe = match Url::parse(&d.url) {
                 Ok(url) => tokio::select! {
                     s = &mut *stop => return Outcome::Stopped(s.unwrap_or(Stop::Pause)),
@@ -754,7 +775,7 @@ impl Inner {
             match (kind, target) {
                 // Once a file, always the engine: a failed probe keeps the part file.
                 (Some(DownloadKind::File), _) | (None, Some(Target::File)) => {
-                    return self.execute_file(d, probe, limit, stop).await;
+                    return self.execute_file(d, &client, probe, limit, stop).await;
                 }
                 (None, Some(Target::Page)) => {
                     d.kind = Some(DownloadKind::Media);
@@ -767,10 +788,12 @@ impl Inner {
         self.execute_media(d, stop).await
     }
 
-    /// Download a plain file with the segmented engine.
+    /// Download a plain file with the segmented engine, through `client`, which
+    /// made `probe`.
     async fn execute_file(
         &self,
         d: &mut Download,
+        client: &reqwest::Client,
         probe: Result<Probe>,
         limit: &Arc<Limiter>,
         stop: &mut oneshot::Receiver<Stop>,
@@ -786,7 +809,6 @@ impl Inner {
         let output_dir = PathBuf::from(&d.output_dir);
         let stem = d.filename.clone();
         let overwrite = self.settings.read().await.overwrite_existing;
-        let client = self.client();
         let job = FileJob {
             id: &d.id.clone(),
             url: &url,
@@ -794,7 +816,7 @@ impl Inner {
             stem: stem.as_deref(),
             overwrite,
             max_segments: &self.max_segments,
-            client: &client,
+            client,
             limiters: [&self.limiter, limit],
             store: &self.store,
         };
@@ -861,6 +883,7 @@ impl Inner {
                 filename: d.filename.as_deref(),
                 cookies_from_browser: cookies.as_deref(),
                 proxy: proxy.yt_dlp_value(),
+                ignore_certificate_errors: d.ignore_certificate_errors,
             },
             &tools,
         );

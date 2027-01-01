@@ -62,6 +62,10 @@ filename: string | null,
  */
 speedLimit: number, 
 /**
+ * Accept any TLS certificate (`DownloadOptions::ignore_certificate_errors`).
+ */
+ignoreCertificateErrors: boolean, 
+/**
  * Final file, set when completed.
  */
 filePath: string | null, 

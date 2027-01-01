@@ -33,12 +33,14 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 10;
 
-/// The client shared by every download of a manager, through `proxy`.
+/// An HTTP client through `proxy`: the one shared by every download of a
+/// manager, or, with `ignore_certificate_errors`, one for a single download
+/// run, so that no verified download reuses its connections.
 ///
 /// # Errors
 /// `InvalidSettings` for a proxy [`check_proxy`] refuses; `Unknown` when the
 /// TLS backend can't start.
-pub(crate) fn client(proxy: &ProxySetting) -> Result<reqwest::Client> {
+pub(crate) fn client(proxy: &ProxySetting, ignore_certificate_errors: bool) -> Result<reqwest::Client> {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     let mut builder = reqwest::Client::builder()
@@ -46,7 +48,8 @@ pub(crate) fn client(proxy: &ProxySetting) -> Result<reqwest::Client> {
         .default_headers(headers)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
+        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
+        .tls_danger_accept_invalid_certs(ignore_certificate_errors);
     builder = match proxy {
         ProxySetting::System => builder,
         ProxySetting::None => builder.no_proxy(),
@@ -96,10 +99,33 @@ pub(crate) fn check_proxy(url: &str) -> Result<Url> {
 pub(crate) fn transport_error(e: &reqwest::Error) -> CoreError {
     let code = if e.is_timeout() {
         ErrorCode::Timeout
+    } else if refused_certificate(e) {
+        return CoreError::new(
+            ErrorCode::Certificate,
+            format!("the site's certificate was refused: {}", error_chain(e)),
+        );
     } else {
         ErrorCode::Network
     };
     CoreError::new(code, format!("network error: {}", error_chain(e)))
+}
+
+/// Whether rustls refused the server's certificate somewhere in `e`'s causes.
+/// An `io::Error`'s `source()` skips the error it wraps, so look inside it.
+fn refused_certificate(e: &(dyn std::error::Error + 'static)) -> bool {
+    let mut next = Some(e);
+    while let Some(err) = next {
+        if matches!(err.downcast_ref(), Some(rustls::Error::InvalidCertificate(_))) {
+            return true;
+        }
+        next = match err.downcast_ref::<std::io::Error>() {
+            Some(io) => io
+                .get_ref()
+                .map(|inner| inner as &(dyn std::error::Error + 'static)),
+            None => err.source(),
+        };
+    }
+    false
 }
 
 /// reqwest's top-level message is generic ("error sending request"); the
@@ -183,8 +209,73 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn self_signed_site_is_a_certificate_error() {
+        let server = crate::test_server::TestServer::start().await;
+        let tls = crate::test_tls::TlsFront::start(&server.base).await;
+        let e = client(&ProxySetting::System, false)
+            .unwrap()
+            .get(tls.url("/"))
+            .send()
+            .await
+            .unwrap_err();
+
+        assert_eq!(transport_error(&e).code, ErrorCode::Certificate);
+    }
+
+    #[tokio::test]
+    async fn ignoring_certificate_errors_reaches_a_self_signed_site() {
+        let server = crate::test_server::TestServer::start().await;
+        let tls = crate::test_tls::TlsFront::start(&server.base).await;
+        server.file("/f", crate::test_server::Resource::new(10));
+
+        let r = client(&ProxySetting::System, true)
+            .unwrap()
+            .get(tls.url("/f"))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+
+    /// An error that reports `inner` as its cause, as reqwest and hyper do.
+    #[derive(Debug)]
+    struct Wrapped(Box<dyn std::error::Error + Send + Sync>);
+
+    impl std::fmt::Display for Wrapped {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("wrapped")
+        }
+    }
+
+    impl std::error::Error for Wrapped {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(self.0.as_ref())
+        }
+    }
+
+    fn bad_cert() -> rustls::Error {
+        rustls::Error::InvalidCertificate(rustls::CertificateError::UnknownIssuer)
+    }
+
+    #[rstest]
+    #[case::bare(Box::new(bad_cert()), true)]
+    #[case::in_io(Box::new(std::io::Error::other(bad_cert())), true)]
+    #[case::in_io_in_io(Box::new(std::io::Error::other(std::io::Error::other(bad_cert()))), true)]
+    #[case::cause_of_io(Box::new(Wrapped(Box::new(std::io::Error::other(bad_cert())))), true)]
+    #[case::other_tls_error(Box::new(std::io::Error::other(rustls::Error::HandshakeNotComplete)), false)]
+    #[case::plain_io(Box::new(std::io::Error::from(std::io::ErrorKind::ConnectionReset)), false)]
+    #[case::cause_is_not_tls(Box::new(Wrapped(Box::new(std::io::Error::other("reset")))), false)]
+    fn refused_certificate_is_found_among_the_causes(
+        #[case] e: Box<dyn std::error::Error + Send + Sync>,
+        #[case] expected: bool,
+    ) {
+        assert_eq!(refused_certificate(e.as_ref()), expected);
+    }
+
+    #[tokio::test]
     async fn refused_connection_is_a_network_error() {
-        let e = client(&ProxySetting::System)
+        let e = client(&ProxySetting::System, false)
             .unwrap()
             .get("http://127.0.0.1:9/")
             .send()

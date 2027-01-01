@@ -21,7 +21,7 @@ flowchart LR
 |---|---|---|
 | `Io` | disk full, permission denied | fail the download at once |
 | `Changed` | 206 with the wrong start, total or validators; 200 of another length; 416 | stop the run, re-probe (once per run) |
-| `Offline` | DNS failure, connection refused, TLS error, timeout before the headers, hang-up before any answer | retry with backoff; give up after **5 minutes without a new byte** |
+| `Offline` | DNS failure, connection refused, TLS error, timeout before the headers, hang-up before any answer | retry with backoff; give up after **5 minutes without a new byte**. A refused certificate on a run's first request fails at once (`certificate`); on a later connection (a certificate that changed mid-download) it still follows this rule |
 | `Broken` | connection reset mid-body, body shorter than announced | retry with backoff; give up after **7 failures in a row** |
 | `Status` retryable | 408, 429, 500, 502, 503, 504, "ignored the range request" | retry with backoff; lower the cap; give up after **7 in a row** |
 | `Status` final | 404, 410, other 4xx (after a re-resolve where it applies) | give up **at once** if nothing else is running |
@@ -107,6 +107,7 @@ flowchart TD
 | 403 | `forbidden` |
 | 404, 410, other 4xx, a page where the file was, a second mismatch | `unavailable` |
 | 5xx, 408, 429, network errors, broken responses | `network` |
+| a TLS certificate refused (the site's or an https proxy's), without `ignoreCertificateErrors` | `certificate` |
 | a connection silent for 60 s, or no headers within 15 s on the probe | `timeout` |
 | not enough free space (checked before the start and on resume) | `disk_full` |
 | other local file errors | `io` |

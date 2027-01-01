@@ -1,12 +1,13 @@
 #!/bin/bash
 # Stand-in for yt-dlp in the integration tests. Behaviour is picked by the
 # URL's last path segment (https://fake.test/<scenario>) and it honours the
-# flags Gravix passes: -J, -f, -P home:/temp:, -o, --playlist-items, --proxy.
+# flags Gravix passes: -J, -f, -P home:/temp:, -o, --playlist-items, --proxy,
+# --no-check-certificates.
 set -u
 
 if [ "${1:-}" = "--version" ]; then echo "2099.01.01"; exit 0; fi
 
-json=0 format="" home="" temp="" template="" items="1" url="" proxy="unset"
+json=0 format="" home="" temp="" template="" items="1" url="" proxy="unset" certs=checked
 while [ $# -gt 0 ]; do
   case "$1" in
     -J) json=1 ;;
@@ -15,16 +16,30 @@ while [ $# -gt 0 ]; do
     -o) template="$2"; shift ;;
     --playlist-items) items="$2"; shift ;;
     --proxy) proxy="${2:-direct}"; shift ;;
+    --no-check-certificates) certs=unchecked ;;
     --) url="$2"; break ;;
   esac
   shift
 done
 scenario="${url##*/}"
 
+# An https link outside fake.test stands for the test server's self-signed
+# certificate (tests/support/tls.rs): refused unless --no-check-certificates.
+case "$url" in
+  https://fake.test/*) ;;
+  https://*)
+    if [ "$certs" = checked ]; then
+      echo "ERROR: [generic] Unable to download webpage: <urlopen error [SSL: CERTIFICATE_VERIFY_FAILED] certificate verify failed: self-signed certificate (_ssl.c:1006)>" >&2
+      exit 1
+    fi ;;
+esac
+
 if [ "$json" = 1 ]; then
   case "$scenario" in
     # The title reports the --proxy value: unset, direct (empty) or the URL.
     proxy) echo '{"id":"proxy","title":"proxy '"$proxy"'","webpage_url":"https://fake.test/proxy","extractor_key":"Fake","formats":[{"format_id":"18","ext":"mp4","vcodec":"avc1","acodec":"mp4a"}]}' ;;
+    # A one-entry playlist whose entry (self-signed) is fetched again: the second run must get --no-check-certificates too.
+    playlist-tls) echo '{"_type":"playlist","id":"pt","title":"One","entries":[{"_type":"url","id":"ok","url":"https://self-signed.test/ok"}]}' ;;
     # A one-entry playlist whose entry is fetched again: the second run must get --proxy too.
     playlist-proxy) echo '{"_type":"playlist","id":"pp","title":"One","entries":[{"_type":"url","id":"proxy","url":"https://fake.test/proxy"}]}' ;;
     ok) echo '{"id":"ok","title":"Fake Video","webpage_url":"https://fake.test/ok","extractor_key":"Fake","duration":10,"formats":[{"format_id":"137","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080},{"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a"}]}' ;;

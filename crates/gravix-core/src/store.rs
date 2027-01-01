@@ -268,22 +268,24 @@ mod tests {
         assert_eq!(s.get("a").unwrap(), Some(d));
     }
 
-    /// Rows saved before `speedLimit` existed still load, without a limit.
-    #[test]
-    fn download_saved_without_a_speed_limit_loads_without_one() {
+    /// Rows saved before a field existed still load, with its default (no
+    /// limit, certificates checked).
+    #[rstest]
+    #[case("speedLimit")]
+    #[case("ignoreCertificateErrors")]
+    fn download_saved_without_a_later_field_loads_with_its_default(#[case] field: &str) {
         let (_dir, s) = store();
-        s.save(&download("a", 1, DownloadState::Paused)).unwrap();
+        let d = download("a", 1, DownloadState::Paused);
+        s.save(&d).unwrap();
         let conn = s.conn().unwrap();
         conn.execute(
-            "UPDATE downloads SET data = json_remove(data, '$.speedLimit')",
-            [],
+            "UPDATE downloads SET data = json_remove(data, '$.' || ?1)",
+            [field],
         )
         .unwrap();
         drop(conn);
 
-        let got = s.get("a").unwrap().unwrap();
-
-        assert_eq!(got.speed_limit, 0);
+        assert_eq!(s.get("a").unwrap(), Some(d));
     }
 
     #[test]

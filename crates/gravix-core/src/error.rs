@@ -21,6 +21,10 @@ pub enum ErrorCode {
     PlaylistNotSupported,
     /// DNS, connection, timeout or server errors.
     Network,
+    /// The site's TLS certificate was refused (self-signed, expired, another
+    /// site's). Starting the download again with `ignoreCertificateErrors`
+    /// gets past it; never retried on its own.
+    Certificate,
     /// HTTP 403 from the media host.
     Forbidden,
     /// The requested format does not exist for this media.
