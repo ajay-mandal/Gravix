@@ -1,0 +1,6 @@
+[package]
+name = "gravix-app"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]

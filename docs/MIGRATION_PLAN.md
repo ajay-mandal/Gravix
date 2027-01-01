@@ -258,6 +258,8 @@ Estimates are **person-days of one full-time developer already comfortable with 
 **Exit:** all three spikes work. Throughput is within ~10% of the jar. A notarized build opens with no Gatekeeper warning. The runtime-downloaded yt-dlp and Deno launch from the notarized app without Gatekeeper prompts.
 
 ### Phase 1: Foundation (M)
+
+> **Re-scoped (2027-01-01):** the first build phase is now the backend slice in [phase-1-backend-plan.md](phase-1-backend-plan.md): paste a link, get metadata, download via yt-dlp, with the full Tauri API. The packages below still apply and are folded in as the work reaches them.
 | WP | Work | Days |
 |---|---|---|
 | 1.1 | Repo and Cargo workspace (crates from §4), Tauri 2 + React/TS/Vite, lint and format, test runners, CI building macOS **and Windows** from day one | 2–3 |
