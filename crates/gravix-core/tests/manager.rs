@@ -693,7 +693,8 @@ mod files {
     }
 
     impl Env {
-        /// Shut the manager down and open the same data folder again.
+        /// Shut the manager down and open the same data folder again. The
+        /// background tasks may hold the folder for up to one more tick.
         async fn reopen(self) -> Env {
             let Env {
                 _dir,
@@ -705,7 +706,18 @@ mod files {
             } = self;
             manager.shutdown().await;
             drop((manager, events));
-            let manager = Manager::open(&data).await.unwrap();
+            let manager = tokio::time::timeout(WAIT, async {
+                loop {
+                    match Manager::open(&data).await {
+                        Err(e) if e.code == ErrorCode::Busy => {
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        other => return other.unwrap(),
+                    }
+                }
+            })
+            .await
+            .expect("the data folder stayed busy");
             let events = manager.subscribe();
             Env {
                 _dir,
