@@ -1,0 +1,49 @@
+# Mutation testing of a pull request's changed lines, on GitHub's machines
+# rather than the developer's (CLAUDE.md, "Checking the tests").
+# Based on the cargo-mutants book: https://mutants.rs/pr-diff.html
+name: Mutants
+
+on:
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+# A new push to the PR replaces the run still going.
+concurrency:
+  group: mutants-${{ github.head_ref }}
+  cancel-in-progress: true
+
+jobs:
+  incremental-mutants:
+    # macOS: the Keychain store and the system-proxy tests are macOS-only.
+    runs-on: macos-latest
+    timeout-minutes: 300
+    # A large PR has over a thousand mutants: split them across machines.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - name: Diff against the base branch
+        run: git diff origin/${{ github.base_ref }}.. -- '*.rs' | tee git.diff
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-mutants and cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-mutants,cargo-nextest
+      - name: Mutants
+        run: cargo mutants --no-shuffle -vV --in-diff git.diff -j 2 --shard ${{ matrix.shard }}/8
+      - name: Archive mutants.out
+        uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: mutants-incremental-${{ matrix.shard }}.out
+          path: mutants.out
