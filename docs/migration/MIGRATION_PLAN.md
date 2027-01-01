@@ -500,6 +500,42 @@ Deferred to parity: multiple queues and the scheduler, FTP, converter, batch, na
 
 ---
 
+## 10a. Backend progress against §3 (2027-01-02)
+
+Checked against §3 and against XDM's `Config` fields and `XDMApp` actions. Done rows are in
+`phase-2-engine-plan.md` §12.
+
+Done (M): segmented engine with resume, max simultaneous downloads and pending buffer, global and
+per-download speed limit, segments per download, categories and folders, duplicate action
+(XDM has only rename and overwrite), retry of failed and canceled downloads, delete, delete with files, manual and system
+proxy with login, Basic auth with Keychain, per-download TLS opt-out, yt-dlp for pages, default
+queue ("Download later").
+
+Still to do, in this order:
+| # | Item | WP | Phase | Where |
+|---|---|---|---|---|
+| 1 | Restart a finished or paused download from zero (XDM `restartDownload`: paused, failed, finished), change the output file, delete all completed | 2.5 | M | core |
+| 2 | Connection timeout setting (XDM `networkTimeout`, seconds; today fixed 30 s connect, 60 s read) | 2.5 | M | core |
+| 3 | Prevent sleep while anything downloads (XDM `keepAwake`), yt-dlp jobs included | §3 | M | core |
+| 4 | Site login for yt-dlp pages (user name and password through the config on stdin) | 4.3 | M | core |
+| 5 | yt-dlp manager: install in Application Support, verify SHA-256, update check | 4.2 | M | core |
+| 6 | Start automatically / quiet mode / blocked hosts / editable file and video type lists (settings only; used by 5.x and 6.x) | §3 | M | with phases 5 and 6 |
+| 7 | HTTP/2-only fallback | 2.1 follow-up | – | core |
+| 8 | Multiple queues and scheduler; add to / take out of a queue, reorder | 2.10 | P | core |
+| 9 | Post-actions (run command, antivirus, shutdown), file time from the server (XDM `fetchTs`) | 2.11 | P | core |
+| 10 | Digest auth, PAC | 2.12 | P | core |
+| 11 | FTP with resume | 2.13 | P | core |
+| 12 | Link refresh | 2.14 | P | core |
+| 13 | Native HLS and paired streams, preview | 3.x | P | core |
+| 14 | Converter presets, thumbnails | 4.4, 4.5 | P | core |
+| 15 | Batch download and pattern, import / export list | §3 | P | core |
+| 16 | Browser integration, UI, platform layer, packaging | 5–9 | M | app |
+
+Needs the user before it can ship: Apple Developer ID (signing, notarization), store accounts
+(Chrome Web Store, AMO, Edge Add-ons).
+
+---
+
 ## 11. Recommended order
 
 1. Phase 0 (decisions and spikes). **Stop here** if any spike fails, and rethink.
