@@ -255,7 +255,7 @@ impl Manager {
         let probe = self.inner.probe(&client, &url).await;
         if let Ok(probe) = &probe
             && probe.target(false) == Some(Target::File)
-            && (!probe.is_media() || tools.yt_dlp.is_none() || probe.login.is_some())
+            && (!probe.is_media() || tools.yt_dlp.is_none() || probe.logged_in)
         {
             return Ok(file_info(&url, probe));
         }
@@ -1202,7 +1202,7 @@ fn route(probe: &Result<Probe>, format: &FormatChoice) -> Option<Target> {
 fn login_error(probe: &Result<Probe>, target: Option<Target>) -> Option<CoreError> {
     match probe {
         Err(e) if e.code == ErrorCode::CredentialsRequired => Some(e.clone()),
-        Ok(p) if p.login.is_some() => Some(match target {
+        Ok(p) if p.logged_in => Some(match target {
             None => http::status_error(p.status),
             Some(_) => CoreError::new(
                 ErrorCode::UnsupportedUrl,

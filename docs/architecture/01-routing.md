@@ -78,7 +78,8 @@ Rules worth knowing:
 - **Logins stay with the engine.** A probe that needs a Basic login (none saved, or refused)
   fails the download with `credentials_required` instead of going to yt-dlp. A link that
   logged in but isn't a plain file (a page, or media for an audio-only format) fails with
-  `unsupported_url`: yt-dlp never gets a site's login.
+  `unsupported_url`: yt-dlp never gets a site's login. A login goes only to the site that
+  asked: after it redirects elsewhere, the run's segments go without it.
 - **Inconclusive first start.** A 503 or a network error on the first start doesn't decide
   anything. That run uses yt-dlp, and the next run (retry or resume) probes again.
 - **Legacy rows.** Downloads that yt-dlp began before the engine existed (`kind` unset, bytes

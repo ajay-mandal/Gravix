@@ -130,6 +130,9 @@ pub enum Route {
     File(Box<Resource>),
     /// 302 to each target in turn (paths on this server, with query).
     Redirect(Vec<String>),
+    /// 302 to the target for the right login; otherwise 401 with its
+    /// challenges.
+    LockedRedirect(Auth, String),
     Html,
     Status(u16),
     /// Close the connection without answering (as when the network drops).
@@ -328,6 +331,13 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
                 *turn += 1;
                 Step::Redirect(target)
             }
+            Route::LockedRedirect(auth, target) => {
+                if req.headers.get("authorization") == Some(&auth.expected) {
+                    Step::Redirect(target)
+                } else {
+                    Step::Challenge(auth)
+                }
+            }
             Route::File(mut r) => {
                 let resumes = req
                     .headers
@@ -365,6 +375,7 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
             )
             .await
         }
+        Step::Challenge(auth) => challenge(&mut sock, &auth).await,
         Step::Status(code) => write_head(&mut sock, code, &[("Content-Length", "0".into())]).await,
         Step::Html => {
             let page = b"<!doctype html><html><body>page</body></html>";
@@ -385,10 +396,22 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
 
 enum Step {
     Redirect(String),
+    Challenge(Auth),
     Status(u16),
     Html,
     File(Box<Resource>, Option<u64>),
     HangUp,
+}
+
+/// 401 with the login's challenges.
+async fn challenge(sock: &mut TcpStream, auth: &Auth) -> std::io::Result<()> {
+    let mut head: Vec<(&str, String)> = auth
+        .challenges
+        .iter()
+        .map(|c| ("WWW-Authenticate", c.clone()))
+        .collect();
+    head.push(("Content-Length", "0".into()));
+    write_head(sock, 401, &head).await
 }
 
 /// Parse `bytes=a-b` / `bytes=a-` against a length.
@@ -413,13 +436,7 @@ async fn serve_file(
     if let Some(auth) = &r.auth
         && req.headers.get("authorization") != Some(&auth.expected)
     {
-        let mut head: Vec<(&str, String)> = auth
-            .challenges
-            .iter()
-            .map(|c| ("WWW-Authenticate", c.clone()))
-            .collect();
-        head.push(("Content-Length", "0".into()));
-        return write_head(sock, 401, &head).await;
+        return challenge(sock, auth).await;
     }
     if let Some(q) = &r.require_query
         && req.query.as_ref() != Some(q)

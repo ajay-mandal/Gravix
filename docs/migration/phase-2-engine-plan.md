@@ -394,7 +394,8 @@ Follow-ups (not in this phase):
   - Basic auth and Keychain (2.7): done for servers. A 401 with a `Basic` challenge makes the
     probe look up the login saved for the final URL's origin (this session's, then the macOS
     Keychain's, account = origin) and resend once; the login is pinned with the URL for every
-    segment of the run. Nothing reaches the database, events, logs or argv; a link's
+    segment of the run, unless that site redirected to another, which gets no login (a chain of
+    logins across sites is `unsupported_url` for now). Nothing reaches the database, events, logs or argv; a link's
     `user:pass@` becomes a session login. `save_credentials` / `remove_credentials`,
     `credentials_required` with `CoreError.origin`, CLI `login` / `logout`. yt-dlp never gets a
     login: a page behind one fails with `unsupported_url`. Follow-ups: Digest auth (2.12), a

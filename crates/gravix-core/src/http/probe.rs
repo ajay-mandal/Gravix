@@ -48,8 +48,10 @@ pub(crate) struct Probe {
     pub content_type: Option<String>,
     pub disposition: Option<String>,
     /// The login `final_url`'s site accepted; every request of the run
-    /// sends it.
+    /// sends it. `None` when the site that took it redirected to another.
     pub login: Option<Credentials>,
+    /// The answer came only with a login, sent on or not.
+    pub logged_in: bool,
 }
 
 /// Send the first request. A site that asks for a Basic login gets the one
@@ -57,7 +59,9 @@ pub(crate) struct Probe {
 ///
 /// # Errors
 /// `Network` or `Timeout` when no response arrives; `CredentialsRequired`
-/// when the site wants a login and none is saved or it refuses the saved one.
+/// when the site wants a login and none is saved or it refuses the saved one;
+/// `UnsupportedUrl` when it takes the login and redirects to another site
+/// that asks for one.
 /// Any other error status is not an error here: see [`Probe::target`].
 pub(crate) async fn probe(client: &Client, url: &Url, logins: &Logins) -> Result<Probe> {
     let response = send(client, url, None).await?;
@@ -73,14 +77,21 @@ pub(crate) async fn probe(client: &Client, url: &Url, logins: &Logins) -> Result
         ));
     };
     let response = send(client, &final_url, Some(&login)).await?;
+    // reqwest leaves the login out of a redirect to another site; so does the run.
+    let same_site = origin_of(response.url()) == origin;
     if response.status() == StatusCode::UNAUTHORIZED {
-        return Err(CoreError::credentials_required(
-            origin,
-            "the site refused the saved user name and password",
-        ));
+        return Err(if same_site {
+            CoreError::credentials_required(origin, "the site refused the saved user name and password")
+        } else {
+            CoreError::new(
+                ErrorCode::UnsupportedUrl,
+                "the site's login leads to another site that asks for one too",
+            )
+        });
     }
     let mut probe = Probe::from_response(response);
-    probe.login = Some(login);
+    probe.logged_in = true;
+    probe.login = same_site.then_some(login);
     Ok(probe)
 }
 
@@ -163,6 +174,7 @@ impl Probe {
             content_type: header(headers, CONTENT_TYPE),
             disposition: header(headers, CONTENT_DISPOSITION),
             login: None,
+            logged_in: false,
             response: Some(response),
         }
     }
@@ -241,6 +253,7 @@ mod tests {
             content_type: content_type.map(String::from),
             disposition: disposition.map(String::from),
             login: None,
+            logged_in: false,
         }
     }
 

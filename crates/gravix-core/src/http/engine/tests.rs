@@ -1491,6 +1491,7 @@ fn same_file_when(
         content_type: None,
         disposition: None,
         login: None,
+        logged_in: false,
     };
     assert_eq!(same_file(total, etag, lm, &p), expected);
 }

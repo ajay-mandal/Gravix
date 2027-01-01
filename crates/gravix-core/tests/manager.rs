@@ -2454,6 +2454,83 @@ mod files {
             assert!(got.unwrap() == body(MIB));
         }
 
+        /// A site that takes the login, then redirects to another (a signed
+        /// CDN link, say), never has its login sent there.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn login_stays_behind_when_the_site_redirects_after_it() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            other.file("/app.bin", Resource::new(4 * MIB));
+            env.server.route(
+                "/go",
+                Route::LockedRedirect(Auth::basic(ME_PW), other.url("/app.bin")),
+            );
+            env.save_login("me", "pw", false).await;
+
+            let got = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await;
+
+            let sent = other.requests("/app.bin");
+            assert_eq!(
+                (
+                    got.unwrap() == body(4 * MIB),
+                    sent.len() > 1,
+                    sent.iter().filter(|r| r.authorization.is_some()).count()
+                ),
+                (true, true, 0)
+            );
+        }
+
+        /// The first site's login can't be sent on, and a chain of logins is
+        /// not supported.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn site_asking_for_a_login_after_another_is_unsupported() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            other.file("/app.bin", locked(MIB));
+            env.server.route(
+                "/go",
+                Route::LockedRedirect(Auth::basic(ME_PW), other.url("/app.bin")),
+            );
+            env.save_login("me", "pw", false).await;
+
+            let e = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await
+                .unwrap_err();
+
+            let sent: Vec<_> = other
+                .requests("/app.bin")
+                .into_iter()
+                .map(|r| r.authorization)
+                .collect();
+            assert_eq!(
+                (e.code, e.origin, sent),
+                (ErrorCode::UnsupportedUrl, None, vec![None])
+            );
+        }
+
+        /// A page reached through a login still needs it, though the login
+        /// stays behind at the redirect: not for yt-dlp.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn page_reached_through_a_login_and_a_redirect_is_not_for_yt_dlp() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            env.server.route(
+                "/go",
+                Route::LockedRedirect(Auth::basic(ME_PW), other.url("/watch")),
+            );
+            env.save_login("me", "pw", false).await;
+
+            let e = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await
+                .unwrap_err();
+
+            assert_eq!(e.code, ErrorCode::UnsupportedUrl);
+        }
+
         #[rstest::rstest]
         #[case::remembered(true, true)]
         #[case::session_only(false, false)]

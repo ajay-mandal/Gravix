@@ -131,7 +131,7 @@ States mean:
 - **`save_credentials`** keeps a user name and password for a site that asks for an HTTP Basic login (`credentials_required`, whose `origin` says which site):
   - `origin`: any http(s) link to the site; only its scheme, host and port count.
   - `remember: true` saves it in the macOS Keychain (account = origin), so it survives restarts; `false` keeps it in memory until the app quits. Nothing goes to the database.
-  - It is sent only to that site, and only after the site answers 401 with a `Basic` challenge: the first request of each run goes without it. A redirect to another site asks for that site's.
+  - It is sent only to that site, and only after the site answers 401 with a `Basic` challenge: the first request of each run goes without it. A redirect to another site asks for that site's. When the site takes the login and then redirects to another (a signed download link, say), the login is not sent there; if that other site asks for a login too, the download fails with `unsupported_url`.
   - Then `retry_download` (or `resume_download`) the download. A refused login gives `credentials_required` again, with a different message.
   - A user name can't contain `:`. Unsigned development builds may make macOS ask again for Keychain access after each rebuild.
   - Digest and other schemes aren't supported: those sites keep failing as before (`login_required` from the engine, or yt-dlp's error).
