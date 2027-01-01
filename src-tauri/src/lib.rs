@@ -50,7 +50,7 @@ async fn cancel_download(manager: State<'_, Manager>, id: String) -> CmdResult<D
     manager.cancel(&id).await
 }
 
-/// Start a failed or canceled download from scratch.
+/// Start a download again from scratch: failed, canceled, paused or completed.
 #[tauri::command]
 async fn retry_download(manager: State<'_, Manager>, id: String) -> CmdResult<Download> {
     manager.retry(&id).await
@@ -67,6 +67,12 @@ async fn set_speed_limit(manager: State<'_, Manager>, id: String, speed_limit: u
 #[tauri::command]
 async fn remove_download(manager: State<'_, Manager>, id: String, delete_file: bool) -> CmdResult<()> {
     manager.remove(&id, delete_file).await
+}
+
+/// Remove every completed download from the list; their files stay.
+#[tauri::command]
+async fn remove_completed(manager: State<'_, Manager>) -> CmdResult<()> {
+    manager.remove_completed().await
 }
 
 /// Every download, newest first.
@@ -173,6 +179,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         cancel_download,
         retry_download,
         remove_download,
+        remove_completed,
         set_speed_limit,
         list_downloads,
         get_download,
@@ -410,6 +417,20 @@ mod tests {
         invoke(&h, "remove_download", json!({ "id": id, "deleteFile": false })).unwrap();
 
         wait_until(&seen, |(_, p)| *p == json!({ "id": id }));
+    }
+
+    #[test]
+    fn remove_completed_removes_a_finished_download() {
+        let h = harness();
+        let seen = record(&h, &[events::DOWNLOAD_UPDATED]);
+        let id = start_slow(&h);
+        wait_until(&seen, |(_, d)| {
+            d["id"] == id.as_str() && d["state"] == "completed"
+        });
+
+        invoke(&h, "remove_completed", json!({})).unwrap();
+
+        assert_eq!(invoke(&h, "list_downloads", json!({})), Ok(json!([])));
     }
 
     #[test]

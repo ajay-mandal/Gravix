@@ -514,7 +514,7 @@ queue ("Download later").
 Still to do, in this order:
 | # | Item | WP | Phase | Where |
 |---|---|---|---|---|
-| 1 | Restart a finished or paused download from zero (XDM `restartDownload`: paused, failed, finished), change the output file, delete all completed | 2.5 | M | core |
+| 1 | Done: restart (`retry` of a paused or completed download) and `remove_completed`. XDM's `changeOutputFile` is an empty stub: nothing to port | 2.5 | M | core |
 | 2 | Connection timeout setting (XDM `networkTimeout`, seconds; today fixed 30 s connect, 60 s read) | 2.5 | M | core |
 | 3 | Prevent sleep while anything downloads (XDM `keepAwake`), yt-dlp jobs included | §3 | M | core |
 | 4 | Site login for yt-dlp pages (user name and password through the config on stdin) | 4.3 | M | core |

@@ -30,6 +30,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 | `resume_download` | `id: string` | `Download` (state `queued`) | `not_found`, `invalid_state` |
 | `cancel_download` | `id: string` | `Download` (state `canceled`) | `not_found`, `invalid_state` |
 | `retry_download` | `id: string` | `Download` (state `queued`) | `not_found`, `invalid_state` |
+| `remove_completed` | none | `null` | `storage` |
 | `remove_download` | `id: string`, `deleteFile: boolean` | `null` | `not_found`, `io` |
 | `set_speed_limit` | `id: string`, `speedLimit: number` (KiB/s, `0` = none) | `Download` | `not_found` |
 | `list_downloads` | none | `Download[]`, newest first | `storage` |
@@ -77,6 +78,8 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 
   If the server answers with an error or not at all, that start goes to yt-dlp and `kind` stays `null`, so the next start asks again. For a file, the title (the file name), the size and `resumable` fill in through `download-updated` when the server answers. For media, the title, thumbnail and sizes fill in when yt-dlp starts.
 - **`pause_download`, `cancel_download`, `remove_download`** stop the download's processes and wait for them to exit, then resolve with the final state. This takes up to about 3 s.
+- **`retry_download`** of a completed download downloads it again; the finished file stays, and the new one gets a free name (`name (1).ext`) unless `overwriteExisting` is on.
+- **`remove_completed`** removes every completed download from the list, with a `download-removed` event each; the files stay (XDM's "delete completed").
 - **`remove_download`** with `deleteFile: true` also deletes the finished file (completed downloads only). Partial data (yt-dlp's work folder, a file's `<name>.part`) is always deleted.
 - **Files in progress** sit in the output folder as `<name>.part`, preallocated to the full size, and are renamed when complete. A file is resumed only when the server still serves the same file: same size, and same ETag (or Last-Modified). If it changed, the download starts over. If the link now answers with a web page or an error, the download fails with the part file kept, so a later resume can still continue.
 - **`set_speed_limit`** works in any state. A running file download follows at once (and a `download-updated` event carries the new value); otherwise it applies from the next start. yt-dlp downloads are not limited.
@@ -126,7 +129,7 @@ queued → starting → downloading → processing → completed
 | pause | queued, starting, downloading, processing | `paused`; partial data kept |
 | resume | paused, failed | `queued`; continues from partial data with the same format |
 | cancel | queued, starting, downloading, processing, paused, failed | `canceled`; partial data deleted |
-| retry | failed, canceled | `queued`; fresh start, and the format is chosen again |
+| retry | failed, canceled, paused, completed | `queued`; fresh start, and the format is chosen again (XDM's "restart" for paused and completed) |
 | remove | any | deleted from the list (stopped first) |
 
 Anything else rejects with `invalid_state`. When the app restarts, downloads that were running come back as `paused`.

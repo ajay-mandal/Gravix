@@ -433,10 +433,13 @@ impl Manager {
         Ok(d)
     }
 
-    /// Start a failed or canceled download from scratch, choosing the format again.
+    /// Start a download again from scratch, choosing the format again: a
+    /// failed or canceled one, or (XDM's restart) a paused or completed one.
+    /// Partial data is deleted; a completed download's file stays, and the new
+    /// one is named as any other.
     ///
     /// # Errors
-    /// `NotFound`; `InvalidState` unless it is failed or canceled.
+    /// `NotFound`; `InvalidState` when it is queued or running.
     pub async fn retry(&self, id: &str) -> Result<Download> {
         self.requeue(id, Action::Retry).await
     }
@@ -455,15 +458,32 @@ impl Manager {
         drop(reg);
         inner.kick.notify_one();
         inner.remove_work_dir(id).await;
-        let _ = inner
-            .events
-            .send(CoreEvent::DownloadRemoved { id: id.to_string() });
+        inner.emit_removed(id);
         if delete_file && let Some(file) = d.file_path.filter(|_| d.state == DownloadState::Completed) {
             match tokio::fs::remove_file(&file).await {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    /// Remove every completed download from the list; their files stay
+    /// (XDM's "delete completed").
+    ///
+    /// # Errors
+    /// `Storage`.
+    pub async fn remove_completed(&self) -> Result<()> {
+        let inner = &self.inner;
+        // Held throughout, so none leaves `completed` (by a retry) meanwhile.
+        let reg = inner.registry.lock().await;
+        for d in inner.store.list()? {
+            if d.state == DownloadState::Completed {
+                inner.store.delete(&d.id)?;
+                inner.emit_removed(&d.id);
+            }
+        }
+        drop(reg);
         Ok(())
     }
 
@@ -871,6 +891,12 @@ impl Inner {
             _ => {}
         }
         engine::discard(&self.store, id).await;
+    }
+
+    fn emit_removed(&self, id: &str) {
+        let _ = self
+            .events
+            .send(CoreEvent::DownloadRemoved { id: id.to_string() });
     }
 
     fn emit_updated(&self, d: &Download) {

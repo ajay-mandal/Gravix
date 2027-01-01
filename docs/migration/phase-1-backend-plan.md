@@ -163,7 +163,7 @@ queued → starting → downloading → processing → completed
 | pause | queued, starting, downloading, processing | stop process group, keep temp dir → `paused` |
 | resume | paused, failed | → `queued` (same resolved format, same temp dir) |
 | cancel | queued, starting, downloading, processing, paused, failed | stop, delete temp dir → `canceled` |
-| retry | failed, canceled | delete temp dir, reset progress, **clear `resolved_format`** (so a `format_unavailable` failure can't repeat forever) → `queued` |
+| retry | failed, canceled, paused, completed (XDM's restart; added in phase 2) | delete temp dir, reset progress, **clear `resolved_format`** (so a `format_unavailable` failure can't repeat forever) → `queued` |
 | remove | any (stops it first if active) | delete row; optionally delete the finished file |
 
 Anything else returns `invalid_state`. All of it is checked in one `transition_allowed()` with a unit test per row.

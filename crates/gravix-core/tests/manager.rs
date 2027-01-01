@@ -471,6 +471,77 @@ mod control {
         assert_eq!(formats.lines().nth(1), Some("137+140"));
     }
 
+    /// XDM's restart: a paused page starts over, choosing the format again
+    /// (a resume reuses the chosen one).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_paused_page_chooses_the_format_again() {
+        let env = env().await;
+        let d = env.start("resumable").await;
+        env.wait_for_pids(&d.id).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.retry(&d.id).await.unwrap();
+        env.wait_for_pids(&d.id).await;
+
+        let formats =
+            std::fs::read_to_string(env.data.join("tmp").join(format!("{}.formats", d.id))).unwrap();
+        let runs: Vec<&str> = formats.lines().collect();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1], runs[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_completed_page_is_downloaded_again() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+        let first = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        env.manager.retry(&d.id).await.unwrap();
+        let second = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_ne!(first.file_path, second.file_path);
+        assert!(Path::new(&first.file_path.unwrap()).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_completed_downloads_keeps_the_others() {
+        let mut env = env().await;
+        // One after another: waiting skips other downloads' events.
+        let done = env.start("ok").await;
+        env.wait_for(&done.id, DownloadState::Completed).await;
+        let failed = env.start("private").await;
+        env.wait_for(&failed.id, DownloadState::Failed).await;
+        let paused = env.start("hang").await;
+        env.wait_for(&paused.id, DownloadState::Downloading).await;
+        env.manager.pause(&paused.id).await.unwrap();
+
+        env.manager.remove_completed().await.unwrap();
+
+        let mut left: Vec<String> = env
+            .manager
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        left.sort();
+        let mut expected = vec![failed.id, paused.id];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_completed_downloads_keeps_their_files() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        env.manager.remove_completed().await.unwrap();
+
+        assert!(Path::new(&done.file_path.unwrap()).exists());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn resume_during_second_stream_reaches_full_size() {
         let mut env = env().await;
@@ -783,11 +854,12 @@ mod queue {
     #[tokio::test(flavor = "multi_thread")]
     async fn stopped_queue_leaves_other_downloads_running() {
         let mut env = env().await;
-        let member = env.later("hang").await;
+        // One after another: waiting skips other downloads' events.
         let other = env.start("hang").await;
+        env.wait_for(&other.id, DownloadState::Downloading).await;
+        let member = env.later("hang").await;
         env.manager.start_queue().await.unwrap();
         env.wait_for(&member.id, DownloadState::Downloading).await;
-        env.wait_for(&other.id, DownloadState::Downloading).await;
 
         env.manager.stop_queue().await.unwrap();
 
@@ -1643,6 +1715,60 @@ mod files {
             paused.downloaded_bytes >= MIB as u64,
             "{}",
             paused.downloaded_bytes
+        );
+    }
+
+    /// XDM's restart: the paused file is downloaded again from its first
+    /// byte, not resumed from the 4 MiB it had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_paused_file_starts_from_zero() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 4 * MIB as u64).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.retry(&d.id).await.unwrap();
+        let first = env.wait_for_progress(&d.id, |_| true).await;
+
+        assert!(
+            first.downloaded_bytes < 4 * MIB as u64,
+            "{}",
+            first.downloaded_bytes
+        );
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_paused_file_completes_the_same_bytes() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, MIB as u64).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.retry(&d.id).await.unwrap();
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert!(std::fs::read(env.out.join("big.bin")).unwrap() == body(8 * MIB));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_completed_file_is_downloaded_again_beside_it() {
+        let mut env = env().await;
+        let url = env.server.file("/small.bin", Resource::new(1000));
+        let d = env.start_url(&url).await;
+        let first = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        env.manager.retry(&d.id).await.unwrap();
+        let second = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(
+            (
+                std::fs::read(first.file_path.unwrap()).unwrap() == body(1000),
+                std::fs::read(second.file_path.unwrap()).unwrap() == body(1000),
+            ),
+            (true, true)
         );
     }
 
