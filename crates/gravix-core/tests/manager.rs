@@ -1667,6 +1667,338 @@ mod files {
             );
         }
 
+        mod logins {
+            use std::time::Instant;
+
+            use super::super::super::tls::TlsFront;
+            use super::*;
+
+            const USER: &str = "me";
+            /// Every kind of byte a login can trip on: `%`, a space, quotes,
+            /// URL delimiters and a non-ASCII letter.
+            const PASSWORD: &str = "p%40 w'\"#/:@é";
+            /// `PASSWORD` percent-encoded, as yt-dlp's proxy URL carries it.
+            const ENCODED: &str = "p%2540%20w%27%22%23%2F%3A%40%C3%A9";
+
+            fn login() -> Option<String> {
+                Some(format!("{USER}:{PASSWORD}"))
+            }
+
+            impl Env {
+                async fn save_proxy_login(&self, remember: bool) {
+                    self.manager
+                        .save_proxy_credentials(USER, PASSWORD, remember)
+                        .await
+                        .unwrap();
+                }
+
+                /// The proxy login each request for `path` came with.
+                fn proxy_logins_of(server: &TestServer, path: &str) -> Vec<Option<String>> {
+                    server.requests(path).into_iter().map(|l| l.proxy_login).collect()
+                }
+
+                /// Download `url` through the test server (served as `/app.bin`).
+                async fn fetch_app(&mut self, url: &str) -> Result<Vec<u8>, CoreError> {
+                    self.server.file("/app.bin", Resource::new(4 * MIB));
+                    self.result_of(url, DownloadOptions::default()).await
+                }
+            }
+
+            #[rstest::rstest]
+            #[case::http("http://{addr}", "http://files.invalid/app.bin")]
+            #[case::socks5h("socks5h://{addr}", "http://files.invalid/app.bin")]
+            #[case::socks5("socks5://{addr}", "http://127.0.0.1:9/app.bin")]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_reaches_the_proxy(#[case] proxy: &str, #[case] url: &str) {
+                let mut env = env().await;
+                env.server.require_proxy_login(USER, PASSWORD);
+                env.set_proxy(manual(&proxy.replace("{addr}", env.server_addr())))
+                    .await;
+                env.save_proxy_login(false).await;
+
+                let got = env.fetch_app(url).await;
+
+                let sent = Env::proxy_logins_of(&env.server, "/app.bin");
+                assert_eq!(
+                    (
+                        got.unwrap() == body(4 * MIB),
+                        sent.len() > 1,
+                        sent.iter().all(|l| *l == login())
+                    ),
+                    (true, true, true)
+                );
+            }
+
+            /// An https link goes through CONNECT, with the login; the client
+            /// of a download that skips certificate checks has it too.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_opens_a_tunnel_for_https() {
+                let mut env = env().await;
+                let front = TlsFront::start(&env.server.base).await;
+                env.server.require_proxy_login(USER, PASSWORD);
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(false).await;
+                env.server.file("/app.bin", Resource::new(MIB));
+                let options = DownloadOptions {
+                    ignore_certificate_errors: Some(true),
+                    ..Default::default()
+                };
+
+                let got = env.result_of(&format!("{}/app.bin", front.base), options).await;
+
+                let tunnels = Env::proxy_logins_of(&env.server, "CONNECT");
+                assert_eq!(
+                    (
+                        got.unwrap() == body(MIB),
+                        !tunnels.is_empty(),
+                        tunnels.iter().all(|l| *l == login())
+                    ),
+                    (true, true, true)
+                );
+            }
+
+            /// A proxy that wants a login, or refuses the saved one, fails the
+            /// download at once instead of being waited out as an outage: a
+            /// 407 answer, a 407 to CONNECT, or a SOCKS5 handshake.
+            #[rstest::rstest]
+            #[case::http_none("http://{addr}", "http://files.invalid/app.bin", None)]
+            #[case::http_wrong("http://{addr}", "http://files.invalid/app.bin", Some("wrong"))]
+            #[case::tunnel_none("http://{addr}", "https://127.0.0.1:9/app.bin", None)]
+            #[case::tunnel_wrong("http://{addr}", "https://127.0.0.1:9/app.bin", Some("wrong"))]
+            #[case::socks5_none("socks5://{addr}", "http://127.0.0.1:9/app.bin", None)]
+            #[case::socks5_wrong("socks5://{addr}", "http://127.0.0.1:9/app.bin", Some("wrong"))]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_asking_for_a_login_fails_at_once(
+                #[case] proxy: &str,
+                #[case] url: &str,
+                #[case] saved: Option<&str>,
+            ) {
+                let mut env = env().await;
+                env.server.require_proxy_login(USER, PASSWORD);
+                env.set_proxy(manual(&proxy.replace("{addr}", env.server_addr())))
+                    .await;
+                if let Some(password) = saved {
+                    env.manager
+                        .save_proxy_credentials(USER, password, false)
+                        .await
+                        .unwrap();
+                }
+                let started = Instant::now();
+
+                let e = env.fetch_app(url).await.unwrap_err();
+
+                // The test offline limit is 6 s.
+                assert_eq!(
+                    (e.code, started.elapsed() < Duration::from_secs(3)),
+                    (ErrorCode::ProxyLoginRequired, true)
+                );
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_stays_with_its_proxy() {
+                let mut env = env().await;
+                let other = TestServer::start().await;
+                other.file("/app.bin", Resource::new(MIB));
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(false).await;
+                env.set_proxy(manual(&other.base)).await;
+
+                let got = env
+                    .result_of("http://files.invalid/app.bin", DownloadOptions::default())
+                    .await;
+
+                let mut sent = Env::proxy_logins_of(&other, "/app.bin");
+                sent.dedup();
+                assert_eq!((got.is_ok(), sent), (true, vec![None]));
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_returns_with_its_proxy() {
+                let mut env = env().await;
+                let other = TestServer::start().await;
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(false).await;
+                env.set_proxy(manual(&other.base)).await;
+                env.set_proxy(manual(&env.server.base)).await;
+
+                env.fetch_app("http://files.invalid/app.bin").await.unwrap();
+
+                let mut sent = Env::proxy_logins_of(&env.server, "/app.bin");
+                sent.dedup();
+                assert_eq!(sent, [login()]);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn removed_proxy_login_is_not_sent() {
+                let mut env = env().await;
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(true).await;
+                env.manager.remove_proxy_credentials().await.unwrap();
+
+                env.fetch_app("http://files.invalid/app.bin").await.unwrap();
+
+                let mut sent = Env::proxy_logins_of(&env.server, "/app.bin");
+                sent.dedup();
+                assert_eq!(sent, [None]);
+            }
+
+            #[rstest::rstest]
+            #[case::remembered(true, login())]
+            #[case::session_only(false, None)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_after_a_restart(#[case] remember: bool, #[case] expected: Option<String>) {
+                let env = env().await;
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(remember).await;
+                let mut env = env.reopen().await;
+
+                env.fetch_app("http://files.invalid/app.bin").await.unwrap();
+
+                let mut sent = Env::proxy_logins_of(&env.server, "/app.bin");
+                sent.dedup();
+                assert_eq!(sent, [expected]);
+            }
+
+            #[rstest::rstest]
+            #[case::system(ProxySetting::System, false)]
+            #[case::none(ProxySetting::None, false)]
+            #[case::system_remove(ProxySetting::System, true)]
+            #[case::none_remove(ProxySetting::None, true)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_needs_a_manual_proxy(#[case] proxy: ProxySetting, #[case] remove: bool) {
+                let env = env().await;
+                env.set_proxy(proxy).await;
+
+                let got = if remove {
+                    env.manager.remove_proxy_credentials().await
+                } else {
+                    env.manager.save_proxy_credentials(USER, PASSWORD, false).await
+                };
+
+                assert_eq!(code(got), ErrorCode::InvalidSettings);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_user_name_with_a_colon_is_refused() {
+                let env = env().await;
+                env.set_proxy(manual(&env.server.base)).await;
+
+                let got = env
+                    .manager
+                    .save_proxy_credentials("me:you", PASSWORD, false)
+                    .await;
+
+                assert_eq!(code(got), ErrorCode::InvalidSettings);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_after_shutdown_is_refused() {
+                let env = env().await;
+                env.set_proxy(manual(&env.server.base)).await;
+                env.manager.shutdown().await;
+
+                let saved = env.manager.save_proxy_credentials(USER, PASSWORD, false).await;
+                let removed = env.manager.remove_proxy_credentials().await;
+
+                assert_eq!(
+                    (code(saved), code(removed)),
+                    (ErrorCode::InvalidState, ErrorCode::InvalidState)
+                );
+            }
+
+            /// The fake yt-dlp names the proxy it got in the title: from a
+            /// config on stdin, as Gravix passes a proxy with a login, when
+            /// fetching a page, a playlist's entry again, and downloading.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_reaches_yt_dlp() {
+                let mut env = env().await;
+                // No proxy listens at 1080: the probe fails and leaves the page to yt-dlp.
+                env.set_proxy(manual("http://127.0.0.1:1080")).await;
+                env.save_proxy_login(false).await;
+
+                let page = env
+                    .manager
+                    .fetch_metadata(&env.url("proxy"), false)
+                    .await
+                    .unwrap()
+                    .title;
+                let entry = env
+                    .manager
+                    .fetch_metadata(&env.url("playlist-proxy"), false)
+                    .await
+                    .unwrap()
+                    .title;
+                let d = env.start("proxy").await;
+                let done = env.wait_for(&d.id, DownloadState::Completed).await.title;
+
+                let title = Some(format!("proxy http://{USER}:{ENCODED}@127.0.0.1:1080/"));
+                assert_eq!((page, entry, done), (title.clone(), title.clone(), title));
+            }
+
+            /// yt-dlp's "Reading options from STDIN" line, printed first, never
+            /// stands in for its error.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn failing_page_through_a_proxy_login_keeps_its_error() {
+                let env = env().await;
+                env.set_proxy(manual("http://127.0.0.1:1080")).await;
+                env.save_proxy_login(false).await;
+
+                let e = env
+                    .manager
+                    .fetch_metadata(&env.url("private"), false)
+                    .await
+                    .unwrap_err();
+
+                assert_eq!(
+                    (e.code, e.message.contains("STDIN")),
+                    (ErrorCode::Unavailable, false)
+                );
+            }
+
+            /// The proxy's login reaches neither the database nor events, for
+            /// a file download or a page (whose title doesn't echo the proxy).
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_is_kept_nowhere() {
+                let mut env = env().await;
+                env.server.require_proxy_login(USER, PASSWORD);
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(true).await;
+                env.server.file("/app.bin", Resource::new(MIB));
+                let mut seen = Vec::new();
+
+                for url in ["http://files.invalid/app.bin", env.url("ok").as_str()] {
+                    let d = env.start_url(url).await;
+                    loop {
+                        let event = tokio::time::timeout(WAIT, env.events.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        seen.push(serde_json::to_string(&event).unwrap());
+                        if let CoreEvent::DownloadUpdated { download } = event
+                            && download.id == d.id
+                            && download.state == DownloadState::Completed
+                        {
+                            break;
+                        }
+                    }
+                }
+                env.manager.shutdown().await;
+
+                let mut kept = seen.join("\n").into_bytes();
+                for entry in std::fs::read_dir(&env.data).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_file() {
+                        kept.extend(std::fs::read(path).unwrap());
+                    }
+                }
+                let found: Vec<&str> = [PASSWORD, ENCODED, "p%40"]
+                    .into_iter()
+                    .filter(|needle| kept.windows(needle.len()).any(|w| w == needle.as_bytes()))
+                    .collect();
+                assert_eq!(found, Vec::<&str>::new());
+            }
+        }
+
         /// A refused proxy's password stays out of the error, which is shown
         /// and logged: each refusal, not only the one for credentials.
         #[rstest::rstest]
@@ -2247,7 +2579,11 @@ mod files {
 
             /// Start `url` and return how it ended: `Ok` with the file's
             /// bytes, or the download's error.
-            async fn result_of(&mut self, url: &str, options: DownloadOptions) -> Result<Vec<u8>, CoreError> {
+            pub(super) async fn result_of(
+                &mut self,
+                url: &str,
+                options: DownloadOptions,
+            ) -> Result<Vec<u8>, CoreError> {
                 let d = self.manager.start_download(url, options).await.unwrap();
                 let done = self.finish(&d.id).await;
                 match done.state {

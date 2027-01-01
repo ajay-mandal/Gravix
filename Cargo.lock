@@ -1309,6 +1309,7 @@ dependencies = [
  "http",
  "keyring-core",
  "libc",
+ "percent-encoding",
  "proptest",
  "reqwest",
  "rstest",

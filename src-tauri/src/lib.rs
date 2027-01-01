@@ -114,6 +114,26 @@ async fn remove_credentials(manager: State<'_, Manager>, origin: String) -> CmdR
     manager.remove_credentials(&origin).await
 }
 
+/// Save the manual proxy's user name and password; `remember` keeps them in
+/// the Keychain, otherwise they last for this session.
+#[tauri::command]
+async fn save_proxy_credentials(
+    manager: State<'_, Manager>,
+    username: String,
+    password: String,
+    remember: bool,
+) -> CmdResult<()> {
+    manager
+        .save_proxy_credentials(&username, &password, remember)
+        .await
+}
+
+/// Forget the manual proxy's user name and password.
+#[tauri::command]
+async fn remove_proxy_credentials(manager: State<'_, Manager>) -> CmdResult<()> {
+    manager.remove_proxy_credentials().await
+}
+
 /// Where yt-dlp, ffmpeg and Deno were found; `refresh` searches again first.
 #[tauri::command]
 async fn tools_status(manager: State<'_, Manager>, refresh: Option<bool>) -> CmdResult<ToolsStatus> {
@@ -142,6 +162,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         update_settings,
         save_credentials,
         remove_credentials,
+        save_proxy_credentials,
+        remove_proxy_credentials,
         tools_status,
     ])
 }
@@ -556,6 +578,66 @@ mod tests {
                 error_code(invoke(&h, "fetch_metadata", json!({ "url": url })))
             ),
             (Ok(Value::Null), json!("credentials_required"))
+        );
+    }
+
+    /// The test server as a manual proxy that wants the login me:pw; returns
+    /// a link only it serves.
+    fn locked_proxy(h: &Harness) -> String {
+        h.server.file("/app.bin", server::Resource::new(1024));
+        h.server.require_proxy_login("me", "pw");
+        let mut settings = invoke(h, "get_settings", json!({})).unwrap();
+        settings["proxy"] = json!({ "mode": "manual", "url": h.server.base });
+        invoke(h, "update_settings", json!({ "settings": settings })).unwrap();
+        "http://files.invalid/app.bin".into()
+    }
+
+    fn save_proxy_login(h: &Harness) -> Result<Value, Value> {
+        let args = json!({ "username": "me", "password": "pw", "remember": true });
+        invoke(h, "save_proxy_credentials", args)
+    }
+
+    #[test]
+    fn proxy_without_a_login_asks_for_one() {
+        let h = harness();
+        let url = locked_proxy(&h);
+
+        assert_eq!(
+            error_code(invoke(&h, "fetch_metadata", json!({ "url": url }))),
+            json!("proxy_login_required")
+        );
+    }
+
+    #[test]
+    fn save_proxy_credentials_logs_in_to_the_proxy() {
+        let h = harness();
+        let url = locked_proxy(&h);
+
+        let saved = save_proxy_login(&h);
+
+        assert_eq!(
+            (
+                saved,
+                invoke(&h, "fetch_metadata", json!({ "url": url })).unwrap()["kind"].clone()
+            ),
+            (Ok(Value::Null), json!("file"))
+        );
+    }
+
+    #[test]
+    fn remove_proxy_credentials_forgets_the_login() {
+        let h = harness();
+        let url = locked_proxy(&h);
+        save_proxy_login(&h).unwrap();
+
+        let removed = invoke(&h, "remove_proxy_credentials", json!({}));
+
+        assert_eq!(
+            (
+                removed,
+                error_code(invoke(&h, "fetch_metadata", json!({ "url": url })))
+            ),
+            (Ok(Value::Null), json!("proxy_login_required"))
         );
     }
 

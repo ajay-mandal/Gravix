@@ -45,7 +45,8 @@ pub(crate) fn spawn_error(tool: &str, e: &std::io::Error) -> CoreError {
 /// # Errors
 /// `ToolMissing`, `Timeout`, a classified yt-dlp error, or `UnsupportedUrl`
 /// for a plain file link that isn't audio or video.
-/// `proxy` is yt-dlp's `--proxy` value ([`crate::model::ProxySetting::yt_dlp_value`]).
+/// `proxy` is yt-dlp's `--proxy` value, with the proxy's login if it has one
+/// ([`crate::http::yt_dlp_proxy`]).
 pub(crate) async fn fetch_metadata(
     url: &str,
     tools: &ToolPaths,
@@ -80,8 +81,9 @@ async fn run_json(
 ) -> Result<Value> {
     let program = require_yt_dlp(tools)?;
     let argv = args::metadata_args(url, tools, cookies, proxy, ignore_certificate_errors);
-    let mut child = process::command(program, &argv, &tools.child_path())
-        .spawn()
+    let cmd = process::command(program, &argv, &tools.child_path());
+    let mut child = process::spawn_with_input(cmd, args::stdin_config(proxy).as_deref())
+        .await
         .map_err(|e| spawn_error("yt-dlp", &e))?;
     let pgid = child.id().unwrap_or_default();
     let stdout = child.stdout.take();

@@ -29,6 +29,9 @@ pub enum ErrorCode {
     /// none is saved for it, or it refused the saved one. `CoreError::origin`
     /// names the site: save a login for it, then retry.
     CredentialsRequired,
+    /// The manual proxy wants a user name and password and none is saved for
+    /// it, or it refused the saved one: save a proxy login, then retry.
+    ProxyLoginRequired,
     /// HTTP 403 from the media host.
     Forbidden,
     /// The requested format does not exist for this media.

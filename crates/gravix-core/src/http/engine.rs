@@ -193,8 +193,8 @@ where
 
 /// A probe error means no response (the network is down), so probe again,
 /// with the segments' backoff, until [`OFFLINE_LIMIT`] has passed: the rule a
-/// run follows for an outage. A refused certificate or login is returned at
-/// once.
+/// run follows for an outage. A refused certificate or login (the site's or
+/// the proxy's) is returned at once.
 /// `Err` is `stop`'s output.
 async fn wait_for_an_answer<F: Future + Unpin>(
     job: &FileJob<'_>,
@@ -203,10 +203,12 @@ async fn wait_for_an_answer<F: Future + Unpin>(
 ) -> std::result::Result<Result<Probe>, F::Output> {
     let started = Instant::now();
     let mut fails = 0;
-    while probe
-        .as_ref()
-        .is_err_and(|e| !matches!(e.code, ErrorCode::Certificate | ErrorCode::CredentialsRequired))
-        && started.elapsed() < OFFLINE_LIMIT
+    while probe.as_ref().is_err_and(|e| {
+        !matches!(
+            e.code,
+            ErrorCode::Certificate | ErrorCode::CredentialsRequired | ErrorCode::ProxyLoginRequired
+        )
+    }) && started.elapsed() < OFFLINE_LIMIT
     {
         fails += 1;
         tracing::info!(id = job.id, fails, "no answer from the server; trying again");
@@ -850,7 +852,7 @@ async fn work(
                     () = cancelled(cancel) => return End::Cancelled,
                     r = req.send() => match r {
                         Ok(r) => r,
-                        Err(e) => return End::Failed(Failure::Offline(transport_error(&e))),
+                        Err(e) => return End::Failed(no_answer(&e)),
                     },
                 }
             }
@@ -879,6 +881,20 @@ async fn work(
             Streamed::Extended => continue 'connect,
             Streamed::End(end) => return end,
         }
+    }
+}
+
+/// No response: an outage, waited out; but a proxy that refused its login
+/// fails at once, as a refusing status does.
+fn no_answer(e: &reqwest::Error) -> Failure {
+    let error = transport_error(e);
+    if error.code == ErrorCode::ProxyLoginRequired {
+        Failure::Status {
+            error,
+            retryable: false,
+        }
+    } else {
+        Failure::Offline(error)
     }
 }
 

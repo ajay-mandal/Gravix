@@ -19,7 +19,7 @@ use tokio::process::Child;
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, broadcast, oneshot, watch};
 
 use crate::categories;
-use crate::credentials::{Credentials, Logins, parse_origin};
+use crate::credentials::{Credentials, Logins, parse_origin, proxy_key};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::http::engine::{self, FileJob};
 use crate::http::{self, Limiter, Probe, Target};
@@ -33,7 +33,7 @@ use crate::progress::ProgressTracker;
 use crate::store::Store;
 use crate::tools::ToolPaths;
 use crate::url::normalize_link;
-use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, needs_ffmpeg};
+use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, needs_ffmpeg, stdin_config};
 use crate::ytdlp::parse::{Line, classify_error, parse_line};
 use crate::ytdlp::{self, require_yt_dlp, spawn_error};
 
@@ -79,6 +79,11 @@ struct Inner {
     client: std::sync::RwLock<reqwest::Client>,
     /// Site logins: the Keychain's and this session's.
     logins: Arc<Logins>,
+    /// Manual proxies' logins, by address.
+    proxy_logins: Logins,
+    /// The manual proxy's login, if one is saved: in `client`, and given to
+    /// yt-dlp. Changed with `client`.
+    proxy_login: std::sync::RwLock<Option<Credentials>>,
     /// Global speed limit for file downloads.
     limiter: Arc<Limiter>,
     /// `maxSegments`, read live by running file downloads.
@@ -175,14 +180,21 @@ impl Manager {
         let store = Store::open(&data_dir.join(DB_FILE))?;
         let mut settings = store.load_settings()?.unwrap_or_default();
         let tools = ToolPaths::resolve(&settings, &data_dir.join(BIN_DIR));
+        // Read only for a manual proxy: other users' Keychains are never touched.
+        let proxy_logins = Logins::for_proxies(logins.clone());
+        let mut proxy_login = match manual_proxy_key(&settings.proxy) {
+            Some(key) => proxy_logins.get(&key).await,
+            None => None,
+        };
         // A stored proxy was checked when saved; should it fail anyway, the
         // system's keeps the app usable, for yt-dlp too, until it is fixed.
-        let client = match http::client(&settings.proxy, false) {
+        let client = match http::client(&settings.proxy, proxy_login.as_ref(), false) {
             Ok(client) => client,
             Err(e) => {
                 tracing::warn!(error = %e.message, "the proxy setting is unusable; using the system's");
                 settings.proxy = ProxySetting::System;
-                http::client(&settings.proxy, false)?
+                proxy_login = None;
+                http::client(&settings.proxy, None, false)?
             }
         };
         let limiter = Arc::new(Limiter::new(settings.speed_limit.saturating_mul(1024)));
@@ -198,6 +210,8 @@ impl Manager {
             tools: RwLock::new(tools),
             client: std::sync::RwLock::new(client),
             logins: Arc::new(Logins::new(logins)),
+            proxy_logins,
+            proxy_login: std::sync::RwLock::new(proxy_login),
             limiter,
             max_segments,
             limits: StdMutex::new(HashMap::new()),
@@ -262,15 +276,12 @@ impl Manager {
         if let Some(e) = login_error(&probe, probe.as_ref().ok().and_then(|p| p.target(false))) {
             return Err(e);
         }
-        let (cookies, proxy) = {
-            let s = self.inner.settings.read().await;
-            (s.cookies_from_browser.clone(), s.proxy.clone())
-        };
+        let (cookies, proxy) = self.inner.yt_dlp_options().await;
         ytdlp::fetch_metadata(
             &url,
             &tools,
             cookies.as_deref(),
-            proxy.yt_dlp_value(),
+            proxy.as_deref(),
             ignore_certificate_errors,
         )
         .await
@@ -471,6 +482,47 @@ impl Manager {
         Ok(d)
     }
 
+    /// Save a user name and password for the manual proxy: with `remember`,
+    /// in the Keychain; otherwise for this session. Sent only to that proxy
+    /// (its scheme, host and port), by file downloads and yt-dlp alike.
+    ///
+    /// # Errors
+    /// `InvalidSettings` when no manual proxy is set, for a user name with a
+    /// colon, or `remember` where no Keychain is available; `Storage` when
+    /// the Keychain refuses.
+    pub async fn save_proxy_credentials(&self, username: &str, password: &str, remember: bool) -> Result<()> {
+        self.inner.ensure_open()?;
+        // Held like `update_settings`, so the proxy can't change meanwhile.
+        let current = self.inner.settings.write().await;
+        let key = manual_proxy_key(&current.proxy).ok_or_else(no_manual_proxy)?;
+        let login = Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+        self.inner
+            .proxy_logins
+            .save(&key, login.clone(), remember)
+            .await?;
+        let client = http::client(&current.proxy, Some(&login), false)?;
+        self.inner.use_client(client, Some(login));
+        Ok(())
+    }
+
+    /// Forget the manual proxy's login, in memory and in the Keychain.
+    ///
+    /// # Errors
+    /// `InvalidSettings` when no manual proxy is set; `Storage` when the
+    /// Keychain refuses.
+    pub async fn remove_proxy_credentials(&self) -> Result<()> {
+        self.inner.ensure_open()?;
+        let current = self.inner.settings.write().await;
+        let key = manual_proxy_key(&current.proxy).ok_or_else(no_manual_proxy)?;
+        self.inner.proxy_logins.remove(&key).await?;
+        let client = http::client(&current.proxy, None, false)?;
+        self.inner.use_client(client, None);
+        Ok(())
+    }
+
     /// Save a user name and password for a site (`origin`: any link to it):
     /// with `remember`, in the Keychain; otherwise for this session. Sent
     /// only to that site, and only when it asks for a Basic login.
@@ -554,7 +606,11 @@ impl Manager {
         let client = if settings.proxy == current.proxy {
             None
         } else {
-            Some(http::client(&settings.proxy, false)?)
+            let login = match manual_proxy_key(&settings.proxy) {
+                Some(key) => inner.proxy_logins.get(&key).await,
+                None => None,
+            };
+            Some((http::client(&settings.proxy, login.as_ref(), false)?, login))
         };
         inner.store.save_settings(&settings)?;
         *inner.tools.write().await = ToolPaths::resolve(&settings, &inner.data_dir.join(BIN_DIR));
@@ -562,11 +618,8 @@ impl Manager {
         inner
             .max_segments
             .store(segments_setting(&settings), Ordering::Relaxed);
-        if let Some(client) = client {
-            *inner
-                .client
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+        if let Some((client, login)) = client {
+            inner.use_client(client, login);
         }
         *current = settings.clone();
         drop(current);
@@ -633,6 +686,32 @@ impl Manager {
 }
 
 impl Inner {
+    /// Switch to `client`, built with `proxy_login`.
+    fn use_client(&self, client: reqwest::Client, proxy_login: Option<Credentials>) {
+        *self
+            .client
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+        *self
+            .proxy_login
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = proxy_login;
+    }
+
+    fn proxy_login(&self) -> Option<Credentials> {
+        self.proxy_login
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// yt-dlp's `--cookies-from-browser` and proxy, with the proxy's login.
+    async fn yt_dlp_options(&self) -> (Option<String>, Option<String>) {
+        let s = self.settings.read().await;
+        let proxy = http::yt_dlp_proxy(&s.proxy, self.proxy_login().as_ref());
+        (s.cookies_from_browser.clone(), proxy)
+    }
+
     fn ensure_open(&self) -> Result<()> {
         if self.closed.load(Ordering::SeqCst) {
             Err(CoreError::invalid_state("Gravix is shutting down"))
@@ -695,7 +774,8 @@ impl Inner {
     /// proxy, whose connections no verified download shares.
     async fn client(&self, ignore_certificate_errors: bool) -> Result<reqwest::Client> {
         if ignore_certificate_errors {
-            return http::client(&self.settings.read().await.proxy, true);
+            let login = self.proxy_login();
+            return http::client(&self.settings.read().await.proxy, login.as_ref(), true);
         }
         Ok(self
             .client
@@ -967,10 +1047,7 @@ impl Inner {
     /// Run yt-dlp for one download until it finishes, fails or is stopped.
     async fn execute_media(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
         let tools = self.tools.read().await.clone();
-        let (cookies, proxy) = {
-            let s = self.settings.read().await;
-            (s.cookies_from_browser.clone(), s.proxy.clone())
-        };
+        let (cookies, proxy) = self.yt_dlp_options().await;
         if let Err(e) = check_tools(&tools, &d.format) {
             return Outcome::Failed(e);
         }
@@ -989,12 +1066,14 @@ impl Inner {
                 work_dir: &work,
                 filename: d.filename.as_deref(),
                 cookies_from_browser: cookies.as_deref(),
-                proxy: proxy.yt_dlp_value(),
+                proxy: proxy.as_deref(),
                 ignore_certificate_errors: d.ignore_certificate_errors,
             },
             &tools,
         );
-        let mut child = match process::command(program, &argv, &tools.child_path()).spawn() {
+        let cmd = process::command(program, &argv, &tools.child_path());
+        let mut child = match process::spawn_with_input(cmd, stdin_config(proxy.as_deref()).as_deref()).await
+        {
             Ok(child) => child,
             Err(e) => return Outcome::Failed(spawn_error("yt-dlp", &e)),
         };
@@ -1198,10 +1277,21 @@ fn route(probe: &Result<Probe>, format: &FormatChoice) -> Option<Target> {
 
 /// Why a link behind a site's login can't go to yt-dlp, which never gets
 /// the login: none is saved (or it was refused), or the answer isn't the
-/// plain file `target` says the engine would take.
+/// plain file `target` says the engine would take. A proxy that wants a
+/// login fails too: yt-dlp would meet the same proxy.
 fn login_error(probe: &Result<Probe>, target: Option<Target>) -> Option<CoreError> {
     match probe {
-        Err(e) if e.code == ErrorCode::CredentialsRequired => Some(e.clone()),
+        Err(e)
+            if matches!(
+                e.code,
+                ErrorCode::CredentialsRequired | ErrorCode::ProxyLoginRequired
+            ) =>
+        {
+            Some(e.clone())
+        }
+        Ok(p) if p.status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            Some(http::proxy_login_required())
+        }
         Ok(p) if p.logged_in => Some(match target {
             None => http::status_error(p.status),
             Some(_) => CoreError::new(
@@ -1211,6 +1301,22 @@ fn login_error(probe: &Result<Probe>, target: Option<Target>) -> Option<CoreErro
         }),
         _ => None,
     }
+}
+
+/// A manual proxy's [`proxy_key`]; `None` for the system's, none, or one the
+/// check refuses (which is never used).
+fn manual_proxy_key(proxy: &ProxySetting) -> Option<String> {
+    match proxy {
+        ProxySetting::Manual { url } => http::check_proxy(url).ok().map(|u| proxy_key(&u)),
+        _ => None,
+    }
+}
+
+fn no_manual_proxy() -> CoreError {
+    CoreError::new(
+        ErrorCode::InvalidSettings,
+        "a proxy login needs a manual proxy in the settings",
+    )
 }
 
 /// The macOS Keychain, for remembered logins; elsewhere, and should it fail

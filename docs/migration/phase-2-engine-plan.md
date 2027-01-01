@@ -399,12 +399,20 @@ Follow-ups (not in this phase):
     logs or argv; a link's `user:pass@` becomes a session login. `save_credentials` / `remove_credentials`,
     `credentials_required` with `CoreError.origin`, CLI `login` / `logout`. yt-dlp never gets a
     login: a page behind one fails with `unsupported_url`. Follow-ups: Digest auth (2.12), a
-    list of saved logins (6.9), proxy user name and password, and a segment refused mid-run
-    after the re-check still says `login_required`.
+    list of saved logins (6.9), and a segment refused mid-run after the re-check still says
+    `login_required`.
   - manual HTTP/SOCKS proxy: done, the `proxy` setting (system, none, or an http, https,
     socks5 or socks5h URL), also passed to yt-dlp as `--proxy`. A URL with a user name or
-    password is refused until the Keychain work (2.7), so no secret reaches the database,
-    the logs or yt-dlp's command line.
+    password is refused, so no secret reaches the database.
+  - proxy user name and password: done, `save_proxy_credentials` / `remove_proxy_credentials`
+    for the manual proxy, kept in the Keychain under its own service (account =
+    `scheme://host:port`) or for the session. The HTTP client gets it percent-encoded in the
+    proxy URL (HTTP `Proxy-Authorization`, CONNECT, SOCKS5 user/password); yt-dlp reads the
+    proxy from a config on stdin (`--ignore-config --config-locations -`), never argv. A proxy
+    that wants a login or refuses it is `proxy_login_required`, not retried. The handshake
+    refusals (407 to CONNECT, SOCKS5) are recognised by hyper-util's error texts, whose types
+    are private: a hyper-util update that changes them makes them `network` again, which the
+    tests would catch. yt-dlp sends a non-ASCII proxy password as Latin-1, reqwest as UTF-8.
   - per-download speed limit: done, the `speedLimit` download option and `set_speed_limit`
   - "overwrite" duplicate action: done, the `overwriteExisting` setting (XDM's checkbox)
   - categories: done, `Download.category` from the file's extension (XDM's lists, compared

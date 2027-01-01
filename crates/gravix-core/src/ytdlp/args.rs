@@ -3,6 +3,8 @@
 
 use std::path::Path;
 
+use reqwest::Url;
+
 use crate::model::{AudioFormat, FormatChoice};
 use crate::tools::ToolPaths;
 
@@ -39,7 +41,9 @@ const PROGRESS_TEMPLATE: &str = concat!(
 const FILE_TEMPLATE: &str = "after_move:GRAVIX_FILE %(filepath)j";
 
 /// Options shared by metadata and download runs. `proxy` is `--proxy`'s value:
-/// absent for the system's proxy, empty for a direct connection.
+/// absent for the system's proxy, empty for a direct connection. One with a
+/// login goes in [`stdin_config`] instead, off the command line, which any
+/// process on the machine can read.
 fn common(
     tools: &ToolPaths,
     cookies_from_browser: Option<&str>,
@@ -72,14 +76,28 @@ fn common(
         a.push("--cookies-from-browser".into());
         a.push(browser.to_string());
     }
-    if let Some(proxy) = proxy {
-        a.push("--proxy".into());
-        a.push(proxy.to_string());
+    match proxy {
+        Some(proxy) if has_login(proxy) => a.extend(["--config-locations", "-"].map(String::from)),
+        Some(proxy) => a.extend(["--proxy".to_string(), proxy.to_string()]),
+        None => {}
     }
     if ignore_certificate_errors {
         a.push("--no-check-certificates".into());
     }
     a
+}
+
+/// The config yt-dlp reads from stdin (`--config-locations -`): the proxy,
+/// when it carries a login. Double quotes, as the config is split like a
+/// shell line; the login inside is percent-encoded, so it holds no quote.
+pub(crate) fn stdin_config(proxy: Option<&str>) -> Option<String> {
+    proxy
+        .filter(|p| has_login(p))
+        .map(|p| format!("--proxy \"{p}\"\n"))
+}
+
+fn has_login(proxy: &str) -> bool {
+    Url::parse(proxy).is_ok_and(|u| !u.username().is_empty() || u.password().is_some())
 }
 
 /// `yt-dlp -J`: metadata only. Playlists are listed flat (no per-entry extraction);
@@ -376,6 +394,39 @@ mod tests {
             let a = metadata_args("https://e.com", &tools(), None, None, false);
 
             assert!(!has(&a, "--proxy"));
+        }
+
+        /// A proxy with a login goes on stdin: the command line, which any
+        /// process can read, has neither it nor `--proxy`.
+        #[rstest]
+        #[case::user_and_password("http://me:s3cret@127.0.0.1:8080/")]
+        #[case::password_only("socks5h://:s3cret@127.0.0.1:1080")]
+        #[case::user_only("socks5://s3cret@127.0.0.1:1080")]
+        fn proxy_with_a_login_is_read_from_stdin(#[case] proxy: &str) {
+            let a = metadata_args("https://e.com", &tools(), None, Some(proxy), false);
+
+            assert_eq!(
+                (
+                    value_after(&a, "--config-locations"),
+                    has(&a, "--proxy"),
+                    a.iter().any(|x| x.contains("s3cret")),
+                    stdin_config(Some(proxy)),
+                ),
+                (Some("-"), false, false, Some(format!("--proxy \"{proxy}\"\n")))
+            );
+        }
+
+        #[rstest]
+        #[case::unset(None)]
+        #[case::direct(Some(""))]
+        #[case::no_login(Some("socks5h://127.0.0.1:1080"))]
+        fn proxy_without_a_login_needs_no_stdin(#[case] proxy: Option<&str>) {
+            let a = metadata_args("https://e.com", &tools(), None, proxy, false);
+
+            assert_eq!(
+                (stdin_config(proxy), has(&a, "--config-locations")),
+                (None, false)
+            );
         }
 
         #[rstest]

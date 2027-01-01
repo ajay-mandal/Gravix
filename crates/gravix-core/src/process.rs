@@ -6,7 +6,7 @@ use std::path::Path;
 use std::process::Stdio;
 use std::time::Duration;
 
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::process::{Child, Command};
 
 /// How long a group gets to exit after SIGTERM before SIGKILL.
@@ -31,6 +31,19 @@ pub(crate) fn command(program: &Path, args: &[String], path_env: &str) -> Comman
     #[cfg(unix)]
     cmd.process_group(0);
     cmd
+}
+
+/// Spawn `cmd`, then write `input` to its stdin and close it (a config yt-dlp
+/// reads with `--config-locations -`); without input, stdin stays empty.
+pub(crate) async fn spawn_with_input(mut cmd: Command, input: Option<&str>) -> std::io::Result<Child> {
+    if input.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
+    let mut child = cmd.spawn()?;
+    if let (Some(text), Some(mut stdin)) = (input, child.stdin.take()) {
+        stdin.write_all(text.as_bytes()).await?;
+    }
+    Ok(child)
 }
 
 /// Stop a child and everything in its process group: SIGTERM, up to

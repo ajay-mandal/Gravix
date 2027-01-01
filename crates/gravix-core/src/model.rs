@@ -122,7 +122,8 @@ pub enum ProxySetting {
     None,
     /// This proxy: `http://`, `https://`, `socks5://` or `socks5h://` (the proxy
     /// resolves host names) with a host and a port, e.g. `socks5h://127.0.0.1:1080`.
-    /// A user name or password is refused until they can be kept in the Keychain.
+    /// A user name or password in the URL is refused: they are the proxy's
+    /// login, saved apart (`Manager::save_proxy_credentials`).
     Manual {
         /// The proxy's URL.
         url: String,

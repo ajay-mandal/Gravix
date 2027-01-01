@@ -104,7 +104,8 @@ flowchart TD
 | Condition | `ErrorCode` |
 |---|---|
 | 401 with a `Basic` challenge, no login saved for the site or the saved one refused (the probe resends once with it; not retried) | `credentials_required`, with `CoreError.origin` |
-| 401 without a `Basic` challenge, 407 | `login_required` |
+| 401 without a `Basic` challenge | `login_required` |
+| 407, a 407 to CONNECT, a SOCKS5 proxy that wants a login or refuses it (not retried or waited out) | `proxy_login_required` |
 | 403 | `forbidden` |
 | 404, 410, other 4xx, a page where the file was, a second mismatch | `unavailable` |
 | 5xx, 408, 429, network errors, broken responses | `network` |

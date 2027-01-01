@@ -2,7 +2,8 @@
 # Stand-in for yt-dlp in the integration tests. Behaviour is picked by the
 # URL's last path segment (https://fake.test/<scenario>) and it honours the
 # flags Gravix passes: -J, -f, -P home:/temp:, -o, --playlist-items, --proxy,
-# --no-check-certificates.
+# --no-check-certificates, and --config-locations - (a config on stdin, where
+# only a double-quoted --proxy line is read).
 set -u
 
 if [ "${1:-}" = "--version" ]; then echo "2099.01.01"; exit 0; fi
@@ -17,6 +18,16 @@ while [ $# -gt 0 ]; do
     --playlist-items) items="$2"; shift ;;
     --proxy) proxy="${2:-direct}"; shift ;;
     --no-check-certificates) certs=unchecked ;;
+    --config-locations)
+      if [ "$2" = "-" ]; then
+        echo "Reading options from STDIN - EOF (Ctrl+D) to end:" >&2
+        while IFS= read -r line; do
+          case "$line" in
+            '--proxy "'*'"') v="${line#--proxy \"}"; proxy="${v%\"}" ;;
+          esac
+        done
+      fi
+      shift ;;
     --) url="$2"; break ;;
   esac
   shift

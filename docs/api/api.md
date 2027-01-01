@@ -24,7 +24,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 
 | Command | Arguments | Resolves to | Notable errors |
 |---|---|---|---|
-| `fetch_metadata` | `url: string`, `ignoreCertificateErrors?: boolean` | `MediaInfo` | `invalid_url`, `unsupported_url`, `unavailable`, `login_required`, `credentials_required`, `network`, `certificate`, `timeout`, `tool_missing` |
+| `fetch_metadata` | `url: string`, `ignoreCertificateErrors?: boolean` | `MediaInfo` | `invalid_url`, `unsupported_url`, `unavailable`, `login_required`, `credentials_required`, `proxy_login_required`, `network`, `certificate`, `timeout`, `tool_missing` |
 | `start_download` | `url: string`, `options?: DownloadOptions` | `Download` (state `queued`) | `invalid_url`, `tool_missing`, `credentials_required` (only without yt-dlp), `invalid_settings` |
 | `pause_download` | `id: string` | `Download` | `not_found`, `invalid_state` |
 | `resume_download` | `id: string` | `Download` (state `queued`) | `not_found`, `invalid_state` |
@@ -38,6 +38,8 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 | `update_settings` | `settings: Settings` | `Settings` | `invalid_settings` |
 | `save_credentials` | `origin: string`, `username: string`, `password: string`, `remember: boolean` | `null` | `invalid_url`, `invalid_settings`, `storage` |
 | `remove_credentials` | `origin: string` | `null` | `invalid_url`, `storage` |
+| `save_proxy_credentials` | `username: string`, `password: string`, `remember: boolean` | `null` | `invalid_settings`, `storage` |
+| `remove_proxy_credentials` | none | `null` | `invalid_settings`, `storage` |
 | `tools_status` | `refresh?: boolean` | `ToolsStatus` | none |
 
 ### Notes per command
@@ -136,6 +138,12 @@ States mean:
   - A user name can't contain `:`. Unsigned development builds may make macOS ask again for Keychain access after each rebuild.
   - Digest and other schemes aren't supported: those sites keep failing as before (`login_required` from the engine, or yt-dlp's error).
 - **`remove_credentials`** forgets a site's login, in memory and in the Keychain. Forgetting one never saved is not an error.
+- **`save_proxy_credentials`** keeps a user name and password for the manual proxy in the settings (`invalid_settings` without one), for a proxy that answers `proxy_login_required`:
+  - It belongs to that proxy's scheme, host and port: after switching to another proxy it isn't sent, and switching back brings it back.
+  - `remember: true` saves it in the macOS Keychain, apart from site logins; `false` keeps it in memory until the app quits. Nothing goes to the database.
+  - It applies at once, to file downloads (an HTTP proxy's `Proxy-Authorization`, through CONNECT for https links, or SOCKS5's user name and password) and to yt-dlp, which reads the proxy from its standard input rather than its command line.
+  - A user name can't contain `:`.
+- **`remove_proxy_credentials`** forgets the manual proxy's login, in memory and in the Keychain.
 
 A file with `resumable: false` (the server doesn't support ranges, or sends no length) uses one connection, and pausing or an interruption starts it over. Retry also asks again whether the URL is a file or media.
 
@@ -146,8 +154,9 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 | `invalid_url` | not an http(s) link |
 | `unsupported_url` | no extractor for this site (yt-dlp) |
 | `unavailable` | private, removed, region-blocked, or doesn't exist; for files also HTTP 404/410 and other 4xx, a link that now serves a web page, or answers that still don't match the file after one re-check during a download |
-| `login_required` | sign-in, age check or bot check; enabling `cookiesFromBrowser` in settings usually helps. For files: HTTP 407, or a 401 without a Basic challenge |
+| `login_required` | sign-in, age check or bot check; enabling `cookiesFromBrowser` in settings usually helps. For files: a 401 without a Basic challenge |
 | `credentials_required` | the site (`CoreError.origin`) asks for a Basic login and none is saved, or it refused the saved one: `save_credentials`, then retry |
+| `proxy_login_required` | the manual proxy wants a user name and password and none is saved, or it refused the saved one (HTTP 407, a 407 to CONNECT, or a SOCKS5 handshake). Not retried: `save_proxy_credentials`, then retry |
 | `live_stream` | live or upcoming stream |
 | `playlist_not_supported` | a playlist link was started; start its entries instead |
 | `network` | DNS, connection, TLS or server error; for files, after 7 failed attempts in a row on the last connection, or 5 minutes without a byte while the server can't be reached |
@@ -176,7 +185,7 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 | `sortByCategory` | `false` | Put each download without an `outputDir` in its category's folder (XDM's default; off here, as macOS keeps one Downloads folder). Applies to downloads whose folder isn't chosen yet |
 | `categoryFolders` | `{}` | `{ documents?, compressed?, music?, programs?, videos?, other? }`: absolute folders for `sortByCategory`. An unset one is `<base>/Documents`, `<base>/Compressed`, `<base>/Music`, `<base>/Programs` or `<base>/Videos`; `other` is the base itself. The base is the download's folder when it started (`downloadDir` then). A relative folder is refused (`invalid_settings`) |
 | `overwriteExisting` | `false` | A finished download replaces a file of the same name in its folder instead of getting a numbered name (`name (1).ext`). If the file can't be replaced (say a folder has that name), the download keeps the numbered name |
-| `proxy` | `{ mode: "system" }` | How file downloads, probes and yt-dlp reach the network: `{ mode: "system" }` (the system's proxy settings), `{ mode: "none" }` (always direct) or `{ mode: "manual", url }` with `url` like `http://host:port`, `https://host:port`, `socks5://host:port` or `socks5h://host:port` (the proxy resolves host names). http and https may leave out the port. A URL with a user name or password is refused (`invalid_settings`) until they can be kept in the Keychain. Applies from each download's next start |
+| `proxy` | `{ mode: "system" }` | How file downloads, probes and yt-dlp reach the network: `{ mode: "system" }` (the system's proxy settings), `{ mode: "none" }` (always direct) or `{ mode: "manual", url }` with `url` like `http://host:port`, `https://host:port`, `socks5://host:port` or `socks5h://host:port` (the proxy resolves host names). http and https may leave out the port. A URL with a user name or password is refused (`invalid_settings`): save them with `save_proxy_credentials`. Applies from each download's next start |
 | `defaultFormat` | `{ kind: "default" }` | used when `start_download` gets no format |
 | `cookiesFromBrowser` | `null` | `"chrome"`, `"firefox"`, `"safari"`, … for sites that need a login |
 | `ytDlpPath`, `ffmpegPath`, `denoPath` | `null` | override tool locations; otherwise found automatically |

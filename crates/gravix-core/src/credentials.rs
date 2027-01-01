@@ -1,6 +1,7 @@
-//! Site logins for HTTP Basic auth, each kept for the origin (scheme, host,
-//! port) that asked for it: remembered in the Keychain (macOS), or for this
-//! session only. Nothing of them goes to the database, events, logs or argv.
+//! Logins: a site's for HTTP Basic auth, each kept for the origin (scheme,
+//! host, port) that asked for it, and a manual proxy's, kept for its address.
+//! Remembered in the Keychain (macOS), or for this session only. Nothing of
+//! them goes to the database, events, logs or argv.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -10,8 +11,11 @@ use reqwest::Url;
 
 use crate::error::{CoreError, ErrorCode, Result};
 
-/// The Keychain item's service; its account is the origin.
-const SERVICE: &str = "Gravix site login";
+/// The Keychain item's service for a site's login; its account is the origin.
+const SITE_SERVICE: &str = "Gravix site login";
+/// The service for a proxy's login, apart from the sites', so a site at the
+/// proxy's address never gets it; its account is [`proxy_key`].
+const PROXY_SERVICE: &str = "Gravix proxy login";
 
 /// A user name and password. Neither `Serialize` nor a revealing `Debug`, so
 /// it can't reach the database, events or logs by accident.
@@ -45,17 +49,36 @@ pub(crate) fn parse_origin(input: &str) -> Result<String> {
     Ok(origin_of(&url))
 }
 
+/// `scheme://host:port`: what a proxy's login is kept for. Not the origin,
+/// which is the same opaque `null` for every SOCKS proxy.
+pub(crate) fn proxy_key(url: &Url) -> String {
+    let port = url.port_or_known_default().unwrap_or_default();
+    format!("{}://{}:{port}", url.scheme(), url.host_str().unwrap_or_default())
+}
+
 /// Saved logins: this session's, then the Keychain's.
 pub(crate) struct Logins {
     /// `None` where no secure store exists: logins last for the session.
     store: Option<Arc<CredentialStore>>,
+    service: &'static str,
     session: Mutex<HashMap<String, Credentials>>,
 }
 
 impl Logins {
+    /// Sites' logins, by origin.
     pub(crate) fn new(store: Option<Arc<CredentialStore>>) -> Self {
+        Self::with_service(store, SITE_SERVICE)
+    }
+
+    /// Proxies' logins, by [`proxy_key`].
+    pub(crate) fn for_proxies(store: Option<Arc<CredentialStore>>) -> Self {
+        Self::with_service(store, PROXY_SERVICE)
+    }
+
+    fn with_service(store: Option<Arc<CredentialStore>>, service: &'static str) -> Self {
         Self {
             store,
+            service,
             session: Mutex::new(HashMap::new()),
         }
     }
@@ -73,9 +96,9 @@ impl Logins {
             return Some(c.clone());
         }
         let store = self.store.clone()?;
-        let origin = origin.to_owned();
+        let (service, origin) = (self.service, origin.to_owned());
         let read = tokio::task::spawn_blocking(move || -> std::result::Result<String, &'static str> {
-            let entry = Entry::new_in_store(&store, SERVICE, &origin).map_err(|_| "no Keychain item")?;
+            let entry = Entry::new_in_store(&store, service, &origin).map_err(|_| "no Keychain item")?;
             match entry.get_password() {
                 Ok(secret) => Ok(secret),
                 Err(keyring_core::Error::NoEntry) => Err(""),
@@ -120,9 +143,9 @@ impl Logins {
             ));
         };
         let secret = encode(&credentials);
-        let key = origin.to_owned();
+        let (service, key) = (self.service, origin.to_owned());
         let saved = tokio::task::spawn_blocking(move || {
-            Entry::new_in_store(&store, SERVICE, &key).and_then(|e| e.set_password(&secret))
+            Entry::new_in_store(&store, service, &key).and_then(|e| e.set_password(&secret))
         })
         .await;
         match saved {
@@ -147,9 +170,9 @@ impl Logins {
         let Some(store) = self.store.clone() else {
             return Ok(());
         };
-        let key = origin.to_owned();
+        let (service, key) = (self.service, origin.to_owned());
         let removed = tokio::task::spawn_blocking(move || {
-            Entry::new_in_store(&store, SERVICE, &key).and_then(|e| e.delete_credential())
+            Entry::new_in_store(&store, service, &key).and_then(|e| e.delete_credential())
         })
         .await;
         match removed {
@@ -268,7 +291,7 @@ mod tests {
         let store = mock();
         let logins = Logins::new(Some(store.clone()));
         logins.save(ORIGIN, login("me", "pw"), true).await.unwrap();
-        let entry = Entry::new_in_store(&store, SERVICE, ORIGIN).unwrap();
+        let entry = Entry::new_in_store(&store, SITE_SERVICE, ORIGIN).unwrap();
         let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
         cred.set_error(keyring_core::Error::PlatformFailure("locked".into()));
 
@@ -278,7 +301,7 @@ mod tests {
     #[tokio::test]
     async fn keychain_refusing_a_save_is_a_storage_error() {
         let store = mock();
-        let entry = Entry::new_in_store(&store, SERVICE, ORIGIN).unwrap();
+        let entry = Entry::new_in_store(&store, SITE_SERVICE, ORIGIN).unwrap();
         let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
         cred.set_error(keyring_core::Error::PlatformFailure("locked".into()));
 
@@ -293,7 +316,7 @@ mod tests {
     #[tokio::test]
     async fn keychain_refusing_a_removal_is_a_storage_error() {
         let store = mock();
-        let entry = Entry::new_in_store(&store, SERVICE, ORIGIN).unwrap();
+        let entry = Entry::new_in_store(&store, SITE_SERVICE, ORIGIN).unwrap();
         let cred: &keyring_core::mock::Cred = entry.as_any().downcast_ref().unwrap();
         cred.set_error(keyring_core::Error::PlatformFailure("locked".into()));
 
@@ -370,6 +393,42 @@ mod tests {
         let after = Logins::new(Some(store)).get(origin).await;
 
         assert_eq!((got, after), (Some(login("me", "pw")), None));
+    }
+
+    /// A proxy's login and a site's at the same address are different
+    /// Keychain items: neither is sent in the other's place.
+    #[tokio::test]
+    async fn site_and_proxy_logins_are_kept_apart() {
+        let store = mock();
+        let key = "http://proxy.test:8080";
+        Logins::for_proxies(Some(store.clone()))
+            .save(key, login("me", "proxy"), true)
+            .await
+            .unwrap();
+
+        let site = Logins::new(Some(store.clone())).get(key).await;
+        let proxy = Logins::for_proxies(Some(store)).get(key).await;
+
+        assert_eq!((site, proxy), (None, Some(login("me", "proxy"))));
+    }
+
+    /// Scheme, host and port: SOCKS proxies (whose origin is opaque) and
+    /// default ports included.
+    #[rstest]
+    #[case("socks5://10.0.0.1:1080", "socks5://10.0.0.1:1080")]
+    #[case("socks5h://proxy.test:1081/", "socks5h://proxy.test:1081")]
+    #[case("http://proxy.test", "http://proxy.test:80")]
+    #[case("https://proxy.test", "https://proxy.test:443")]
+    #[case("http://[::1]:3128", "http://[::1]:3128")]
+    fn proxy_key_is_the_address(#[case] url: &str, #[case] expected: &str) {
+        assert_eq!(proxy_key(&Url::parse(url).unwrap()), expected);
+    }
+
+    #[test]
+    fn socks_proxies_on_other_hosts_have_other_keys() {
+        let key = |u: &str| proxy_key(&Url::parse(u).unwrap());
+
+        assert_ne!(key("socks5://10.0.0.1:1080"), key("socks5://10.0.0.2:1080"));
     }
 
     #[rstest]
