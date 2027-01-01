@@ -520,6 +520,7 @@ Still to do, in this order:
 | 4 | Site login for yt-dlp pages (user name and password through the config on stdin) | 4.3 | M | core |
 | 5 | yt-dlp manager: install in Application Support, verify SHA-256, update check | 4.2 | M | core |
 | 6 | Start automatically / quiet mode / blocked hosts / editable file and video type lists (settings only; used by 5.x and 6.x) | §3 | M | with phases 5 and 6 |
+| 6a | CLI arguments (`-u -o -q -m`) and second-instance hand-off (Tauri single-instance plugin) | §3 | M | app, with a core entry point |
 | 7 | HTTP/2-only fallback | 2.1 follow-up | – | core |
 | 8 | Multiple queues and scheduler; add to / take out of a queue, reorder | 2.10 | P | core |
 | 9 | Post-actions (run command, antivirus, shutdown), file time from the server (XDM `fetchTs`) | 2.11 | P | core |
@@ -528,7 +529,8 @@ Still to do, in this order:
 | 12 | Link refresh | 2.14 | P | core |
 | 13 | Native HLS and paired streams, preview | 3.x | P | core |
 | 14 | Converter presets, thumbnails | 4.4, 4.5 | P | core |
-| 15 | Batch download and pattern, import / export list | §3 | P | core |
+| 15 | Batch download and pattern, batch video (several videos, one format), import / export list | §3 | P | core |
+| 15a | Convert after download (video dialog's output format), clipboard monitor, temporary folder for stream fragments | §3 | P | core |
 | 16 | Browser integration, UI, platform layer, packaging | 5–9 | M | app |
 
 Needs the user before it can ship: Apple Developer ID (signing, notarization), store accounts
