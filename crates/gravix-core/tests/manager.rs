@@ -1085,6 +1085,28 @@ mod files {
     }
 
     #[rstest::rstest]
+    #[case::video("video/mp4", "/clip.mp4")]
+    #[case::audio("audio/mpeg", "/song.mp3")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn fetch_metadata_of_a_media_file_without_yt_dlp_describes_a_file(
+        #[case] mime: &str,
+        #[case] path: &str,
+    ) {
+        let env = env_with(|s| Settings {
+            yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+            ..s
+        })
+        .await;
+        let mut r = Resource::new(1000);
+        r.content_type = mime.into();
+        let url = env.server.file(path, r);
+
+        let info = env.manager.fetch_metadata(&url).await.unwrap();
+
+        assert_eq!(info.kind, MediaKind::File);
+    }
+
+    #[rstest::rstest]
     #[case(0)]
     #[case(33)]
     #[tokio::test(flavor = "multi_thread")]

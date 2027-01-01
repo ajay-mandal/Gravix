@@ -202,7 +202,8 @@ impl Manager {
 
     /// Title, formats and (for playlists) entries of a page; name, size and
     /// resume support of a plain file (`kind: file`). Audio and video files
-    /// are described by yt-dlp, so audio-only choices stay available.
+    /// are described by yt-dlp, so audio-only choices stay available; without
+    /// yt-dlp they are described as plain files.
     ///
     /// # Errors
     /// `InvalidUrl`, `ToolMissing`, `Timeout`, `UnsupportedUrl`, or the error
@@ -210,14 +211,14 @@ impl Manager {
     pub async fn fetch_metadata(&self, url: &str) -> Result<MediaInfo> {
         self.inner.ensure_open()?;
         let url = normalize_url(url)?;
+        let tools = self.inner.tools.read().await.clone();
         if let Ok(parsed) = Url::parse(&url)
             && let Ok(probe) = http::probe(&self.inner.client, &parsed).await
             && probe.target(false) == Some(Target::File)
-            && !probe.is_media()
+            && (!probe.is_media() || tools.yt_dlp.is_none())
         {
             return Ok(file_info(&url, &probe));
         }
-        let tools = self.inner.tools.read().await.clone();
         let cookies = self.inner.settings.read().await.cookies_from_browser.clone();
         ytdlp::fetch_metadata(&url, &tools, cookies.as_deref()).await
     }
