@@ -292,20 +292,23 @@ mod tests {
         assert_eq!(s.get("a").unwrap(), Some(d));
     }
 
-    /// Settings saved before `networkTimeout` existed keep XDM's 60 s.
-    #[test]
-    fn settings_saved_without_the_network_timeout_keep_a_minute() {
+    /// Settings saved before a field existed load with its default (XDM's
+    /// 60 s timeout, sleep prevented).
+    #[rstest]
+    #[case("networkTimeout")]
+    #[case("preventSleep")]
+    fn settings_saved_without_a_later_field_load_with_its_default(#[case] field: &str) {
         let (_dir, s) = store();
         s.save_settings(&Settings::default()).unwrap();
         let conn = s.conn().unwrap();
         conn.execute(
-            "UPDATE settings SET value = json_remove(value, '$.networkTimeout')",
-            [],
+            "UPDATE settings SET value = json_remove(value, '$.' || ?1)",
+            [field],
         )
         .unwrap();
         drop(conn);
 
-        assert_eq!(s.load_settings().unwrap().unwrap().network_timeout, 60);
+        assert_eq!(s.load_settings().unwrap(), Some(Settings::default()));
     }
 
     #[test]

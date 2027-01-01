@@ -1002,6 +1002,149 @@ mod queue {
     }
 }
 
+/// Keeping the Mac from idle sleep while downloads run (`preventSleep`).
+mod sleep {
+    use super::*;
+
+    impl Env {
+        /// Wait until the assertion is held (`true`) or released.
+        async fn awake_becomes(&self, held: bool) -> bool {
+            tokio::time::timeout(WAIT, async {
+                while self.manager.keeps_awake() != held {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+
+        /// A running download: a page through yt-dlp, or a slow file.
+        async fn running(&mut self, kind: &str) -> Download {
+            let d = if kind == "page" {
+                self.start("hang").await
+            } else {
+                let mut r = Resource::new(64 * 1024 * 1024);
+                r.delay = Duration::from_millis(20);
+                let url = self.server.file("/big.bin", r);
+                self.manager
+                    .start_download(&url, DownloadOptions::default())
+                    .await
+                    .unwrap()
+            };
+            self.wait_for(&d.id, DownloadState::Downloading).await;
+            d
+        }
+
+        async fn set_prevent_sleep(&self, on: bool) {
+            let s = self.manager.settings().await;
+            self.manager
+                .update_settings(Settings {
+                    prevent_sleep: on,
+                    ..s
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_manager_lets_the_mac_sleep() {
+        let env = env().await;
+
+        assert!(!env.manager.keeps_awake());
+    }
+
+    #[rstest::rstest]
+    #[case::page("page")]
+    #[case::file("file")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_download_keeps_the_mac_awake(#[case] kind: &str) {
+        let mut env = env().await;
+
+        env.running(kind).await;
+
+        assert!(env.manager.keeps_awake());
+    }
+
+    #[rstest::rstest]
+    #[case::page("page")]
+    #[case::file("file")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paused_download_lets_the_mac_sleep(#[case] kind: &str) {
+        let mut env = env().await;
+        let d = env.running(kind).await;
+
+        env.manager.pause(&d.id).await.unwrap();
+
+        assert!(env.awake_becomes(false).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finished_download_lets_the_mac_sleep() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert!(env.awake_becomes(false).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mac_stays_awake_while_one_download_still_runs() {
+        let mut env = env().await;
+        let done = env.start("ok").await;
+        env.wait_for(&done.id, DownloadState::Completed).await;
+        env.running("page").await;
+        let other = env.start("ok").await;
+
+        env.wait_for(&other.id, DownloadState::Completed).await;
+        // The scheduler reacts to the end after the event: give it time.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(env.manager.keeps_awake());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_download_may_let_the_mac_sleep_when_set() {
+        let mut env = env().await;
+        env.set_prevent_sleep(false).await;
+
+        env.running("page").await;
+
+        assert!(!env.manager.keeps_awake());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_it_off_mid_download_lets_the_mac_sleep() {
+        let mut env = env().await;
+        env.running("page").await;
+
+        env.set_prevent_sleep(false).await;
+
+        assert!(env.awake_becomes(false).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_it_on_mid_download_keeps_the_mac_awake() {
+        let mut env = env().await;
+        env.set_prevent_sleep(false).await;
+        env.running("page").await;
+
+        env.set_prevent_sleep(true).await;
+
+        assert!(env.awake_becomes(true).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_lets_the_mac_sleep() {
+        let mut env = env().await;
+        env.running("page").await;
+
+        env.manager.shutdown().await;
+
+        assert!(!env.manager.keeps_awake());
+    }
+}
+
 mod data_folder {
     use super::*;
 

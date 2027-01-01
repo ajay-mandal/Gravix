@@ -516,7 +516,7 @@ Still to do, in this order:
 |---|---|---|---|---|
 | 1 | Done: restart (`retry` of a paused or completed download) and `remove_completed`. XDM's `changeOutputFile` is an empty stub: nothing to port | 2.5 | M | core |
 | 2 | Done: the `networkTimeout` setting (XDM's read timeout, 60 s, 0 = never); connect stays 30 s. Follow-up: yt-dlp's `--socket-timeout` | 2.5 | M | core |
-| 3 | Prevent sleep while anything downloads (XDM `keepAwake`), yt-dlp jobs included | §3 | M | core |
+| 3 | Done: the `preventSleep` setting (on): an idle-sleep assertion while any job runs, through `keepawake`. XDM pinged `caffeinate -i` whatever its checkbox said | §3 | M | core |
 | 4 | Site login for yt-dlp pages (user name and password through the config on stdin) | 4.3 | M | core |
 | 5 | yt-dlp manager: install in Application Support, verify SHA-256, update check | 4.2 | M | core |
 | 6 | Start automatically / quiet mode / blocked hosts / editable file and video type lists (settings only; used by 5.x and 6.x) | §3 | M | with phases 5 and 6 |

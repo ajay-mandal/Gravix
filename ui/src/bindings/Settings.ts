@@ -36,6 +36,11 @@ speedLimit: number,
  */
 overwriteExisting: boolean, 
 /**
+ * Keep the Mac from idle sleep while any download runs (XDM's "keep the
+ * system awake"). The display may still sleep.
+ */
+preventSleep: boolean, 
+/**
  * The proxy for every download. A change applies from each download's next start.
  */
 proxy: ProxySetting, 

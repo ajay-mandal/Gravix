@@ -95,6 +95,8 @@ struct Inner {
     /// download is written, so a job never saves a stale limit.
     limits: StdMutex<HashMap<String, Arc<Limiter>>>,
     registry: Mutex<Registry>,
+    /// Held while a download runs and `preventSleep` is on.
+    awake: StdMutex<Option<keepawake::KeepAwake>>,
     /// The download queue's run; not saved, so it is stopped at each launch (as XDM's).
     queue_run: StdMutex<QueueRun>,
     events: broadcast::Sender<CoreEvent>,
@@ -231,6 +233,7 @@ impl Manager {
             max_segments,
             limits: StdMutex::new(HashMap::new()),
             registry: Mutex::new(Registry::default()),
+            awake: StdMutex::new(None),
             queue_run: StdMutex::new(QueueRun::default()),
             events,
             pending: StdMutex::new(BTreeMap::new()),
@@ -709,6 +712,8 @@ impl Manager {
         for done in dones {
             wait_done(done).await;
         }
+        // The scheduler stops with the manager and won't release it.
+        inner.stay_awake(false);
         inner.flush_progress();
     }
 
@@ -791,6 +796,16 @@ impl Manager {
     /// Whether the download queue is started.
     pub fn queue_running(&self) -> bool {
         self.inner.queue_run().running
+    }
+
+    /// Whether Gravix is keeping the Mac from idle sleep (`preventSleep`, while
+    /// a download runs).
+    pub fn keeps_awake(&self) -> bool {
+        self.inner
+            .awake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 }
 
@@ -1033,7 +1048,10 @@ impl Inner {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        let max = self.settings.read().await.max_concurrent.clamp(1, 10) as usize;
+        let (max, prevent_sleep) = {
+            let s = self.settings.read().await;
+            (s.max_concurrent.clamp(1, 10) as usize, s.prevent_sleep)
+        };
         let mut reg = self.registry.lock().await;
         self.advance_queue(&mut reg);
         while reg.jobs.len() < max && !self.closed.load(Ordering::SeqCst) {
@@ -1048,6 +1066,29 @@ impl Inner {
                 },
             );
             tokio::spawn(Arc::clone(self).run_job(id, stop_rx, done_tx));
+        }
+        // Every job's end kicks the scheduler, so this sees the last one go.
+        self.stay_awake(prevent_sleep && !reg.jobs.is_empty());
+    }
+
+    /// Hold or release the Mac's idle-sleep assertion.
+    fn stay_awake(&self, on: bool) {
+        let mut awake = self
+            .awake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !on {
+            *awake = None;
+        } else if awake.is_none() {
+            match keepawake::Builder::default()
+                .idle(true)
+                .reason("Downloading")
+                .app_name("Gravix")
+                .create()
+            {
+                Ok(held) => *awake = Some(held),
+                Err(e) => tracing::warn!(error = %e, "could not keep the Mac awake"),
+            }
         }
     }
 

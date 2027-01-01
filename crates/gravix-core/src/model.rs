@@ -411,6 +411,9 @@ pub struct Settings {
     /// A finished download replaces a file of the same name instead of taking
     /// a numbered name (XDM's "overwrite existing file").
     pub overwrite_existing: bool,
+    /// Keep the Mac from idle sleep while any download runs (XDM's "keep the
+    /// system awake"). The display may still sleep.
+    pub prevent_sleep: bool,
     /// The proxy for every download. A change applies from each download's next start.
     pub proxy: ProxySetting,
     /// Put each download without an `outputDir` of its own in its category's
@@ -445,6 +448,7 @@ impl Default for Settings {
             network_timeout: 60,
             speed_limit: 0,
             overwrite_existing: false,
+            prevent_sleep: true,
             proxy: ProxySetting::System,
             sort_by_category: false,
             category_folders: CategoryFolders::default(),
