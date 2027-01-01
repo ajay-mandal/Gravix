@@ -31,6 +31,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 | `cancel_download` | `id: string` | `Download` (state `canceled`) | `not_found`, `invalid_state` |
 | `retry_download` | `id: string` | `Download` (state `queued`) | `not_found`, `invalid_state` |
 | `remove_download` | `id: string`, `deleteFile: boolean` | `null` | `not_found`, `io` |
+| `set_speed_limit` | `id: string`, `speedLimit: number` (KiB/s, `0` = none) | `Download` | `not_found` |
 | `list_downloads` | none | `Download[]`, newest first | `storage` |
 | `get_download` | `id: string` | `Download` | `not_found` |
 | `get_settings` | none | `Settings` | none |
@@ -54,6 +55,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
     - `{ kind: "formatId", id: "137" }`: an id from `MediaInfo.formats`. A video-only id is merged with the best audio automatically.
   - `outputDir`: an absolute folder. Defaults to the download-folder setting.
   - `filename`: without extension. For a file, the server's extension is kept.
+  - `speedLimit`: this download's own limit in KiB/s, on top of the global `speedLimit` setting (the smaller one holds). `0` or absent = none. Files only, like the global limit. Stored as `Download.speedLimit`.
   - A plain file link starts even when yt-dlp or ffmpeg is missing (the engine needs neither); a page link then fails with `tool_missing`.
 
   The first start requests the URL to decide who downloads it, and records the decision in `Download.kind`:
@@ -64,6 +66,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 - **`pause_download`, `cancel_download`, `remove_download`** stop the download's processes and wait for them to exit, then resolve with the final state. This takes up to about 3 s.
 - **`remove_download`** with `deleteFile: true` also deletes the finished file (completed downloads only). Partial data (yt-dlp's work folder, a file's `<name>.part`) is always deleted.
 - **Files in progress** sit in the output folder as `<name>.part`, preallocated to the full size, and are renamed when complete. A file is resumed only when the server still serves the same file: same size, and same ETag (or Last-Modified). If it changed, the download starts over. If the link now answers with a web page or an error, the download fails with the part file kept, so a later resume can still continue.
+- **`set_speed_limit`** works in any state. A running file download follows at once (and a `download-updated` event carries the new value); otherwise it applies from the next start. yt-dlp downloads are not limited.
 - **`tools_status`**: `ready: false` means yt-dlp is missing and nothing can download. A missing `ffmpeg` blocks formats that merge or convert; a missing `deno` weakens YouTube support.
 
 ## Events

@@ -137,11 +137,18 @@ flowchart LR
     W8["worker 8"] -- "acquire(n)" --> B
     D1["other download"] -- "acquire(n)" --> B
     B["one token bucket<br/>rate = speedLimit<br/>burst = max(1 s of rate, 16 KiB)"]
+    W1 -- "then acquire(n)" --> O["this download's own bucket<br/>rate = Download.speedLimit"]
+    W8 -- "then acquire(n)" --> O
 ```
 
 - **One bucket for everything.** XDM slept inside each segment. A single bucket shared by every
   connection of every download keeps the **total** under the limit, whatever the number of
   connections.
+- **A second bucket per download.** Each running download also has its own bucket (the
+  `speedLimit` download option, changed live with `set_speed_limit`). A write waits for the
+  global bucket, then its own, so the smaller limit holds; the batch is the smaller of the two.
+  The manager keeps the running downloads' buckets in one map, and a download is saved under
+  that map's lock with its bucket's current rate, so a job never writes back an old limit.
 - **Debt instead of deadlock.** A batch larger than the available tokens is let through, and
   the bucket goes negative; the next caller waits the debt off. No request is ever split to fit.
 - **Smaller batches when limited.** The batch is `rate / 8` (clamped to 4 KiB–256 KiB), so

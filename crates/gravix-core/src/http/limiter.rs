@@ -1,6 +1,7 @@
-//! Global speed limit: one token bucket shared by every connection of every
-//! download (MIGRATION_PLAN §4.3.9). XDM slept per segment; a shared bucket
-//! keeps the total under the limit whatever the number of connections.
+//! Speed limits: token buckets shared by connections (MIGRATION_PLAN §4.3.9).
+//! One global bucket covers every download, and each download has its own.
+//! XDM slept per segment; a shared bucket keeps the total under the limit
+//! whatever the number of connections.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -35,6 +36,11 @@ impl Limiter {
                 last: Instant::now(),
             }),
         }
+    }
+
+    /// The limit in bytes per second; 0 means none.
+    pub(crate) fn rate(&self) -> u64 {
+        self.rate.load(Ordering::Relaxed)
     }
 
     /// Change the limit; running downloads follow at once.

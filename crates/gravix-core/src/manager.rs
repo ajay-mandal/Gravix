@@ -78,6 +78,9 @@ struct Inner {
     limiter: Arc<Limiter>,
     /// `maxSegments`, read live by running file downloads.
     max_segments: AtomicUsize,
+    /// Each running download's own speed limit. Its lock is held while a
+    /// download is written, so a job never saves a stale limit.
+    limits: StdMutex<HashMap<String, Arc<Limiter>>>,
     registry: Mutex<Registry>,
     events: broadcast::Sender<CoreEvent>,
     /// Latest progress per download since the last batch.
@@ -169,6 +172,7 @@ impl Manager {
             client,
             limiter,
             max_segments,
+            limits: StdMutex::new(HashMap::new()),
             registry: Mutex::new(Registry::default()),
             events,
             pending: StdMutex::new(BTreeMap::new()),
@@ -271,6 +275,7 @@ impl Manager {
             resolved_format: None,
             output_dir,
             filename: non_blank(options.filename),
+            speed_limit: options.speed_limit.unwrap_or(0),
             file_path: None,
             state: DownloadState::Queued,
             error: None,
@@ -383,6 +388,29 @@ impl Manager {
     /// `NotFound`; `Storage`.
     pub async fn get(&self, id: &str) -> Result<Download> {
         self.inner.get(id)
+    }
+
+    /// Set a download's own speed limit in KiB/s (0 = none), on top of the
+    /// global one. A running file download follows at once; otherwise it
+    /// applies from the next start. yt-dlp downloads are not limited.
+    ///
+    /// # Errors
+    /// `NotFound`; `Storage`.
+    pub async fn set_speed_limit(&self, id: &str, kib: u64) -> Result<Download> {
+        let inner = &self.inner;
+        let d = {
+            let limits = inner.limits();
+            if let Some(limiter) = limits.get(id) {
+                limiter.set_rate(kib.saturating_mul(1024));
+            }
+            let mut d = inner.get(id)?;
+            d.speed_limit = kib;
+            d.updated_at = now_ms();
+            inner.store.save(&d)?;
+            d
+        };
+        inner.emit_updated(&d);
+        Ok(d)
     }
 
     /// Current settings.
@@ -524,16 +552,32 @@ impl Inner {
     fn set_state(&self, d: &mut Download, state: DownloadState) {
         d.state = state;
         d.updated_at = now_ms();
-        if let Err(e) = self.store.save(d) {
+        if let Err(e) = self.write(d) {
             tracing::error!(id = %d.id, error = %e, "could not save download");
         }
         self.emit_updated(d);
     }
 
-    fn save_progress(&self, d: &Download) {
-        if let Err(e) = self.store.save(d) {
+    fn save_progress(&self, d: &mut Download) {
+        if let Err(e) = self.write(d) {
             tracing::warn!(id = %d.id, error = %e, "could not save progress");
         }
+    }
+
+    fn limits(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Limiter>>> {
+        self.limits
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Save a download, with the current limit when it is running (changed
+    /// by [`Manager::set_speed_limit`] since the job read it).
+    fn write(&self, d: &mut Download) -> Result<()> {
+        let limits = self.limits();
+        if let Some(limiter) = limits.get(&d.id) {
+            d.speed_limit = limiter.rate() / 1024;
+        }
+        self.store.save(d)
     }
 
     fn push_progress(&self, update: ProgressUpdate) {
@@ -608,7 +652,9 @@ impl Inner {
     ) {
         let finished = match self.get(&id) {
             Ok(mut d) => {
-                let outcome = self.execute(&mut d, &mut stop).await;
+                let limit = Arc::new(Limiter::new(d.speed_limit.saturating_mul(1024)));
+                self.limits().insert(id.clone(), Arc::clone(&limit));
+                let outcome = self.execute(&mut d, &limit, &mut stop).await;
                 let state = self.settle(&mut d, outcome).await;
                 Some((d, state))
             }
@@ -623,6 +669,7 @@ impl Inner {
         if let Some((mut d, state)) = finished {
             self.set_state(&mut d, state);
         }
+        self.limits().remove(&id);
         reg.jobs.remove(&id);
         drop(reg);
         let _ = done.send(true);
@@ -631,7 +678,13 @@ impl Inner {
 
     /// Run one download until it finishes, fails or is stopped: probe the URL
     /// (unless an earlier run decided), then the file engine or yt-dlp.
-    async fn execute(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
+    /// `limit` is the download's own speed limit.
+    async fn execute(
+        &self,
+        d: &mut Download,
+        limit: &Arc<Limiter>,
+        stop: &mut oneshot::Receiver<Stop>,
+    ) -> Outcome {
         self.set_state(d, DownloadState::Starting);
         let kind = match d.kind {
             Some(kind) => Some(kind),
@@ -651,7 +704,7 @@ impl Inner {
             match (kind, target) {
                 // Once a file, always the engine: a failed probe keeps the part file.
                 (Some(DownloadKind::File), _) | (None, Some(Target::File)) => {
-                    return self.execute_file(d, probe, stop).await;
+                    return self.execute_file(d, probe, limit, stop).await;
                 }
                 (None, Some(Target::Page)) => {
                     d.kind = Some(DownloadKind::Media);
@@ -669,6 +722,7 @@ impl Inner {
         &self,
         d: &mut Download,
         probe: Result<Probe>,
+        limit: &Arc<Limiter>,
         stop: &mut oneshot::Receiver<Stop>,
     ) -> Outcome {
         let url = match Url::parse(&d.url) {
@@ -690,7 +744,7 @@ impl Inner {
             overwrite,
             max_segments: &self.max_segments,
             client: &self.client,
-            limiter: &self.limiter,
+            limiters: [&self.limiter, limit],
             store: &self.store,
         };
         let mut on_event = |event: engine::Event| match event {

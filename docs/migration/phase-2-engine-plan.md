@@ -389,7 +389,7 @@ Follow-ups (not in this phase):
 - **Not yet migrated from the MVP list.**
   - Basic/Digest auth and Keychain (2.7)
   - manual HTTP/SOCKS proxy (2.8; the system proxy works)
-  - per-download speed limit
+  - per-download speed limit: done, the `speedLimit` download option and `set_speed_limit`
   - "overwrite" duplicate action: done, the `overwriteExisting` setting (XDM's checkbox)
   - categories
   - per-download TLS opt-out

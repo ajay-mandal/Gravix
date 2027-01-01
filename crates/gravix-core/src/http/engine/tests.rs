@@ -26,6 +26,8 @@ struct Env {
     store: Store,
     client: Client,
     limiter: Arc<Limiter>,
+    /// The download's own limit.
+    own_limiter: Arc<Limiter>,
     max_segments: AtomicUsize,
     overwrite: bool,
 }
@@ -43,6 +45,7 @@ impl Env {
             store,
             client: super::super::client().unwrap(),
             limiter: Arc::new(Limiter::new(0)),
+            own_limiter: Arc::new(Limiter::new(0)),
             max_segments: AtomicUsize::new(8),
             overwrite: false,
         }
@@ -57,7 +60,7 @@ impl Env {
             overwrite: self.overwrite,
             max_segments: &self.max_segments,
             client: &self.client,
-            limiter: &self.limiter,
+            limiters: [&self.limiter, &self.own_limiter],
             store: &self.store,
         }
     }
@@ -929,10 +932,17 @@ async fn every_request_asks_for_identity_encoding() {
     );
 }
 
+/// The global limit and the download's own: the smaller one holds.
+#[rstest::rstest]
+#[case::global(128, 0)]
+#[case::own(0, 128)]
+#[case::own_below_global(512, 128)]
+#[case::global_below_own(128, 512)]
 #[tokio::test]
-async fn speed_limit_holds_the_rate() {
+async fn speed_limit_holds_the_rate(#[case] global_kib: u64, #[case] own_kib: u64) {
     let env = Env::new().await;
-    env.limiter.set_rate(128 * 1024);
+    env.limiter.set_rate(global_kib * 1024);
+    env.own_limiter.set_rate(own_kib * 1024);
     let url = env.server.file("/l.bin", Resource::new(384 * KIB));
     let start = Instant::now();
 
@@ -1001,7 +1011,7 @@ fn shared_state(env: &Env, url: Url, table: SegmentTable, len: u64) -> (Shared, 
         total: Some(len),
         etag: Some("\"v1\"".into()),
         last_modified: None,
-        limiter: Arc::clone(&env.limiter),
+        limiters: [Arc::clone(&env.limiter), Arc::clone(&env.own_limiter)],
     };
     (shared, part)
 }

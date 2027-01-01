@@ -35,7 +35,7 @@ flowchart TB
             PROBE["probe.rs<br/>first request"]
             ENG["engine.rs<br/>scheduler + workers"]
             SEG["segments.rs<br/>segment table"]
-            LIM["limiter.rs<br/>global token bucket"]
+            LIM["limiter.rs<br/>token buckets: global, per download"]
             NAME["naming.rs<br/>file names"]
         end
         YTDLP["ytdlp/<br/>yt-dlp + ffmpeg child processes"]
@@ -109,6 +109,6 @@ sequenceDiagram
 | `http/probe.rs` | `probe()`, `Probe::target()` (file or page), `is_media()`, `file_name()` |
 | `http/naming.rs` | Content-Disposition / URL / MIME naming, sanitising, numbered names |
 | `http/segments.rs` | `SegmentTable`: pure logic, no I/O |
-| `http/limiter.rs` | `Limiter`: one token bucket for all connections of all downloads |
+| `http/limiter.rs` | `Limiter`: a token bucket; one global for all downloads, and one per download |
 | `http/engine.rs` | `run`, `prepare`, `transfer`, `work`, `check`, `stream`, `flush` |
 | `store.rs` | `save_journal` / `load_journal` / `delete_journal` on `engine_state` |

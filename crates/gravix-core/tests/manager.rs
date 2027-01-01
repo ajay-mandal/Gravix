@@ -201,6 +201,20 @@ mod downloading {
         assert!(Path::new(&first.file_path.unwrap()).exists());
     }
 
+    /// The stored row follows a running download (every 2 s), so a crash
+    /// keeps its progress.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_media_download_saves_its_progress() {
+        let mut env = env().await;
+        let d = env.start("trickle").await;
+        env.wait_for(&d.id, DownloadState::Downloading).await;
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        assert!(env.manager.get(&d.id).await.unwrap().downloaded_bytes > 0);
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn same_video_twice_with_overwrite_replaces_the_first() {
         let mut env = env_with(|s| Settings {
@@ -802,6 +816,94 @@ mod files {
             (Some(env.out.join("app.dmg")), 1)
         );
         assert!(std::fs::read(env.out.join("app.dmg")).unwrap() == body(MIB));
+    }
+
+    /// The stored row follows a running download (every 2 s), so a crash
+    /// keeps its progress.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_file_download_saves_its_progress() {
+        let mut env = env_with(|s| Settings { max_segments: 1, ..s }).await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 1).await;
+
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        assert!(env.manager.get(&d.id).await.unwrap().downloaded_bytes > 0);
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_option_holds_the_rate() {
+        let mut env = env().await;
+        let url = env.server.file("/l.bin", Resource::new(384 * 1024));
+        let start = std::time::Instant::now();
+        let options = DownloadOptions {
+            speed_limit: Some(128),
+            ..Default::default()
+        };
+        let d = env.manager.start_download(&url, options).await.unwrap();
+
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        // A full 128 KiB bucket, then 256 KiB at 128 KiB/s: about 2 s.
+        assert_eq!(done.speed_limit, 128);
+        assert!(
+            start.elapsed() >= Duration::from_millis(1800),
+            "{:?}",
+            start.elapsed()
+        );
+    }
+
+    /// The limit changed while the download runs slows it at once, and the
+    /// job's own saves keep the new value.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_changed_mid_download_applies_and_is_kept() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 256 * 1024).await;
+
+        let set = env.manager.set_speed_limit(&d.id, 64).await.unwrap();
+        // Past the bucket and the batches already in flight.
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let from = env.manager.get(&d.id).await.unwrap().downloaded_bytes;
+        let before = env.wait_for_bytes(&d.id, from).await.downloaded_bytes;
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let after = env.wait_for_bytes(&d.id, before).await.downloaded_bytes;
+        let paused = env.manager.pause(&d.id).await.unwrap();
+
+        // About 128 KiB in 2 s at 64 KiB/s; unlimited it would be megabytes.
+        assert!(after - before < 512 * 1024, "{} bytes", after - before);
+        assert_eq!((set.speed_limit, paused.speed_limit), (64, 64));
+        assert_eq!(env.manager.get(&d.id).await.unwrap().speed_limit, 64);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_of_an_idle_download_is_kept_for_its_next_start() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 1).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.set_speed_limit(&d.id, 32).await.unwrap();
+        let resumed = env.manager.resume(&d.id).await.unwrap();
+
+        assert_eq!(resumed.speed_limit, 32);
+        let running = env.wait_for(&d.id, DownloadState::Downloading).await;
+        assert_eq!(running.speed_limit, 32);
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_of_an_unknown_download_is_not_found() {
+        let env = env().await;
+
+        assert_eq!(
+            code(env.manager.set_speed_limit("nope", 1).await),
+            ErrorCode::NotFound
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]

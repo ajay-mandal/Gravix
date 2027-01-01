@@ -94,7 +94,7 @@ classDiagram
         stem : user's name without extension
         max_segments
         client : shared reqwest Client
-        limiter : shared Limiter
+        limiters : shared global and the download's own
         store : SQLite Store
     }
     class Probe {

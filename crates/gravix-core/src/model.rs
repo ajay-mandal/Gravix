@@ -113,6 +113,9 @@ pub struct DownloadOptions {
     /// and to the server's name for files (whose extension is kept).
     #[ts(optional)]
     pub filename: Option<String>,
+    /// This download's own speed limit in KiB/s (files only); 0 or absent = none.
+    #[ts(optional)]
+    pub speed_limit: Option<u64>,
 }
 
 /// One download, as stored and as shown in the UI.
@@ -144,6 +147,10 @@ pub struct Download {
     pub output_dir: String,
     /// User-chosen file name without extension, if any.
     pub filename: Option<String>,
+    /// This download's own speed limit in KiB/s, on top of the global one;
+    /// 0 = none. Files only; yt-dlp downloads are not limited.
+    #[serde(default)]
+    pub speed_limit: u64,
     /// Final file, set when completed.
     pub file_path: Option<String>,
     /// Lifecycle state.
@@ -182,6 +189,7 @@ impl Download {
             resolved_format: None,
             output_dir: "/tmp".into(),
             filename: None,
+            speed_limit: 0,
             file_path: None,
             state,
             error: None,

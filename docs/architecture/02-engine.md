@@ -74,7 +74,7 @@ classDiagram
         total : Option~u64~
         etag
         last_modified
-        limiter : Arc~Limiter~
+        limiters : global and the download's own
         if_range() : strong ETag, else Last-Modified
     }
 ```

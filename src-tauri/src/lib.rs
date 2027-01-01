@@ -50,6 +50,13 @@ async fn retry_download(manager: State<'_, Manager>, id: String) -> CmdResult<Do
     manager.retry(&id).await
 }
 
+/// Set a download's own speed limit in KiB/s (0 = none); a running file
+/// download follows at once.
+#[tauri::command]
+async fn set_speed_limit(manager: State<'_, Manager>, id: String, speed_limit: u64) -> CmdResult<Download> {
+    manager.set_speed_limit(&id, speed_limit).await
+}
+
 /// Remove a download from the list, optionally deleting the finished file.
 #[tauri::command]
 async fn remove_download(manager: State<'_, Manager>, id: String, delete_file: bool) -> CmdResult<()> {
@@ -101,6 +108,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         cancel_download,
         retry_download,
         remove_download,
+        set_speed_limit,
         list_downloads,
         get_download,
         get_settings,
@@ -423,6 +431,18 @@ mod tests {
 
         assert_eq!(
             error_code(invoke(&h, "get_download", json!({ "id": "x" }))),
+            json!("not_found")
+        );
+    }
+
+    #[test]
+    fn set_speed_limit_of_unknown_id_is_not_found() {
+        let h = harness();
+        let args = json!({ "id": "x", "speedLimit": 100 });
+
+        // Not an argument error: the camelCase names deserialized.
+        assert_eq!(
+            error_code(invoke(&h, "set_speed_limit", args)),
             json!("not_found")
         );
     }

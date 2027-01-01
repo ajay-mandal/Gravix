@@ -47,6 +47,9 @@ enum Command {
         /// File name without extension.
         #[arg(short, long)]
         name: Option<String>,
+        /// This download's speed limit in KiB/s (files only).
+        #[arg(long)]
+        limit: Option<u64>,
     },
     /// Resume a paused or failed download and follow it.
     Resume { id: String },
@@ -107,6 +110,7 @@ async fn run(manager: &Manager, data_dir: &Path, command: Command, json: bool) -
             format,
             out,
             name,
+            limit,
         } => {
             let format = format.as_deref().map(parse_format).transpose()?;
             let output_dir = out
@@ -121,6 +125,7 @@ async fn run(manager: &Manager, data_dir: &Path, command: Command, json: bool) -
                         format,
                         output_dir,
                         filename: name,
+                        speed_limit: limit,
                     },
                 )
                 .await?;

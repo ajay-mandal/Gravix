@@ -57,6 +57,11 @@ outputDir: string,
  */
 filename: string | null, 
 /**
+ * This download's own speed limit in KiB/s, on top of the global one;
+ * 0 = none. Files only; yt-dlp downloads are not limited.
+ */
+speedLimit: number, 
+/**
  * Final file, set when completed.
  */
 filePath: string | null, 

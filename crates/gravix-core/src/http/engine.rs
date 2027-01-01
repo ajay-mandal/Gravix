@@ -26,7 +26,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::task::JoinSet;
 
-use super::limiter::Limiter;
+use super::limiter::{Limiter, MAX_BATCH};
 use super::naming;
 use super::probe::{Probe, Target};
 use super::segments::{SegmentRecord, SegmentTable, UNKNOWN_END, backoff};
@@ -78,7 +78,8 @@ pub(crate) struct FileJob<'a> {
     /// applies to a running download.
     pub max_segments: &'a AtomicUsize,
     pub client: &'a Client,
-    pub limiter: &'a Arc<Limiter>,
+    /// The global speed limit, then this download's own.
+    pub limiters: [&'a Arc<Limiter>; 2],
     pub store: &'a Store,
 }
 
@@ -457,7 +458,8 @@ struct Shared {
     total: Option<u64>,
     etag: Option<String>,
     last_modified: Option<String>,
-    limiter: Arc<Limiter>,
+    /// Every write waits for both: the global limit and the download's own.
+    limiters: [Arc<Limiter>; 2],
 }
 
 impl Shared {
@@ -554,7 +556,7 @@ where
         total: journal.total,
         etag: journal.etag.clone(),
         last_modified: journal.last_modified.clone(),
-        limiter: Arc::clone(job.limiter),
+        limiters: job.limiters.map(Arc::clone),
     });
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let mut workers: JoinSet<(u32, End)> = JoinSet::new();
@@ -947,7 +949,12 @@ async fn stream(
     sent_to: u64,
     cancel: &mut watch::Receiver<bool>,
 ) -> Streamed {
-    let batch = shared.limiter.batch();
+    let batch = shared
+        .limiters
+        .iter()
+        .map(|l| l.batch())
+        .min()
+        .unwrap_or(MAX_BATCH);
     let mut buf: Vec<u8> = Vec::with_capacity(batch);
     loop {
         let chunk = tokio::select! {
@@ -1014,10 +1021,16 @@ enum Flushed {
 /// neighbour after it when it can (XDM's needy-chunk merge) and keeps streaming.
 async fn flush(shared: &Shared, id: u32, buf: &mut Vec<u8>, cancel: &mut watch::Receiver<bool>) -> Flushed {
     if !buf.is_empty() {
+        let n = buf.len();
+        let allowed = async {
+            for limiter in &shared.limiters {
+                limiter.acquire(n).await;
+            }
+        };
         tokio::select! {
             biased;
             () = cancelled(cancel) => return Flushed::End(End::Cancelled),
-            () = shared.limiter.acquire(buf.len()) => {}
+            () = allowed => {}
         }
     }
     let mut data = std::mem::take(buf);

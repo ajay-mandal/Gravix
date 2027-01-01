@@ -98,6 +98,11 @@ case "$scenario" in
   fail-after-start)
     start 137+140 '["137","140"]' '[900,100]'
     echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2; exit 1 ;;
+  trickle)
+    # Progress for about 3.5 s (past the 2 s save interval), then no end.
+    start 137+140 '["137","140"]' '[900,100]'
+    for n in 100 200 300 400 500 600 700; do progress downloading 137 $n 900; sleep 0.5; done
+    hang ;;
   hang)
     start 137+140 '["137","140"]' '[900,100]'
     progress downloading 137 10 900
