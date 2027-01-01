@@ -332,8 +332,8 @@ Fixed after the final review (each with tests for its class):
 
 Verified:
 - **clippy and fmt.** `cargo clippy --all-targets --all-features --locked -D warnings` is clean.
-- **661 tests pass.**
-  - 572 core unit tests: the engine against the fault server (§10), the `check` table (every
+- **693 tests pass.**
+  - 604 core unit tests: the engine against the fault server (§10), the `check` table (every
     status and header case), give-up rules, the segment-table property test
   - 67 Manager integration tests (25 of them for files)
   - 17 IPC tests
@@ -351,12 +351,22 @@ Verified:
     restored.
   - Changed-line coverage (cargo-llvm-cov + covgate): 94.9% of changed lines and 91.9% of
     regions run under a test. Most unrun lines are I/O error branches and the CLI.
-  - cargo-mutants on the diff creates 534 mutants. A 1/12 sample: 31 caught, 4 unviable,
-    4 timeouts, 6 missed. Two missed are real gaps (file-download percent in `file_progress`,
-    the truncated name length in `naming::truncate`); the others change nothing (Windows-only
-    code, a log-only branch, a parser step with no effect) or are the CLI's progress display.
-  - 41% of the hand mutants have no same-line cargo-mutants mutant; those classes stay hand
-    checks (CLAUDE.md, step 3).
+  - cargo-mutants, full run over the phase's diff (534 mutants, 55 min with 4 jobs): 382 caught,
+    56 timeouts (caught), 55 unviable, 41 missed. Of the missed:
+    - 18 can't change behaviour on macOS: Windows or non-Unix code (11), a log-only branch (3),
+      the CLI's display (2), a parser step with no effect (1), a repeatable schema step (1).
+    - 4 can't happen as the code is called (`commit` of 0 bytes, `release_all` before the table
+      is dropped, flush batching) or can't be pinned (the exact free-space boundary in
+      `ensure_space`).
+    - 19 were real gaps, all now tested and re-checked with cargo-mutants: error message text
+      (`error_chain`), a malformed Content-Range, the split threshold (`MIN_SEGMENT`), a taken
+      `.part` name and an unwritable folder, resuming with an unopenable part file, the
+      free-space check, when the connection cap is lowered, re-resolving to a changed file or
+      to a link that expires again (`fail_resumes` in the test server), and the speed window.
+      Earlier, the file-download percent and `naming::truncate`'s length were found the same way.
+  - Hand checks where cargo-mutants has no same-line mutant (60 mutants, in copies of the tree):
+    55 caught, 3 timeouts, 2 missed (journal records not clamped or not sorted in
+    `from_records`), both now tested.
   - Test timers are shortened under `cfg!(test)` (backoff a tenth, offline limit 6 s): the suite
     went from about 38 s to 18 s, and the give-up mutants (failures counted while offline, giving
     up at once or never, idle counted from the start or reset every tick, broken responses

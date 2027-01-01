@@ -503,6 +503,34 @@ mod tests {
         assert_eq!(backoff(40), Duration::from_millis(500));
     }
 
+    #[test]
+    fn journal_with_bytes_past_a_segment_end_is_clamped() {
+        let t = SegmentTable::from_records(&[SegmentRecord {
+            start: 0,
+            end: 100,
+            written: 150,
+        }]);
+        assert_eq!(t.written_total(), 100);
+    }
+
+    #[test]
+    fn journal_records_out_of_order_are_sorted() {
+        let t = SegmentTable::from_records(&[
+            SegmentRecord {
+                start: 500,
+                end: 1000,
+                written: 0,
+            },
+            SegmentRecord {
+                start: 0,
+                end: 500,
+                written: 10,
+            },
+        ]);
+        let starts: Vec<u64> = t.records().iter().map(|r| r.start).collect();
+        assert_eq!(starts, [0, 500]);
+    }
+
     fn finished_first_of_two() -> SegmentTable {
         let mut t = SegmentTable::new(Some(1000 * KIB));
         t.plan(2, MIN, true, now());

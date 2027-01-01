@@ -120,6 +120,7 @@ mod tests {
     #[case("bytes  5-5/6", Some((5, 6, Some(6))))]
     #[case("bytes */1000", None)]
     #[case("bytes 10-5/1000", None)]
+    #[case("bytes 6-5/1000", None)]
     #[case("bytes 0-1000/1000", None)]
     #[case("items 0-1/2", None)]
     #[case("bytes 0-x/2", None)]
@@ -181,5 +182,34 @@ mod tests {
     #[case(403, false)]
     fn retryable_statuses(#[case] status: u16, #[case] expected: bool) {
         assert_eq!(retryable_status(StatusCode::from_u16(status).unwrap()), expected);
+    }
+
+    /// A test error with an optional cause.
+    #[derive(Debug)]
+    struct Chain(&'static str, Option<Box<Chain>>);
+
+    impl std::fmt::Display for Chain {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Chain {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            self.1.as_deref().map(|c| c as &(dyn std::error::Error + 'static))
+        }
+    }
+
+    #[rstest]
+    #[case::alone(Chain("timed out", None), "timed out")]
+    #[case::with_causes(
+        Chain(
+            "error sending request",
+            Some(Box::new(Chain("connect failed", Some(Box::new(Chain("refused", None))))))
+        ),
+        "error sending request: connect failed: refused"
+    )]
+    fn error_chain_joins_the_causes(#[case] error: Chain, #[case] expected: &str) {
+        assert_eq!(error_chain(&error), expected);
     }
 }

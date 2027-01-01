@@ -1175,8 +1175,18 @@ fn speed_forgets_old_samples() {
     let mut s = Speed::default();
     let t = Instant::now();
     s.update(t, 0);
-    s.update(t + Duration::from_secs(4), 4000);
-    assert_eq!(s.update(t + Duration::from_secs(5), 5000), Some(1000.0));
+    s.update(t + Duration::from_secs(4), 0);
+    // Stalled for 4 s, then 1000 bytes in the last second: only that second counts.
+    assert_eq!(s.update(t + Duration::from_secs(5), 1000), Some(1000.0));
+}
+
+#[test]
+fn speed_keeps_a_sample_exactly_one_window_old() {
+    let mut s = Speed::default();
+    let t = Instant::now();
+    s.update(t, 0);
+    s.update(t + Duration::from_secs(1), 0);
+    assert_eq!(s.update(t + SPEED_WINDOW, 3000), Some(1000.0));
 }
 
 #[rstest::rstest]
@@ -1217,4 +1227,165 @@ fn same_file_when(
 #[case("weird", "weird")]
 fn file_name_of_a_part(#[case] part: &str, #[case] expected: &str) {
     assert_eq!(file_name_of(Path::new(part)), expected);
+}
+
+#[tokio::test]
+async fn file_below_the_minimum_segment_is_not_split() {
+    let env = Env::new().await;
+    let len = usize::try_from(MIN_SEGMENT).unwrap() - KIB;
+    let url = env.server.file("/m.bin", slow(len));
+
+    let (part, _) = completed(env.run(&url).await.0);
+
+    assert!(contents(&part) == body(len));
+    assert_eq!(env.server.requests("/m.bin").len(), 1);
+}
+
+#[tokio::test]
+async fn file_of_several_minimum_segments_is_split() {
+    let env = Env::new().await;
+    let len = 4 * usize::try_from(MIN_SEGMENT).unwrap();
+    let url = env.server.file("/s.bin", slow(len));
+
+    let (part, _) = completed(env.run(&url).await.0);
+
+    assert!(contents(&part) == body(len));
+    assert!(env.server.requests("/s.bin").len() > 1);
+}
+
+#[tokio::test]
+async fn part_name_in_use_gets_a_number() {
+    let env = Env::new().await;
+    std::fs::create_dir_all(&env.out).unwrap();
+    // Another download's part file.
+    std::fs::write(env.out.join("a.zip.part"), b"other").unwrap();
+    let url = env.server.file("/a.zip", Resource::new(1000));
+
+    let (_, name) = completed(env.run(&url).await.0);
+
+    assert_eq!(name, "a (1).zip");
+    assert_eq!(std::fs::read(env.out.join("a.zip.part")).unwrap(), b"other");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn unwritable_folder_reports_the_real_error() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new().await;
+    std::fs::create_dir_all(&env.out).unwrap();
+    std::fs::set_permissions(&env.out, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let url = env.server.file("/a.zip", Resource::new(1000));
+
+    let out = env.run(&url).await.0;
+
+    std::fs::set_permissions(&env.out, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let error = failed(out);
+    assert_eq!(error.code, ErrorCode::Io);
+    assert!(!error.message.contains("no free file name"), "{}", error.message);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_with_an_unopenable_part_file_fails_instead_of_starting_over() {
+    use std::os::unix::fs::PermissionsExt;
+    let env = Env::new().await;
+    let url = env.server.file("/u.bin", paced(8 * MIB));
+    env.run_until(&url, MIB as u64).await;
+    let part = env.journal().unwrap().part_path;
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o444)).unwrap();
+
+    let out = env.run(&url).await.0;
+
+    std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert_eq!(failed(out).code, ErrorCode::Io);
+}
+
+#[test]
+fn space_check_refuses_what_cannot_fit() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(
+        ensure_space(dir.path(), u64::MAX).unwrap_err().code,
+        ErrorCode::DiskFull
+    );
+}
+
+#[test]
+fn space_check_allows_what_fits() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(ensure_space(dir.path(), 1).is_ok());
+}
+
+#[cfg(unix)]
+#[test]
+fn free_space_reads_the_folder() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(free_space(dir.path()).is_some_and(|free| free > 0));
+    assert_eq!(free_space(&dir.path().join("missing")), None);
+}
+
+/// Only refusals (statuses) lower the connection cap, and only while other
+/// segments are still running.
+#[rstest::rstest]
+#[case::status_with_others_running(Rule::Status(true), 2, 1)]
+#[case::broken_with_others_running(Rule::Broken, 2, 8)]
+#[case::status_when_alone(Rule::Status(true), 1, 8)]
+#[tokio::test]
+async fn connection_cap_after_a_failure(
+    #[case] rule: Rule,
+    #[case] segments: usize,
+    #[case] expected: usize,
+) {
+    let env = Env::new().await;
+    let url = Url::parse("http://127.0.0.1:9/x").unwrap();
+    let mut table = SegmentTable::new(Some(MIB as u64));
+    table.plan(segments, MIN_SEGMENT, true, Instant::now());
+    let (shared, _) = shared_state(&env, url, table, MIB as u64);
+    let error = CoreError::new(ErrorCode::Network, "x");
+    let mut cap = 8;
+
+    segment_failed(&shared, 0, error, rule, false, &mut cap);
+
+    assert_eq!(cap, expected);
+}
+
+#[tokio::test]
+async fn link_resolved_again_to_a_changed_file_is_not_used() {
+    let mut env = Env::new().await;
+    env.max_segments = 1;
+    let mut r = slow(MIB);
+    r.etag = Some("\"v1\"".into());
+    r.require_query = Some("sig=1".into());
+    r.drop_after = Some((100 * KIB as u64, 1));
+    env.server.file("/f.bin", r);
+    env.server
+        .route("/sign", Route::Redirect(vec!["/f.bin?sig=1".into()]));
+    let url = Url::parse(&env.server.url("/sign")).unwrap();
+    let first = super::super::probe(&env.client, &url).await;
+    // The new link serves another version of the file.
+    env.server.update("/f.bin", |r| {
+        r.require_query = Some("sig=2".into());
+        r.etag = Some("\"v2\"".into());
+    });
+    env.server
+        .route("/sign", Route::Redirect(vec!["/f.bin?sig=2".into()]));
+    let mut stop = std::future::pending::<()>();
+
+    let out = run(&env.job(&url), first, &mut stop, &mut |_| {}).await;
+
+    assert_eq!(failed(out).code, ErrorCode::Forbidden);
+}
+
+#[tokio::test]
+async fn link_that_expires_again_after_resolving_fails() {
+    let mut env = Env::new().await;
+    env.max_segments = 1;
+    let mut r = slow(MIB);
+    r.drop_after = Some((100 * KIB as u64, 1));
+    // Refused once, resolved again, refused again.
+    r.fail_resumes = [403, 403].into();
+    let url = env.server.file("/e.bin", r);
+
+    let (out, _) = env.run(&url).await;
+
+    assert_eq!(failed(out).code, ErrorCode::Forbidden);
 }

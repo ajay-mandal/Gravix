@@ -52,6 +52,9 @@ pub struct Resource {
     pub delay: Duration,
     /// Answer these statuses (in order) before serving normally.
     pub fail_first: VecDeque<u16>,
+    /// Answer these statuses (in order) to requests that resume from a byte
+    /// offset; probes (`bytes=0-`) are served normally.
+    pub fail_resumes: VecDeque<u16>,
     /// At most this many bodies in flight; extra requests get the status.
     pub max_conns: Option<(usize, u16)>,
     /// Only serve requests whose query is exactly this; others get
@@ -89,6 +92,7 @@ impl Resource {
             drop_after: None,
             delay: Duration::ZERO,
             fail_first: VecDeque::new(),
+            fail_resumes: VecDeque::new(),
             max_conns: None,
             require_query: None,
             expired_status: 403,
@@ -249,7 +253,14 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
                 Step::Redirect(target)
             }
             Route::File(mut r) => {
-                let status = r.fail_first.pop_front();
+                let resumes = req
+                    .headers
+                    .get("range")
+                    .is_some_and(|h| !h.starts_with("bytes=0-"));
+                let status = r
+                    .fail_first
+                    .pop_front()
+                    .or_else(|| if resumes { r.fail_resumes.pop_front() } else { None });
                 let drop = match r.drop_after {
                     Some((at, n)) if n > 0 => {
                         r.drop_after = Some((at, n - 1));
