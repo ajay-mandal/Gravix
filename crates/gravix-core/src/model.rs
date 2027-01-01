@@ -276,6 +276,9 @@ pub struct Settings {
     /// Total download speed limit in KiB/s across all file downloads; 0 = no limit.
     /// Applies at once to running downloads. yt-dlp downloads are not limited.
     pub speed_limit: u64,
+    /// A finished download replaces a file of the same name instead of taking
+    /// a numbered name (XDM's "overwrite existing file").
+    pub overwrite_existing: bool,
     /// Used when `start_download` gets no format.
     pub default_format: FormatChoice,
     /// Pass the browser's cookies to yt-dlp ("chrome", "firefox", "safari", "brave", "edge"),
@@ -300,6 +303,7 @@ impl Default for Settings {
             max_concurrent: 3,
             max_segments: 8,
             speed_limit: 0,
+            overwrite_existing: false,
             default_format: FormatChoice::Default,
             cookies_from_browser: None,
             yt_dlp_path: None,

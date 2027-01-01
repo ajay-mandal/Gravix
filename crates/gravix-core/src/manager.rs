@@ -681,11 +681,13 @@ impl Inner {
         }
         let output_dir = PathBuf::from(&d.output_dir);
         let stem = d.filename.clone();
+        let overwrite = self.settings.read().await.overwrite_existing;
         let job = FileJob {
             id: &d.id.clone(),
             url: &url,
             output_dir: &output_dir,
             stem: stem.as_deref(),
+            overwrite,
             max_segments: &self.max_segments,
             client: &self.client,
             limiter: &self.limiter,
@@ -864,7 +866,8 @@ impl Inner {
         }
         match outcome {
             Outcome::Completed(file, name) => {
-                match move_to_destination(file, PathBuf::from(&d.output_dir), name).await {
+                let overwrite = self.settings.read().await.overwrite_existing;
+                match move_to_destination(file, PathBuf::from(&d.output_dir), name, overwrite).await {
                     Ok((path, size)) => {
                         self.remove_work_dir(&d.id).await;
                         d.file_path = Some(path.to_string_lossy().into_owned());
@@ -995,11 +998,31 @@ fn find_file(dir: &Path) -> Option<PathBuf> {
 /// Move the finished file into `dest_dir` under a name nobody has: `name.ext`,
 /// else `name (1).ext`, `name (2).ext`, … The name is reserved with
 /// `create_new` before the rename, so two downloads can't pick the same one.
+/// With `overwrite`, that file then replaces any file at `name`; if it can't,
+/// it keeps its numbered name, so a failure never costs the existing file.
 /// Returns the final path and the file size.
-async fn move_to_destination(src: PathBuf, dest_dir: PathBuf, name: String) -> Result<(PathBuf, u64)> {
-    tokio::task::spawn_blocking(move || move_blocking(&src, &dest_dir, &name))
-        .await
-        .map_err(|e| CoreError::new(ErrorCode::Io, format!("moving the file failed: {e}")))?
+async fn move_to_destination(
+    src: PathBuf,
+    dest_dir: PathBuf,
+    name: String,
+    overwrite: bool,
+) -> Result<(PathBuf, u64)> {
+    tokio::task::spawn_blocking(move || {
+        let (moved, size) = move_blocking(&src, &dest_dir, &name)?;
+        let wanted = dest_dir.join(&name);
+        if !overwrite || moved == wanted {
+            return Ok((moved, size));
+        }
+        match std::fs::rename(&moved, &wanted) {
+            Ok(()) => Ok((wanted, size)),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not replace {}; kept {}", wanted.display(), moved.display());
+                Ok((moved, size))
+            }
+        }
+    })
+    .await
+    .map_err(|e| CoreError::new(ErrorCode::Io, format!("moving the file failed: {e}")))?
 }
 
 fn move_blocking(src: &Path, dest_dir: &Path, name: &str) -> Result<(PathBuf, u64)> {
@@ -1152,7 +1175,9 @@ mod tests {
         async fn keeps_the_name_when_free() {
             let (_dir, src, dest) = setup();
 
-            let (path, _) = move_to_destination(src, dest.clone(), NAME.into()).await.unwrap();
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), false)
+                .await
+                .unwrap();
 
             assert_eq!(path, dest.join("Video [id].mp4"));
         }
@@ -1163,7 +1188,9 @@ mod tests {
             std::fs::create_dir_all(&dest).unwrap();
             std::fs::write(dest.join("Video [id].mp4"), b"old").unwrap();
 
-            let (path, _) = move_to_destination(src, dest.clone(), NAME.into()).await.unwrap();
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), false)
+                .await
+                .unwrap();
 
             assert_eq!(path, dest.join("Video [id] (1).mp4"));
         }
@@ -1174,7 +1201,9 @@ mod tests {
             std::fs::create_dir_all(&dest).unwrap();
             std::fs::write(dest.join("Video [id].mp4"), b"old").unwrap();
 
-            move_to_destination(src, dest.clone(), NAME.into()).await.unwrap();
+            move_to_destination(src, dest.clone(), NAME.into(), false)
+                .await
+                .unwrap();
 
             assert_eq!(std::fs::read(dest.join("Video [id].mp4")).unwrap(), b"old");
         }
@@ -1183,7 +1212,7 @@ mod tests {
         async fn reports_the_file_size() {
             let (_dir, src, dest) = setup();
 
-            let (_, size) = move_to_destination(src, dest, NAME.into()).await.unwrap();
+            let (_, size) = move_to_destination(src, dest, NAME.into(), false).await.unwrap();
 
             assert_eq!(size, 3);
         }
@@ -1192,7 +1221,7 @@ mod tests {
         async fn uses_the_given_name_not_the_sources() {
             let (_dir, src, dest) = setup();
 
-            let (path, _) = move_to_destination(src, dest.clone(), "a.zip".into())
+            let (path, _) = move_to_destination(src, dest.clone(), "a.zip".into(), false)
                 .await
                 .unwrap();
 
@@ -1200,10 +1229,54 @@ mod tests {
         }
 
         #[tokio::test]
+        async fn overwrite_replaces_the_existing_file() {
+            let (_dir, src, dest) = setup();
+            std::fs::create_dir_all(&dest).unwrap();
+            std::fs::write(dest.join(NAME), b"old").unwrap();
+
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), true)
+                .await
+                .unwrap();
+
+            assert_eq!(path, dest.join(NAME));
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert_eq!(std::fs::read_dir(&dest).unwrap().count(), 1);
+        }
+
+        #[tokio::test]
+        async fn overwrite_keeps_a_free_name() {
+            let (_dir, src, dest) = setup();
+
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), true)
+                .await
+                .unwrap();
+
+            assert_eq!(path, dest.join(NAME));
+        }
+
+        /// A folder at the name can't be replaced by a file: the download keeps
+        /// its numbered name and the folder stays.
+        #[tokio::test]
+        async fn overwrite_that_fails_keeps_the_numbered_file() {
+            let (_dir, src, dest) = setup();
+            std::fs::create_dir_all(dest.join(NAME).join("inside")).unwrap();
+
+            let (path, _) = move_to_destination(src, dest.clone(), NAME.into(), true)
+                .await
+                .unwrap();
+
+            assert_eq!(path, dest.join("Video [id] (1).mp4"));
+            assert_eq!(std::fs::read(&path).unwrap(), b"new");
+            assert!(dest.join(NAME).join("inside").is_dir());
+        }
+
+        #[tokio::test]
         async fn removes_the_source() {
             let (_dir, src, dest) = setup();
 
-            move_to_destination(src.clone(), dest, NAME.into()).await.unwrap();
+            move_to_destination(src.clone(), dest, NAME.into(), false)
+                .await
+                .unwrap();
 
             assert!(!src.exists());
         }

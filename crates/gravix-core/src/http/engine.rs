@@ -71,6 +71,9 @@ pub(crate) struct FileJob<'a> {
     pub output_dir: &'a Path,
     /// The user's file name without extension.
     pub stem: Option<&'a str>,
+    /// `overwriteExisting`: a file already at the final name doesn't make
+    /// the part file take a numbered name.
+    pub overwrite: bool,
     /// The user's `maxSegments`, read on every planning pass, so a change
     /// applies to a running download.
     pub max_segments: &'a AtomicUsize,
@@ -317,8 +320,8 @@ async fn prepare(job: &FileJob<'_>, probe: Result<Probe>) -> Result<Prepared> {
     if let Some(total) = probe.total {
         ensure_space(&dir, total)?;
     }
-    let total = probe.total;
-    let (part_path, file) = tokio::task::spawn_blocking(move || create_part(&dir, &name, total))
+    let (total, overwrite) = (probe.total, job.overwrite);
+    let (part_path, file) = tokio::task::spawn_blocking(move || create_part(&dir, &name, total, overwrite))
         .await
         .map_err(|e| CoreError::new(ErrorCode::Io, format!("creating the part file failed: {e}")))??;
     let table = SegmentTable::new(total);
@@ -354,12 +357,13 @@ fn file_name_of(part: &Path) -> String {
     name.strip_suffix(".part").map(String::from).unwrap_or(name)
 }
 
-/// Reserve `<name>.part` (or a numbered name free as both file and part) and
-/// preallocate it. `set_len` makes a sparse file on APFS.
-fn create_part(dir: &Path, name: &str, total: Option<u64>) -> Result<(PathBuf, File)> {
+/// Reserve `<name>.part` (or a numbered name free as both file and part, or
+/// only as a part with `overwrite`) and preallocate it. `set_len` makes a
+/// sparse file on APFS.
+fn create_part(dir: &Path, name: &str, total: Option<u64>, overwrite: bool) -> Result<(PathBuf, File)> {
     for n in 0..10_000u32 {
         let candidate = naming::numbered(name, n);
-        if dir.join(&candidate).exists() {
+        if !overwrite && dir.join(&candidate).exists() {
             continue;
         }
         let part = dir.join(format!("{candidate}.part"));

@@ -390,7 +390,7 @@ Follow-ups (not in this phase):
   - Basic/Digest auth and Keychain (2.7)
   - manual HTTP/SOCKS proxy (2.8; the system proxy works)
   - per-download speed limit
-  - "overwrite" duplicate action
+  - "overwrite" duplicate action: done, the `overwriteExisting` setting (XDM's checkbox)
   - categories
   - per-download TLS opt-out
   - browser headers and cookies (Phase 5)

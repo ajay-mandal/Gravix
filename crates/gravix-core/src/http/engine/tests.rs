@@ -27,6 +27,7 @@ struct Env {
     client: Client,
     limiter: Arc<Limiter>,
     max_segments: AtomicUsize,
+    overwrite: bool,
 }
 
 type Stop = oneshot::Receiver<()>;
@@ -43,6 +44,7 @@ impl Env {
             client: super::super::client().unwrap(),
             limiter: Arc::new(Limiter::new(0)),
             max_segments: AtomicUsize::new(8),
+            overwrite: false,
         }
     }
 
@@ -52,6 +54,7 @@ impl Env {
             url,
             output_dir: &self.out,
             stem: None,
+            overwrite: self.overwrite,
             max_segments: &self.max_segments,
             client: &self.client,
             limiter: &self.limiter,
@@ -644,16 +647,20 @@ async fn users_stem_keeps_the_resolved_extension() {
     assert_eq!(name, "mine.zip");
 }
 
+#[rstest::rstest]
+#[case::numbered(false, "a (1).zip")]
+#[case::overwrite(true, "a.zip")]
 #[tokio::test]
-async fn taken_name_gets_a_number() {
-    let env = Env::new().await;
+async fn taken_name_gets_a_number_unless_overwriting(#[case] overwrite: bool, #[case] expected: &str) {
+    let mut env = Env::new().await;
+    env.overwrite = overwrite;
     std::fs::create_dir_all(&env.out).unwrap();
     std::fs::write(env.out.join("a.zip"), b"old").unwrap();
     let url = env.server.file("/a.zip", Resource::new(1000));
 
     let (_, name) = completed(env.run(&url).await.0);
 
-    assert_eq!(name, "a (1).zip");
+    assert_eq!(name, expected);
 }
 
 #[tokio::test]
@@ -1483,9 +1490,12 @@ async fn file_of_several_minimum_segments_is_split() {
     assert!(env.server.requests("/s.bin").len() > 1);
 }
 
+/// Even when overwriting: two downloads can't share a part file.
+#[rstest::rstest]
 #[tokio::test]
-async fn part_name_in_use_gets_a_number() {
-    let env = Env::new().await;
+async fn part_name_in_use_gets_a_number(#[values(false, true)] overwrite: bool) {
+    let mut env = Env::new().await;
+    env.overwrite = overwrite;
     std::fs::create_dir_all(&env.out).unwrap();
     // Another download's part file.
     std::fs::write(env.out.join("a.zip.part"), b"other").unwrap();

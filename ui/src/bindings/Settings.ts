@@ -23,6 +23,11 @@ maxSegments: number,
  */
 speedLimit: number, 
 /**
+ * A finished download replaces a file of the same name instead of taking
+ * a numbered name (XDM's "overwrite existing file").
+ */
+overwriteExisting: boolean, 
+/**
  * Used when `start_download` gets no format.
  */
 defaultFormat: FormatChoice, 

@@ -202,6 +202,26 @@ mod downloading {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn same_video_twice_with_overwrite_replaces_the_first() {
+        let mut env = env_with(|s| Settings {
+            overwrite_existing: true,
+            ..s
+        })
+        .await;
+        let first = env.start("ok").await;
+        env.wait_for(&first.id, DownloadState::Completed).await;
+        let second = env.start("ok").await;
+
+        let done = env.wait_for(&second.id, DownloadState::Completed).await;
+
+        let files = std::fs::read_dir(&env.out).unwrap().count();
+        assert_eq!(
+            (done.file_path.map(PathBuf::from), files),
+            (Some(env.out.join("Fake Video [ok].mp4")), 1)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn output_with_invalid_utf8_still_completes() {
         let mut env = env().await;
         let d = env.start("bad-utf8").await;
@@ -760,6 +780,28 @@ mod files {
             .await
             .expect("no progress")
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_link_with_overwrite_replaces_an_existing_file() {
+        let mut env = env_with(|s| Settings {
+            overwrite_existing: true,
+            ..s
+        })
+        .await;
+        std::fs::create_dir_all(&env.out).unwrap();
+        std::fs::write(env.out.join("app.dmg"), b"old").unwrap();
+        let url = env.server.file("/files/app.dmg", Resource::new(MIB));
+        let d = env.start_url(&url).await;
+
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        let files = std::fs::read_dir(&env.out).unwrap().count();
+        assert_eq!(
+            (done.file_path.map(PathBuf::from), files),
+            (Some(env.out.join("app.dmg")), 1)
+        );
+        assert!(std::fs::read(env.out.join("app.dmg")).unwrap() == body(MIB));
     }
 
     #[tokio::test(flavor = "multi_thread")]

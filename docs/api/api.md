@@ -152,6 +152,7 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 | `maxConcurrent` | `3` | 1–10; raising it starts queued downloads at once |
 | `maxSegments` | `8` | 1–32 connections per file download; applies to running downloads too (lowering it starts no new connections and stops none) |
 | `speedLimit` | `0` | KiB/s across all file downloads together, `0` = no limit; applies at once. yt-dlp downloads are not limited |
+| `overwriteExisting` | `false` | A finished download replaces a file of the same name in its folder instead of getting a numbered name (`name (1).ext`). If the file can't be replaced (say a folder has that name), the download keeps the numbered name |
 | `defaultFormat` | `{ kind: "default" }` | used when `start_download` gets no format |
 | `cookiesFromBrowser` | `null` | `"chrome"`, `"firefox"`, `"safari"`, … for sites that need a login |
 | `ytDlpPath`, `ffmpegPath`, `denoPath` | `null` | override tool locations; otherwise found automatically |
