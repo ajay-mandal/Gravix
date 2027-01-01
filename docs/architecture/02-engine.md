@@ -50,10 +50,10 @@ flowchart TD
     C -- no --> F["fresh"]
     C -- yes --> D{"same file?<br/>and probe resumable<br/>and journal resumable"}
     D -- yes --> O{"part file opens?"}
-    O -- yes --> R["resume: SegmentTable::from_records<br/>check free space for the rest"]
+    O -- yes --> R["resume: SegmentTable::from_records<br/>check free space for the rest (in the part file's folder)"]
     O -- "not found" --> X["discard journal"] --> F
     D -- no --> X
-    F --> N["name = Content-Disposition / URL / MIME<br/>check free space for total"]
+    F --> N["name = Content-Disposition / URL / MIME<br/>folder = its category's (sortByCategory, folder pending) or the download's<br/>check free space for total"]
     N --> P["create <name>.part (create_new, numbered if taken)<br/>set_len(total): sparse preallocation"]
     P --> J["save journal at once<br/>(before any byte is fetched)"]
 ```

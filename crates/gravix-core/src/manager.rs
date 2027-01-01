@@ -18,13 +18,14 @@ use tokio::io::BufReader;
 use tokio::process::Child;
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, broadcast, oneshot, watch};
 
+use crate::categories;
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::http::engine::{self, FileJob};
 use crate::http::{self, Limiter, Probe, Target};
 use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
-    CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo, FormatChoice, MediaInfo,
-    MediaKind, ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolsStatus,
+    Category, CategoryFolders, CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo,
+    FormatChoice, MediaInfo, MediaKind, ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolsStatus,
 };
 use crate::process;
 use crate::progress::ProgressTracker;
@@ -278,7 +279,9 @@ impl Manager {
                 return Err(e);
             }
         }
-        let output_dir = non_blank(options.output_dir).unwrap_or(settings.download_dir);
+        let chosen_dir = non_blank(options.output_dir);
+        let folder_pending = chosen_dir.is_none();
+        let output_dir = chosen_dir.unwrap_or(settings.download_dir);
         if !Path::new(&output_dir).is_absolute() {
             return Err(CoreError::new(
                 ErrorCode::InvalidSettings,
@@ -301,6 +304,8 @@ impl Manager {
             filename: non_blank(options.filename),
             speed_limit: options.speed_limit.unwrap_or(0),
             ignore_certificate_errors,
+            category: None,
+            folder_pending,
             file_path: None,
             state: DownloadState::Queued,
             error: None,
@@ -474,6 +479,16 @@ impl Manager {
                 "downloadDir must be an absolute path",
             ));
         }
+        if let Some(dir) = settings
+            .category_folders
+            .set()
+            .find(|d| !Path::new(d).is_absolute())
+        {
+            return Err(CoreError::new(
+                ErrorCode::InvalidSettings,
+                format!("category folders must be absolute paths: {dir}"),
+            ));
+        }
         // Held to the end, so racing saves leave the client on the saved proxy.
         let mut current = inner.settings.write().await;
         // Built before anything is saved: it also checks the proxy.
@@ -607,6 +622,13 @@ impl Inner {
         if let Err(e) = self.write(d) {
             tracing::warn!(id = %d.id, error = %e, "could not save progress");
         }
+    }
+
+    /// The category folders for a download whose folder is still to be
+    /// chosen, when `sortByCategory` is on; `None` keeps its folder.
+    async fn placement(&self, d: &Download) -> Option<CategoryFolders> {
+        let s = self.settings.read().await;
+        (d.folder_pending && s.sort_by_category).then(|| s.category_folders.clone())
     }
 
     /// The HTTP client for a download: the shared one (a cheap handle to its
@@ -809,10 +831,12 @@ impl Inner {
         let output_dir = PathBuf::from(&d.output_dir);
         let stem = d.filename.clone();
         let overwrite = self.settings.read().await.overwrite_existing;
+        let folders = self.placement(d).await;
         let job = FileJob {
             id: &d.id.clone(),
             url: &url,
             output_dir: &output_dir,
+            category_folders: folders.as_ref(),
             stem: stem.as_deref(),
             overwrite,
             max_segments: &self.max_segments,
@@ -823,10 +847,16 @@ impl Inner {
         let mut on_event = |event: engine::Event| match event {
             engine::Event::Confirmed {
                 name,
+                dir,
                 total,
                 resumable,
                 downloaded,
             } => {
+                // The part file's folder, on every run: the row follows it
+                // even if a crash came between the journal and the row.
+                d.output_dir = dir.to_string_lossy().into_owned();
+                d.folder_pending = false;
+                d.category = Some(categories::category_of(&name));
                 d.title = Some(name);
                 d.total_bytes = total;
                 d.resumable = Some(resumable);
@@ -999,9 +1029,19 @@ impl Inner {
         match outcome {
             Outcome::Completed(file, name) => {
                 let overwrite = self.settings.read().await.overwrite_existing;
-                match move_to_destination(file, PathBuf::from(&d.output_dir), name, overwrite).await {
+                // A file's was set when the server answered; media's is known now.
+                let category = d.category.unwrap_or_else(|| media_category(&d.format, &name));
+                let base = PathBuf::from(&d.output_dir);
+                let dest = match self.placement(d).await {
+                    Some(folders) => folders.folder(category, &base),
+                    None => base,
+                };
+                match move_to_destination(file, dest.clone(), name, overwrite).await {
                     Ok((path, size)) => {
                         self.remove_work_dir(&d.id).await;
+                        d.output_dir = dest.to_string_lossy().into_owned();
+                        d.folder_pending = false;
+                        d.category = Some(category);
                         d.file_path = Some(path.to_string_lossy().into_owned());
                         d.downloaded_bytes = size;
                         d.total_bytes = Some(size);
@@ -1077,6 +1117,15 @@ async fn wait_done(mut done: watch::Receiver<bool>) {
 fn route(probe: &Result<Probe>, format: &FormatChoice) -> Option<Target> {
     let audio_only = matches!(format, FormatChoice::AudioOnly { .. });
     probe.as_ref().ok().and_then(|p| p.target(audio_only))
+}
+
+/// A finished media file's category: music for an audio-only format, whose
+/// best audio may be `.webm`; otherwise from the file's extension.
+fn media_category(format: &FormatChoice, name: &str) -> Category {
+    match format {
+        FormatChoice::AudioOnly { .. } => Category::Music,
+        _ => categories::category_of(name),
+    }
 }
 
 /// `maxSegments` within its range (a stored value is not validated again).

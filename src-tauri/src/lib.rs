@@ -386,6 +386,32 @@ mod tests {
     }
 
     #[test]
+    fn category_sorting_is_off_by_default() {
+        let h = harness();
+        let s = invoke(&h, "get_settings", json!({})).unwrap();
+
+        assert_eq!(
+            (s["sortByCategory"].clone(), s["categoryFolders"].clone()),
+            (json!(false), json!({}))
+        );
+    }
+
+    #[test]
+    fn update_settings_takes_category_folders() {
+        let h = harness();
+        let mut settings = invoke(&h, "get_settings", json!({})).unwrap();
+        settings["sortByCategory"] = json!(true);
+        settings["categoryFolders"] = json!({ "music": "/tmp/music" });
+
+        let saved = invoke(&h, "update_settings", json!({ "settings": settings })).unwrap();
+
+        assert_eq!(
+            (saved["sortByCategory"].clone(), saved["categoryFolders"].clone()),
+            (json!(true), json!({ "music": "/tmp/music" }))
+        );
+    }
+
+    #[test]
     fn default_proxy_is_the_systems() {
         let h = harness();
 
@@ -452,6 +478,21 @@ mod tests {
         let d = invoke(&h, "start_download", args).unwrap();
 
         assert_eq!(d["ignoreCertificateErrors"], json!(true));
+    }
+
+    /// A new download has no category yet and, without an `outputDir`, its
+    /// folder is still to be chosen.
+    #[test]
+    fn started_download_has_its_folder_pending() {
+        let h = harness();
+        let args = json!({ "url": h.server.url("/slow") });
+
+        let d = invoke(&h, "start_download", args).unwrap();
+
+        assert_eq!(
+            (d["category"].clone(), d["folderPending"].clone()),
+            (json!(null), json!(true))
+        );
     }
 
     #[test]

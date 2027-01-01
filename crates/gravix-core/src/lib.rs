@@ -19,6 +19,7 @@
 
 #![warn(missing_docs)]
 
+mod categories;
 mod error;
 mod http;
 mod lifecycle;
@@ -42,9 +43,9 @@ mod test_tls;
 pub use error::{CoreError, ErrorCode, Result};
 pub use manager::{Manager, read_downloads};
 pub use model::{
-    AudioFormat, CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo, FormatChoice,
-    MediaFormat, MediaInfo, MediaKind, PlaylistEntry, ProgressUpdate, ProxySetting, SegmentProgress,
-    Settings, ToolInfo, ToolsStatus,
+    AudioFormat, Category, CategoryFolders, CoreEvent, Download, DownloadKind, DownloadOptions,
+    DownloadState, FileInfo, FormatChoice, MediaFormat, MediaInfo, MediaKind, PlaylistEntry, ProgressUpdate,
+    ProxySetting, SegmentProgress, Settings, ToolInfo, ToolsStatus,
 };
 
 /// Event names the desktop app emits to the frontend, one per [`CoreEvent`] variant.

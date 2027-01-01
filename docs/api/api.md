@@ -54,10 +54,11 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
     - `{ kind: "maxHeight", height: 720 }`
     - `{ kind: "audioOnly", format: "best" | "m4a" | "mp3" }`
     - `{ kind: "formatId", id: "137" }`: an id from `MediaInfo.formats`. A video-only id is merged with the best audio automatically.
-  - `outputDir`: an absolute folder. Defaults to the download-folder setting.
+  - `outputDir`: an absolute folder. Without it, the folder is the download-folder setting, or, with `sortByCategory` on, the download's category folder, chosen once the file name is known: a file's when the server answers, media's when yt-dlp finishes. Until then `Download.folderPending` is `true` and `Download.outputDir` is the base. Once chosen, the folder stays, whatever later changes to the settings.
   - `filename`: without extension. For a file, the server's extension is kept.
   - `speedLimit`: this download's own limit in KiB/s, on top of the global `speedLimit` setting (the smaller one holds). `0` or absent = none. Files only, like the global limit. Stored as `Download.speedLimit`.
   - `ignoreCertificateErrors`: accept any TLS certificate for this download: self-signed, expired, or issued for another site. For the file engine and yt-dlp (`--no-check-certificates`) alike, redirect targets and an `https://` proxy included. Offer it, with a warning, after a `certificate` error; the connection is no longer protected against impersonation. Stored as `Download.ignoreCertificateErrors`, so resumes and restarts keep it. A download started without it can't gain it: start the link again with it.
+  - `Download.category` (`documents`, `compressed`, `music`, `programs`, `videos`, `other`) comes from the file's extension, whatever `sortByCategory` says, for grouping the list. It is `null` until the file name is known. An `audioOnly` download is `music` whatever its extension.
   - A plain file link starts even when yt-dlp or ffmpeg is missing (the engine needs neither); a page link then fails with `tool_missing`.
 
   The first start requests the URL to decide who downloads it, and records the decision in `Download.kind`:
@@ -158,6 +159,8 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 | `maxConcurrent` | `3` | 1–10; raising it starts queued downloads at once |
 | `maxSegments` | `8` | 1–32 connections per file download; applies to running downloads too (lowering it starts no new connections and stops none) |
 | `speedLimit` | `0` | KiB/s across all file downloads together, `0` = no limit; applies at once. yt-dlp downloads are not limited |
+| `sortByCategory` | `false` | Put each download without an `outputDir` in its category's folder (XDM's default; off here, as macOS keeps one Downloads folder). Applies to downloads whose folder isn't chosen yet |
+| `categoryFolders` | `{}` | `{ documents?, compressed?, music?, programs?, videos?, other? }`: absolute folders for `sortByCategory`. An unset one is `<base>/Documents`, `<base>/Compressed`, `<base>/Music`, `<base>/Programs` or `<base>/Videos`; `other` is the base itself. The base is the download's folder when it started (`downloadDir` then). A relative folder is refused (`invalid_settings`) |
 | `overwriteExisting` | `false` | A finished download replaces a file of the same name in its folder instead of getting a numbered name (`name (1).ext`). If the file can't be replaced (say a folder has that name), the download keeps the numbered name |
 | `proxy` | `{ mode: "system" }` | How file downloads, probes and yt-dlp reach the network: `{ mode: "system" }` (the system's proxy settings), `{ mode: "none" }` (always direct) or `{ mode: "manual", url }` with `url` like `http://host:port`, `https://host:port`, `socks5://host:port` or `socks5h://host:port` (the proxy resolves host names). http and https may leave out the port. A URL with a user name or password is refused (`invalid_settings`) until they can be kept in the Keychain. Applies from each download's next start |
 | `defaultFormat` | `{ kind: "default" }` | used when `start_download` gets no format |

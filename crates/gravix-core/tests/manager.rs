@@ -1949,4 +1949,262 @@ mod files {
             assert_eq!([page, entry, download], [expected; 3]);
         }
     }
+
+    /// `sortByCategory`: each download without an `outputDir` goes to its
+    /// category's folder, chosen once its file name is known.
+    mod sorting {
+        use gravix_core::{Category, CategoryFolders};
+
+        use super::*;
+
+        async fn sorted() -> Env {
+            env_with(|s| Settings {
+                sort_by_category: true,
+                ..s
+            })
+            .await
+        }
+
+        impl Env {
+            async fn start_with_options(&self, url: &str, options: DownloadOptions) -> Download {
+                self.manager.start_download(url, options).await.unwrap()
+            }
+
+            async fn set_category_folders(&self, folders: CategoryFolders) {
+                let s = Settings {
+                    category_folders: folders,
+                    ..self.manager.settings().await
+                };
+                self.manager.update_settings(s).await.unwrap();
+            }
+        }
+
+        /// A completed download's file, folder, category and whether its
+        /// folder is still pending.
+        fn placed(d: &Download) -> (Option<PathBuf>, PathBuf, Option<Category>, bool) {
+            (
+                d.file_path.as_ref().map(PathBuf::from),
+                PathBuf::from(&d.output_dir),
+                d.category,
+                d.folder_pending,
+            )
+        }
+
+        /// What [`placed`] gives for a file at `path` in `category`.
+        fn at(path: PathBuf, category: Category) -> (Option<PathBuf>, PathBuf, Option<Category>, bool) {
+            let dir = path.parent().unwrap().to_path_buf();
+            (Some(path), dir, Some(category), false)
+        }
+
+        /// A file's category and folder are known as soon as the server
+        /// answers, before it finishes.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn downloading_file_already_has_its_category_and_folder() {
+            let mut env = env_with(|s| Settings {
+                sort_by_category: true,
+                max_segments: 1,
+                ..s
+            })
+            .await;
+            let url = env.server.file("/files/big.zip", paced(4 * MIB));
+            let d = env.start_url(&url).await;
+
+            let running = env.wait_for(&d.id, DownloadState::Downloading).await;
+
+            assert_eq!(
+                (
+                    running.category,
+                    PathBuf::from(&running.output_dir),
+                    running.folder_pending
+                ),
+                (Some(Category::Compressed), env.out.join("Compressed"), false)
+            );
+            env.manager.cancel(&d.id).await.unwrap();
+        }
+
+        #[rstest::rstest]
+        #[case::compressed("/files/app.zip", "Compressed/app.zip", Category::Compressed)]
+        #[case::programs("/files/Setup.DMG", "Programs/Setup.DMG", Category::Programs)]
+        #[case::other_stays_in_the_base("/files/data.xyz", "data.xyz", Category::Other)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_goes_to_its_category_folder(
+            #[case] path: &str,
+            #[case] file: &str,
+            #[case] category: Category,
+        ) {
+            let mut env = sorted().await;
+            let url = env.server.file(path, Resource::new(MIB));
+            let d = env.start_url(&url).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(placed(&done), at(env.out.join(file), category));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn video_goes_to_videos() {
+            let mut env = sorted().await;
+            let d = env.start("ok").await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                placed(&done),
+                at(env.out.join("Videos/Fake Video [ok].mp4"), Category::Videos)
+            );
+        }
+
+        /// Best audio may come as .webm (the fake writes .mp4): the format decides.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn audio_only_download_goes_to_music() {
+            let mut env = sorted().await;
+            let options = DownloadOptions {
+                format: Some(FormatChoice::AudioOnly {
+                    format: AudioFormat::Best,
+                }),
+                ..DownloadOptions::default()
+            };
+            let d = env.start_with_options(&env.url("ok"), options).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                placed(&done),
+                at(env.out.join("Music/Fake Video [ok].mp4"), Category::Music)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn chosen_output_folder_wins() {
+            let mut env = sorted().await;
+            let url = env.server.file("/files/app.zip", Resource::new(MIB));
+            let chosen = env.out.join("chosen");
+            let options = DownloadOptions {
+                output_dir: Some(chosen.to_string_lossy().into_owned()),
+                ..DownloadOptions::default()
+            };
+            let d = env.start_with_options(&url, options).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(placed(&done), at(chosen.join("app.zip"), Category::Compressed));
+        }
+
+        /// The category is still set, for the sidebar.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn unsorted_file_stays_in_the_download_folder() {
+            let mut env = env().await;
+            let url = env.server.file("/files/app.zip", Resource::new(MIB));
+            let d = env.start_url(&url).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(placed(&done), at(env.out.join("app.zip"), Category::Compressed));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn own_category_folder_is_used() {
+            let mut env = sorted().await;
+            let own = env.out.join("archives");
+            env.set_category_folders(CategoryFolders {
+                compressed: Some(own.to_string_lossy().into_owned()),
+                ..CategoryFolders::default()
+            })
+            .await;
+            let url = env.server.file("/files/app.zip", Resource::new(MIB));
+            let d = env.start_url(&url).await;
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(placed(&done), at(own.join("app.zip"), Category::Compressed));
+        }
+
+        /// Once chosen, a folder stays: a settings change and a restart don't
+        /// move a download in progress.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn chosen_folder_survives_a_settings_change_and_a_restart() {
+            let mut env = env_with(|s| Settings {
+                sort_by_category: true,
+                max_segments: 1,
+                ..s
+            })
+            .await;
+            env.server.file("/files/big.zip", paced(2 * MIB));
+            let d = env.start_url(&env.server.url("/files/big.zip")).await;
+            env.wait_for_bytes(&d.id, 1).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.wait_for(&d.id, DownloadState::Paused).await;
+            let elsewhere = env.out.join("elsewhere");
+            env.set_category_folders(CategoryFolders {
+                compressed: Some(elsewhere.to_string_lossy().into_owned()),
+                ..CategoryFolders::default()
+            })
+            .await;
+            env.server.update("/files/big.zip", |r| r.delay = Duration::ZERO);
+            let mut env = env.reopen().await;
+
+            env.manager.resume(&d.id).await.unwrap();
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+            let compressed = env.out.join("Compressed");
+            assert_eq!(
+                (
+                    done.file_path.map(PathBuf::from),
+                    part_files(&compressed),
+                    elsewhere.exists()
+                ),
+                (Some(compressed.join("big.zip")), vec![], false)
+            );
+        }
+
+        /// A download saved before categories has no `folderPending`: it keeps
+        /// its stored folder even with sorting on.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn download_saved_before_categories_keeps_its_folder() {
+            let mut env = sorted().await;
+            let d = env.start("resumable").await;
+            env.wait_for_pids(&d.id).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.wait_for(&d.id, DownloadState::Paused).await;
+            rusqlite::Connection::open(env.data.join("gravix.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE downloads SET data = json_remove(data, '$.folderPending', '$.category')",
+                    [],
+                )
+                .unwrap();
+            let mut env = env.reopen().await;
+
+            env.manager.resume(&d.id).await.unwrap();
+
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+            assert_eq!(
+                done.file_path.map(PathBuf::from),
+                Some(env.out.join("Fake Video [resumable].mp4"))
+            );
+        }
+
+        #[rstest::rstest]
+        #[case("documents")]
+        #[case("compressed")]
+        #[case("music")]
+        #[case("programs")]
+        #[case("videos")]
+        #[case("other")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn relative_category_folder_is_refused(#[case] category: &str) {
+            let env = env().await;
+            let folders: CategoryFolders =
+                serde_json::from_value(serde_json::json!({ category: "relative/dir" })).unwrap();
+            let s = Settings {
+                category_folders: folders,
+                ..env.manager.settings().await
+            };
+
+            assert_eq!(
+                code(env.manager.update_settings(s).await),
+                ErrorCode::InvalidSettings
+            );
+        }
+    }
 }

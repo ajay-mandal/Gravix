@@ -31,8 +31,9 @@ use super::naming;
 use super::probe::{Probe, Target};
 use super::segments::{SegmentRecord, SegmentTable, UNKNOWN_END, backoff};
 use super::{parse_content_range, retryable_status, status_error, transport_error};
+use crate::categories::category_of;
 use crate::error::{CoreError, ErrorCode, Result};
-use crate::model::SegmentProgress;
+use crate::model::{CategoryFolders, SegmentProgress};
 use crate::store::Store;
 
 /// XDM's `minSegmentSize`: a remainder smaller than this is not split.
@@ -68,7 +69,12 @@ pub(crate) struct FileJob<'a> {
     pub id: &'a str,
     /// The URL the user gave (redirects are resolved again on every run).
     pub url: &'a Url,
+    /// The download's folder; with `category_folders`, only the base for a
+    /// new part file, which goes to its category's folder.
     pub output_dir: &'a Path,
+    /// Set while the download's folder is still to be chosen from its
+    /// category (`sortByCategory` on).
+    pub category_folders: Option<&'a CategoryFolders>,
     /// The user's file name without extension.
     pub stem: Option<&'a str>,
     /// `overwriteExisting`: a file already at the final name doesn't make
@@ -89,6 +95,8 @@ pub(crate) enum Event {
     /// The server answered and the part file is ready (again after a restart).
     Confirmed {
         name: String,
+        /// The part file's folder, where the finished file goes.
+        dir: PathBuf,
         total: Option<u64>,
         resumable: bool,
         downloaded: u64,
@@ -141,8 +149,12 @@ where
             Ok(p) => p,
             Err(e) => return Outcome::Failed(e),
         };
+        let part = &prepared.journal.part_path;
         emit(Event::Confirmed {
             name: prepared.journal.file_name.clone(),
+            dir: part
+                .parent()
+                .map_or_else(|| job.output_dir.to_path_buf(), Path::to_path_buf),
             total: prepared.journal.total,
             resumable: prepared.journal.resumable,
             downloaded: prepared.table.written_total(),
@@ -292,7 +304,8 @@ async fn prepare(job: &FileJob<'_>, probe: Result<Probe>) -> Result<Prepared> {
                 Ok(file) => {
                     let table = SegmentTable::from_records(&journal.segments);
                     if let Some(total) = journal.total {
-                        ensure_space(job.output_dir, total.saturating_sub(table.written_total()))?;
+                        let dir = journal.part_path.parent().unwrap_or(job.output_dir);
+                        ensure_space(dir, total.saturating_sub(table.written_total()))?;
                     }
                     return Ok(Prepared {
                         journal,
@@ -318,7 +331,10 @@ async fn prepare(job: &FileJob<'_>, probe: Result<Probe>) -> Result<Prepared> {
         discard(job.store, job.id).await;
     }
     let name = probe.file_name(job.stem);
-    let dir = job.output_dir.to_path_buf();
+    let dir = match job.category_folders {
+        Some(folders) => folders.folder(category_of(&name), job.output_dir),
+        None => job.output_dir.to_path_buf(),
+    };
     tokio::fs::create_dir_all(&dir).await?;
     if let Some(total) = probe.total {
         ensure_space(&dir, total)?;

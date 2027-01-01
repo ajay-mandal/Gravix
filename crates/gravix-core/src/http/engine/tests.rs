@@ -56,6 +56,7 @@ impl Env {
             id: ID,
             url,
             output_dir: &self.out,
+            category_folders: None,
             stem: None,
             overwrite: self.overwrite,
             max_segments: &self.max_segments,

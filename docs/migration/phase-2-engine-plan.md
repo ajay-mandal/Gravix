@@ -398,7 +398,13 @@ Follow-ups (not in this phase):
     the logs or yt-dlp's command line.
   - per-download speed limit: done, the `speedLimit` download option and `set_speed_limit`
   - "overwrite" duplicate action: done, the `overwriteExisting` setting (XDM's checkbox)
-  - categories
+  - categories: done, `Download.category` from the file's extension (XDM's lists, compared
+    exactly, plus flac, m4a, m4v, dmg, iso, pkg, tar, xz and zst) and the `sortByCategory` and
+    `categoryFolders` settings (off by default; XDM's is on). The folder is chosen once the file
+    name is known and then kept. Follow-ups: a category in `fetch_metadata`, custom categories,
+    editable extension lists, and moving finished files when the settings change.
+  - without yt-dlp, a self-signed file link fails with `tool_missing` rather than `certificate`
+    (the probe's error isn't shown); a follow-up.
   - per-download TLS opt-out: done, the `ignoreCertificateErrors` option of `start_download` and
     `fetch_metadata` (also yt-dlp's `--no-check-certificates`) and the `certificate` error code.
     Turning it on for an existing download is a follow-up; starting the link again covers it.

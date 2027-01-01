@@ -58,6 +58,58 @@ pub enum AudioFormat {
     Mp3,
 }
 
+/// What a download is, from its file's extension (XDM's categories).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum Category {
+    /// Text, office files, web pages, source code.
+    Documents,
+    /// Archives: zip, 7z, rar, tar, gz, …
+    Compressed,
+    /// Audio files.
+    Music,
+    /// Installers, disk images and programs: dmg, pkg, exe, …
+    Programs,
+    /// Video files.
+    Videos,
+    /// Anything else, or no extension.
+    Other,
+}
+
+/// A folder per category, used when `Settings::sort_by_category` is on. An
+/// unset (or blank) one is `<base>/<Category>`, and `other`'s is the base
+/// itself; the base is the download's folder (`downloadDir` when it started).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", default)]
+#[ts(export)]
+pub struct CategoryFolders {
+    /// Default `<base>/Documents`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub documents: Option<String>,
+    /// Default `<base>/Compressed`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub compressed: Option<String>,
+    /// Default `<base>/Music`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub music: Option<String>,
+    /// Default `<base>/Programs`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub programs: Option<String>,
+    /// Default `<base>/Videos`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub videos: Option<String>,
+    /// Default: the base itself.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub other: Option<String>,
+}
+
 /// How downloads reach the network: file downloads, probes and yt-dlp alike.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "mode", rename_all = "camelCase")]
@@ -189,6 +241,15 @@ pub struct Download {
     /// Accept any TLS certificate (`DownloadOptions::ignore_certificate_errors`).
     #[serde(default)]
     pub ignore_certificate_errors: bool,
+    /// From the file's extension; `null` until the file name is known (a file
+    /// once the server answers, media once yt-dlp finishes).
+    #[serde(default)]
+    pub category: Option<Category>,
+    /// No `outputDir` was given and the folder isn't chosen yet: it is picked
+    /// from the category once the file name is known (`outputDir` is the base
+    /// until then), then this turns false.
+    #[serde(default)]
+    pub folder_pending: bool,
     /// Final file, set when completed.
     pub file_path: Option<String>,
     /// Lifecycle state.
@@ -229,6 +290,8 @@ impl Download {
             filename: None,
             speed_limit: 0,
             ignore_certificate_errors: false,
+            category: None,
+            folder_pending: false,
             file_path: None,
             state,
             error: None,
@@ -328,6 +391,12 @@ pub struct Settings {
     pub overwrite_existing: bool,
     /// The proxy for every download. A change applies from each download's next start.
     pub proxy: ProxySetting,
+    /// Put each download without an `outputDir` of its own in its category's
+    /// folder ([`CategoryFolders`]), chosen once its file name is known. Off:
+    /// everything goes to `downloadDir` (XDM's "force single folder").
+    pub sort_by_category: bool,
+    /// The folders `sort_by_category` uses; each set one must be absolute.
+    pub category_folders: CategoryFolders,
     /// Used when `start_download` gets no format.
     pub default_format: FormatChoice,
     /// Pass the browser's cookies to yt-dlp ("chrome", "firefox", "safari", "brave", "edge"),
@@ -354,6 +423,8 @@ impl Default for Settings {
             speed_limit: 0,
             overwrite_existing: false,
             proxy: ProxySetting::System,
+            sort_by_category: false,
+            category_folders: CategoryFolders::default(),
             default_format: FormatChoice::Default,
             cookies_from_browser: None,
             yt_dlp_path: None,
