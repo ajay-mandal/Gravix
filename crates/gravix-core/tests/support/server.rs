@@ -67,6 +67,27 @@ pub struct Resource {
     pub ignore_if_range: bool,
     /// Sent as `Content-Encoding`; the body is served as is.
     pub content_encoding: Option<String>,
+    /// Ask for a Basic login: requests without it get a 401.
+    pub auth: Option<Auth>,
+}
+
+/// The Basic login a resource asks for.
+#[derive(Debug, Clone)]
+pub struct Auth {
+    /// The `Authorization` value that gets in, e.g. `Basic bWU6cHc=` (me:pw).
+    pub expected: String,
+    /// The 401's `WWW-Authenticate` headers, one per entry.
+    pub challenges: Vec<String>,
+}
+
+impl Auth {
+    /// `expected`, challenged with `Basic realm="files"`.
+    pub fn basic(expected: &str) -> Self {
+        Self {
+            expected: expected.into(),
+            challenges: vec![r#"Basic realm="files""#.into()],
+        }
+    }
 }
 
 /// How a broken server misreports a range.
@@ -99,6 +120,7 @@ impl Resource {
             bad_range: None,
             ignore_if_range: false,
             content_encoding: None,
+            auth: None,
         }
     }
 }
@@ -125,6 +147,7 @@ pub struct Logged {
     /// Reached as a proxy: `http://<host>` for an HTTP proxy request,
     /// `socks5://<host>:<port>` for a SOCKS5 connection.
     pub via: Option<String>,
+    pub authorization: Option<String>,
 }
 
 #[derive(Default)]
@@ -292,6 +315,7 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
             if_range: req.headers.get("if-range").cloned(),
             accept_encoding: req.headers.get("accept-encoding").cloned(),
             via: req.via.clone(),
+            authorization: req.headers.get("authorization").cloned(),
         });
         let route = st.routes.get(&req.path).cloned().unwrap_or(Route::Html);
         match route {
@@ -386,6 +410,17 @@ async fn serve_file(
     drop: Option<u64>,
     in_flight: &AtomicUsize,
 ) -> std::io::Result<()> {
+    if let Some(auth) = &r.auth
+        && req.headers.get("authorization") != Some(&auth.expected)
+    {
+        let mut head: Vec<(&str, String)> = auth
+            .challenges
+            .iter()
+            .map(|c| ("WWW-Authenticate", c.clone()))
+            .collect();
+        head.push(("Content-Length", "0".into()));
+        return write_head(sock, 401, &head).await;
+    }
     if let Some(q) = &r.require_query
         && req.query.as_ref() != Some(q)
     {

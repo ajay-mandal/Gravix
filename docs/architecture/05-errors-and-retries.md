@@ -95,7 +95,7 @@ flowchart TD
     B -- yes --> F["final status failure"]
     B -- no --> C["probe the ORIGINAL link again<br/>(follows redirects to a fresh signed URL)"]
     C --> D{"a file, and the same file?"}
-    D -- yes --> E["pin the new final URL<br/>reconnect"]
+    D -- yes --> E["pin the new final URL<br/>(and the site's login)<br/>reconnect"]
     D -- no --> F
 ```
 
@@ -103,7 +103,8 @@ flowchart TD
 
 | Condition | `ErrorCode` |
 |---|---|
-| 401, 407 | `login_required` |
+| 401 with a `Basic` challenge, no login saved for the site or the saved one refused (the probe resends once with it; not retried) | `credentials_required`, with `CoreError.origin` |
+| 401 without a `Basic` challenge, 407 | `login_required` |
 | 403 | `forbidden` |
 | 404, 410, other 4xx, a page where the file was, a second mismatch | `unavailable` |
 | 5xx, 408, 429, network errors, broken responses | `network` |

@@ -45,7 +45,7 @@ Tests run with shortened timers (`cfg!(test)`: backoff a tenth, offline limit 6 
 
 ## Rules
 - Follow the project skills: `rust-best-practices` for all Rust, and `tauri-v2` for anything in `src-tauri`, capabilities or IPC.
-- No `unwrap`/`expect` outside tests. `gravix-core` returns `CoreError { code, message }`; `anyhow` only in the CLI.
+- No `unwrap`/`expect` outside tests. `gravix-core` returns `CoreError { code, message, origin }` (`origin` only for `credentials_required`); `anyhow` only in the CLI.
 - Every Tauri command is registered in `generate_handler!` and has an IPC test.
 - Integration tests drive `Manager` against `crates/gravix-core/tests/fixtures/fake-yt-dlp` (behaviour picked by URL path) and the fault-injecting HTTP server `crates/gravix-core/tests/support/server.rs` (unknown paths answer HTML, so they reach the fake; files go to the engine). Extend these rather than mocking in Rust. Never use a real host in tests.
 - External tools run as an argv array with `--ignore-config`, with the URL after `--`. Never build shell strings.

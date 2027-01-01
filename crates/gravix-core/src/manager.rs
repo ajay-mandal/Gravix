@@ -19,6 +19,7 @@ use tokio::process::Child;
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, broadcast, oneshot, watch};
 
 use crate::categories;
+use crate::credentials::{Credentials, Logins, parse_origin};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::http::engine::{self, FileJob};
 use crate::http::{self, Limiter, Probe, Target};
@@ -31,7 +32,7 @@ use crate::process;
 use crate::progress::ProgressTracker;
 use crate::store::Store;
 use crate::tools::ToolPaths;
-use crate::url::normalize_url;
+use crate::url::normalize_link;
 use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, needs_ffmpeg};
 use crate::ytdlp::parse::{Line, classify_error, parse_line};
 use crate::ytdlp::{self, require_yt_dlp, spawn_error};
@@ -76,6 +77,8 @@ struct Inner {
     /// HTTP/1.1 client for probes and the file engine, through the proxy
     /// setting; replaced when it changes.
     client: std::sync::RwLock<reqwest::Client>,
+    /// Site logins: the Keychain's and this session's.
+    logins: Arc<Logins>,
     /// Global speed limit for file downloads.
     limiter: Arc<Limiter>,
     /// `maxSegments`, read live by running file downloads.
@@ -140,6 +143,19 @@ impl Manager {
     /// `Busy` when another Gravix process holds the folder; `Storage` or `Io`
     /// when the folder or database can't be opened.
     pub async fn open(data_dir: &Path) -> Result<Self> {
+        Self::open_with(data_dir, keychain()).await
+    }
+
+    /// [`Manager::open`] with another store for remembered logins (`None`:
+    /// this session only). For tests, which must never touch the Keychain.
+    ///
+    /// # Errors
+    /// As [`Manager::open`].
+    #[doc(hidden)]
+    pub async fn open_with(
+        data_dir: &Path,
+        logins: Option<Arc<keyring_core::CredentialStore>>,
+    ) -> Result<Self> {
         std::fs::create_dir_all(data_dir)?;
         let lock = OpenOptions::new()
             .create(true)
@@ -181,6 +197,7 @@ impl Manager {
             settings: RwLock::new(settings),
             tools: RwLock::new(tools),
             client: std::sync::RwLock::new(client),
+            logins: Arc::new(Logins::new(logins)),
             limiter,
             max_segments,
             limits: StdMutex::new(HashMap::new()),
@@ -226,20 +243,24 @@ impl Manager {
     /// accepts any TLS certificate, as the download option does.
     ///
     /// # Errors
-    /// `InvalidUrl`, `ToolMissing`, `Timeout`, `UnsupportedUrl`, or the error
+    /// `InvalidUrl`, `ToolMissing`, `Timeout`, `UnsupportedUrl` (also for a
+    /// page behind a site's login), `CredentialsRequired`, or the error
     /// yt-dlp reported (`Unavailable`, `LoginRequired`, `Network`,
     /// `Certificate`, …).
     pub async fn fetch_metadata(&self, url: &str, ignore_certificate_errors: bool) -> Result<MediaInfo> {
         self.inner.ensure_open()?;
-        let url = normalize_url(url)?;
+        let url = self.inner.take_link(url).await?;
         let tools = self.inner.tools.read().await.clone();
         let client = self.inner.client(ignore_certificate_errors).await?;
-        if let Ok(parsed) = Url::parse(&url)
-            && let Ok(probe) = http::probe(&client, &parsed).await
+        let probe = self.inner.probe(&client, &url).await;
+        if let Ok(probe) = &probe
             && probe.target(false) == Some(Target::File)
-            && (!probe.is_media() || tools.yt_dlp.is_none())
+            && (!probe.is_media() || tools.yt_dlp.is_none() || probe.login.is_some())
         {
-            return Ok(file_info(&url, &probe));
+            return Ok(file_info(&url, probe));
+        }
+        if let Some(e) = login_error(&probe, probe.as_ref().ok().and_then(|p| p.target(false))) {
+            return Err(e);
         }
         let (cookies, proxy) = {
             let s = self.inner.settings.read().await;
@@ -259,24 +280,27 @@ impl Manager {
     ///
     /// # Errors
     /// `InvalidUrl`; `ToolMissing` when yt-dlp (or ffmpeg, if the format needs
-    /// it) isn't installed and the link isn't a plain file; `InvalidSettings`
-    /// for a relative output folder.
+    /// it) isn't installed and the link isn't a plain file (or
+    /// `CredentialsRequired`, when it is one behind a login); `InvalidSettings`
+    /// for a relative output folder. A user name and password in the link
+    /// become the site's login for this session and are kept out of the
+    /// download.
     pub async fn start_download(&self, url: &str, options: DownloadOptions) -> Result<Download> {
         let inner = &self.inner;
         inner.ensure_open()?;
-        let url = normalize_url(url)?;
+        let url = inner.take_link(url).await?;
         let settings = inner.settings.read().await.clone();
         let format = options.format.unwrap_or(settings.default_format);
         let ignore_certificate_errors = options.ignore_certificate_errors.unwrap_or(false);
         let tools = check_tools(&*inner.tools.read().await, &format);
         if let Err(e) = tools {
             // A plain file goes to the engine, which needs neither tool.
-            let probe = match Url::parse(&url) {
-                Ok(parsed) => http::probe(&inner.client(ignore_certificate_errors).await?, &parsed).await,
-                Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
-            };
-            if route(&probe, &format) != Some(Target::File) {
-                return Err(e);
+            let probe = inner
+                .probe(&inner.client(ignore_certificate_errors).await?, &url)
+                .await;
+            let target = route(&probe, &format);
+            if target != Some(Target::File) {
+                return Err(login_error(&probe, target).unwrap_or(e));
             }
         }
         let chosen_dir = non_blank(options.output_dir);
@@ -445,6 +469,41 @@ impl Manager {
         inner.emit_updated(&d);
         drop(reg);
         Ok(d)
+    }
+
+    /// Save a user name and password for a site (`origin`: any link to it):
+    /// with `remember`, in the Keychain; otherwise for this session. Sent
+    /// only to that site, and only when it asks for a Basic login.
+    ///
+    /// # Errors
+    /// `InvalidUrl` for an `origin` that isn't an http(s) link;
+    /// `InvalidSettings` for a user name with a colon, or `remember` where no
+    /// Keychain is available; `Storage` when the Keychain refuses.
+    pub async fn save_credentials(
+        &self,
+        origin: &str,
+        username: &str,
+        password: &str,
+        remember: bool,
+    ) -> Result<()> {
+        self.inner.ensure_open()?;
+        let origin = parse_origin(origin)?;
+        let login = Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+        self.inner.logins.save(&origin, login, remember).await
+    }
+
+    /// Forget a site's user name and password, in this session and in the
+    /// Keychain. Forgetting one never saved is not an error.
+    ///
+    /// # Errors
+    /// `InvalidUrl` for an `origin` that isn't an http(s) link; `Storage`
+    /// when the Keychain refuses.
+    pub async fn remove_credentials(&self, origin: &str) -> Result<()> {
+        self.inner.ensure_open()?;
+        self.inner.logins.remove(&parse_origin(origin)?).await
     }
 
     /// Current settings.
@@ -645,6 +704,23 @@ impl Inner {
             .clone())
     }
 
+    /// [`http::probe`] of a download's link, with the saved logins.
+    async fn probe(&self, client: &reqwest::Client, url: &str) -> Result<Probe> {
+        match Url::parse(url) {
+            Ok(url) => http::probe(client, &url, &self.logins).await,
+            Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
+        }
+    }
+
+    /// A pasted link, checked, with a login in it kept for this session.
+    async fn take_link(&self, input: &str) -> Result<String> {
+        let (url, login) = normalize_link(input)?;
+        if let Some((origin, login)) = login {
+            self.logins.save(&origin, login, false).await?;
+        }
+        Ok(url)
+    }
+
     fn limits(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Limiter>>> {
         self.limits
             .lock()
@@ -786,12 +862,9 @@ impl Inner {
                 Ok(client) => client,
                 Err(e) => return Outcome::Failed(e),
             };
-            let probe = match Url::parse(&d.url) {
-                Ok(url) => tokio::select! {
-                    s = &mut *stop => return Outcome::Stopped(s.unwrap_or(Stop::Pause)),
-                    p = http::probe(&client, &url) => p,
-                },
-                Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
+            let probe = tokio::select! {
+                s = &mut *stop => return Outcome::Stopped(s.unwrap_or(Stop::Pause)),
+                p = self.probe(&client, &d.url) => p,
             };
             let target = route(&probe, &d.format);
             match (kind, target) {
@@ -799,13 +872,16 @@ impl Inner {
                 (Some(DownloadKind::File), _) | (None, Some(Target::File)) => {
                     return self.execute_file(d, &client, probe, limit, stop).await;
                 }
-                (None, Some(Target::Page)) => {
-                    d.kind = Some(DownloadKind::Media);
-                    self.save_progress(d);
-                }
-                // No conclusive answer: yt-dlp this time, probe again next time.
                 _ => {}
             }
+            if let Some(e) = login_error(&probe, target) {
+                return Outcome::Failed(e);
+            }
+            if target == Some(Target::Page) {
+                d.kind = Some(DownloadKind::Media);
+                self.save_progress(d);
+            }
+            // Otherwise no conclusive answer: yt-dlp this time, probe again next time.
         }
         self.execute_media(d, stop).await
     }
@@ -841,6 +917,7 @@ impl Inner {
             overwrite,
             max_segments: &self.max_segments,
             client,
+            logins: &self.logins,
             limiters: [&self.limiter, limit],
             store: &self.store,
         };
@@ -1119,6 +1196,34 @@ fn route(probe: &Result<Probe>, format: &FormatChoice) -> Option<Target> {
     probe.as_ref().ok().and_then(|p| p.target(audio_only))
 }
 
+/// Why a link behind a site's login can't go to yt-dlp, which never gets
+/// the login: none is saved (or it was refused), or the answer isn't the
+/// plain file `target` says the engine would take.
+fn login_error(probe: &Result<Probe>, target: Option<Target>) -> Option<CoreError> {
+    match probe {
+        Err(e) if e.code == ErrorCode::CredentialsRequired => Some(e.clone()),
+        Ok(p) if p.login.is_some() => Some(match target {
+            None => http::status_error(p.status),
+            Some(_) => CoreError::new(
+                ErrorCode::UnsupportedUrl,
+                "the link needs a login, which Gravix uses for plain files only, not pages or streams",
+            ),
+        }),
+        _ => None,
+    }
+}
+
+/// The macOS Keychain, for remembered logins; elsewhere, and should it fail
+/// to open, logins last for the session.
+fn keychain() -> Option<Arc<keyring_core::CredentialStore>> {
+    #[cfg(target_os = "macos")]
+    match apple_native_keyring_store::keychain::Store::new() {
+        Ok(store) => return Some(store),
+        Err(_) => tracing::warn!("the Keychain could not be opened; logins last for this session"),
+    }
+    None
+}
+
 /// A finished media file's category: music for an audio-only format, whose
 /// best audio may be `.webm`; otherwise from the file's extension.
 fn media_category(format: &FormatChoice, name: &str) -> Category {
@@ -1304,6 +1409,14 @@ fn is_cross_device(e: &std::io::Error) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opening the store only builds a handle; no Keychain item is read or
+    /// written.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn logins_are_remembered_in_the_keychain_on_macos() {
+        assert!(keychain().is_some());
+    }
 
     #[rstest::rstest]
     #[case::half_done(500, Some(1000), Some(50.0))]

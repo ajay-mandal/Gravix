@@ -12,4 +12,9 @@ code: ErrorCode,
 /**
  * What went wrong, for people.
  */
-message: string, };
+message: string, 
+/**
+ * The site (`https://host[:port]`) a `credentials_required` error is
+ * about.
+ */
+origin?: string, };

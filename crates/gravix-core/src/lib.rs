@@ -20,6 +20,7 @@
 #![warn(missing_docs)]
 
 mod categories;
+mod credentials;
 mod error;
 mod http;
 mod lifecycle;

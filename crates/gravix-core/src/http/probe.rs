@@ -11,11 +11,12 @@
 use std::time::Duration;
 
 use reqwest::header::{
-    CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderMap, LAST_MODIFIED, RANGE,
+    CONTENT_DISPOSITION, CONTENT_RANGE, CONTENT_TYPE, ETAG, HeaderMap, LAST_MODIFIED, RANGE, WWW_AUTHENTICATE,
 };
-use reqwest::{Client, Response, StatusCode, Url};
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
 
 use super::naming;
+use crate::credentials::{Credentials, Logins, origin_of};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::ytdlp::parse::is_media_ext;
 
@@ -46,20 +47,89 @@ pub(crate) struct Probe {
     pub last_modified: Option<String>,
     pub content_type: Option<String>,
     pub disposition: Option<String>,
+    /// The login `final_url`'s site accepted; every request of the run
+    /// sends it.
+    pub login: Option<Credentials>,
 }
 
-/// Send the first request.
+/// Send the first request. A site that asks for a Basic login gets the one
+/// saved for it, once; only then are `logins` read.
 ///
 /// # Errors
-/// `Network` or `Timeout` when no response arrives. An error status is not an
-/// error here: see [`Probe::target`].
-pub(crate) async fn probe(client: &Client, url: &Url) -> Result<Probe> {
-    let send = client.get(url.clone()).header(RANGE, "bytes=0-").send();
-    let response = tokio::time::timeout(PROBE_TIMEOUT, send)
+/// `Network` or `Timeout` when no response arrives; `CredentialsRequired`
+/// when the site wants a login and none is saved or it refuses the saved one.
+/// Any other error status is not an error here: see [`Probe::target`].
+pub(crate) async fn probe(client: &Client, url: &Url, logins: &Logins) -> Result<Probe> {
+    let response = send(client, url, None).await?;
+    if response.status() != StatusCode::UNAUTHORIZED || !offers_basic(response.headers()) {
+        return Ok(Probe::from_response(response));
+    }
+    let final_url = response.url().clone();
+    let origin = origin_of(&final_url);
+    let Some(login) = logins.get(&origin).await else {
+        return Err(CoreError::credentials_required(
+            origin,
+            "the site asks for a user name and password",
+        ));
+    };
+    let response = send(client, &final_url, Some(&login)).await?;
+    if response.status() == StatusCode::UNAUTHORIZED {
+        return Err(CoreError::credentials_required(
+            origin,
+            "the site refused the saved user name and password",
+        ));
+    }
+    let mut probe = Probe::from_response(response);
+    probe.login = Some(login);
+    Ok(probe)
+}
+
+async fn send(client: &Client, url: &Url, login: Option<&Credentials>) -> Result<Response> {
+    let send = with_login(client.get(url.clone()).header(RANGE, "bytes=0-"), login).send();
+    tokio::time::timeout(PROBE_TIMEOUT, send)
         .await
         .map_err(|_| CoreError::new(ErrorCode::Timeout, "the server did not answer in time"))?
-        .map_err(|e| super::transport_error(&e))?;
-    Ok(Probe::from_response(response))
+        .map_err(|e| super::transport_error(&e))
+}
+
+/// Adds the login's `Authorization: Basic` header.
+pub(crate) fn with_login(request: RequestBuilder, login: Option<&Credentials>) -> RequestBuilder {
+    match login {
+        Some(l) => request.basic_auth(&l.username, Some(&l.password)),
+        None => request,
+    }
+}
+
+/// Whether a `WWW-Authenticate` header offers the Basic scheme. Challenges
+/// and their parameters share one comma-separated list
+/// (`Digest realm="a", nonce="b", Basic realm="c"`): a scheme is an item's
+/// first word, unless `=` follows it. Commas inside quotes don't count.
+fn offers_basic(headers: &HeaderMap) -> bool {
+    headers
+        .get_all(WWW_AUTHENTICATE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .any(|value| {
+            let mut items = Vec::new();
+            let (mut start, mut quoted) = (0, false);
+            for (i, c) in value.char_indices() {
+                match c {
+                    '"' => quoted = !quoted,
+                    ',' if !quoted => {
+                        items.push(&value[start..i]);
+                        start = i + 1;
+                    }
+                    _ => {}
+                }
+            }
+            items.push(&value[start..]);
+            items.iter().any(|item| {
+                let item = item.trim_start();
+                let token_end = item.find([' ', '\t']).unwrap_or(item.len());
+                item[..token_end].eq_ignore_ascii_case("basic")
+                    && !item[token_end..].trim_start().starts_with('=')
+            })
+        })
 }
 
 fn header(headers: &HeaderMap, name: reqwest::header::HeaderName) -> Option<String> {
@@ -92,6 +162,7 @@ impl Probe {
             last_modified: header(headers, LAST_MODIFIED),
             content_type: header(headers, CONTENT_TYPE),
             disposition: header(headers, CONTENT_DISPOSITION),
+            login: None,
             response: Some(response),
         }
     }
@@ -169,7 +240,36 @@ mod tests {
             last_modified: None,
             content_type: content_type.map(String::from),
             disposition: disposition.map(String::from),
+            login: None,
         }
+    }
+
+    fn challenges(values: &[&str]) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        for v in values {
+            headers.append(WWW_AUTHENTICATE, v.parse().unwrap());
+        }
+        headers
+    }
+
+    #[rstest]
+    #[case::basic(&[r#"Basic realm="files""#], true)]
+    #[case::bare(&["Basic"], true)]
+    #[case::lowercase(&[r#"basic realm="files""#], true)]
+    #[case::uppercase(&[r#"BASIC realm="files""#], true)]
+    #[case::tab(&["Basic\trealm=x"], true)]
+    #[case::after_digest(&[r#"Digest realm="a", nonce="b", Basic realm="c""#], true)]
+    #[case::before_digest(&[r#"Basic realm="c", Digest realm="a", nonce="b""#], true)]
+    #[case::second_header(&[r#"Digest realm="a""#, r#"Basic realm="c""#], true)]
+    #[case::digest(&[r#"Digest realm="a", nonce="b""#], false)]
+    #[case::bearer(&["Bearer"], false)]
+    #[case::none(&[], false)]
+    #[case::param_named_basic(&[r#"Digest realm="a", basic="1""#], false)]
+    #[case::param_spaced(&[r#"Digest realm="a", basic = 1"#], false)]
+    #[case::quoted(&[r#"Digest realm="x, Basic y""#], false)]
+    #[case::prefix(&["Basicish realm=x"], false)]
+    fn basic_is_offered(#[case] values: &[&str], #[case] expected: bool) {
+        assert_eq!(offers_basic(&challenges(values)), expected);
     }
 
     #[rstest]

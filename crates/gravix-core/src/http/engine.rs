@@ -28,10 +28,11 @@ use tokio::task::JoinSet;
 
 use super::limiter::{Limiter, MAX_BATCH};
 use super::naming;
-use super::probe::{Probe, Target};
+use super::probe::{Probe, Target, with_login};
 use super::segments::{SegmentRecord, SegmentTable, UNKNOWN_END, backoff};
 use super::{parse_content_range, retryable_status, status_error, transport_error};
 use crate::categories::category_of;
+use crate::credentials::{Credentials, Logins};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::model::{CategoryFolders, SegmentProgress};
 use crate::store::Store;
@@ -84,6 +85,8 @@ pub(crate) struct FileJob<'a> {
     /// applies to a running download.
     pub max_segments: &'a AtomicUsize,
     pub client: &'a Client,
+    /// Saved logins, read when the site asks for one.
+    pub logins: &'a Arc<Logins>,
     /// The global speed limit, then this download's own.
     pub limiters: [&'a Arc<Limiter>; 2],
     pub store: &'a Store,
@@ -181,7 +184,7 @@ where
                 restarted = true;
                 probe = tokio::select! {
                     s = &mut *stop => return Outcome::Stopped(s),
-                    p = super::probe(job.client, job.url) => p,
+                    p = super::probe(job.client, job.url, job.logins) => p,
                 };
             }
         }
@@ -190,7 +193,8 @@ where
 
 /// A probe error means no response (the network is down), so probe again,
 /// with the segments' backoff, until [`OFFLINE_LIMIT`] has passed: the rule a
-/// run follows for an outage. A refused certificate is returned at once.
+/// run follows for an outage. A refused certificate or login is returned at
+/// once.
 /// `Err` is `stop`'s output.
 async fn wait_for_an_answer<F: Future + Unpin>(
     job: &FileJob<'_>,
@@ -199,13 +203,16 @@ async fn wait_for_an_answer<F: Future + Unpin>(
 ) -> std::result::Result<Result<Probe>, F::Output> {
     let started = Instant::now();
     let mut fails = 0;
-    while probe.as_ref().is_err_and(|e| e.code != ErrorCode::Certificate) && started.elapsed() < OFFLINE_LIMIT
+    while probe
+        .as_ref()
+        .is_err_and(|e| !matches!(e.code, ErrorCode::Certificate | ErrorCode::CredentialsRequired))
+        && started.elapsed() < OFFLINE_LIMIT
     {
         fails += 1;
         tracing::info!(id = job.id, fails, "no answer from the server; trying again");
         let again = async {
             tokio::time::sleep(backoff(fails)).await;
-            super::probe(job.client, job.url).await
+            super::probe(job.client, job.url, job.logins).await
         };
         probe = tokio::select! {
             s = &mut *stop => return Err(s),
@@ -254,6 +261,7 @@ struct Prepared {
     /// The probe's response, streamed by the first segment of a fresh download.
     first: Option<Response>,
     final_url: Url,
+    login: Option<Credentials>,
 }
 
 /// Whether a server answer still describes the journal's file: same length,
@@ -313,6 +321,7 @@ async fn prepare(job: &FileJob<'_>, probe: Result<Probe>) -> Result<Prepared> {
                         table,
                         first: None,
                         final_url: probe.final_url,
+                        login: probe.login,
                     });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -364,6 +373,7 @@ async fn prepare(job: &FileJob<'_>, probe: Result<Probe>) -> Result<Prepared> {
         table,
         first: probe.response.take(),
         final_url: probe.final_url,
+        login: probe.login,
     })
 }
 
@@ -470,9 +480,11 @@ struct Shared {
     table: Mutex<SegmentTable>,
     file: Arc<File>,
     client: Client,
+    logins: Arc<Logins>,
     original: Url,
-    /// The probe's final URL, pinned for the run; re-resolved on 401/403/404/410.
-    url: Mutex<Url>,
+    /// The probe's final URL and the login its site accepted, pinned
+    /// together for the run; re-resolved on 401/403/404/410.
+    pinned: Mutex<(Url, Option<Credentials>)>,
     total: Option<u64>,
     etag: Option<String>,
     last_modified: Option<String>,
@@ -492,15 +504,18 @@ impl Shared {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn url(&self) -> Url {
-        self.url
+    fn pinned(&self) -> (Url, Option<Credentials>) {
+        self.pinned
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
-    fn set_url(&self, url: Url) {
-        *self.url.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = url;
+    fn pin(&self, url: Url, login: Option<Credentials>) {
+        *self
+            .pinned
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = (url, login);
     }
 
     /// `If-Range` needs a strong ETag (RFC 9110 §13.1.5); otherwise
@@ -565,6 +580,7 @@ where
         table,
         mut first,
         final_url,
+        login,
     } = prepared;
     let split = journal.resumable && journal.total.is_some();
     // The connections the server accepts, learned from refusals; the user's
@@ -574,8 +590,9 @@ where
         table: Mutex::new(table),
         file,
         client: job.client.clone(),
+        logins: Arc::clone(job.logins),
         original: job.url.clone(),
-        url: Mutex::new(final_url),
+        pinned: Mutex::new((final_url, login)),
         total: journal.total,
         etag: journal.etag.clone(),
         last_modified: journal.last_modified.clone(),
@@ -823,7 +840,8 @@ async fn work(
                 } else {
                     format!("bytes={from}-{}", end - 1)
                 };
-                let mut req = shared.client.get(shared.url()).header(RANGE, range);
+                let (url, login) = shared.pinned();
+                let mut req = with_login(shared.client.get(url), login.as_ref()).header(RANGE, range);
                 if let Some(v) = shared.if_range() {
                     req = req.header(IF_RANGE, v);
                 }
@@ -933,12 +951,12 @@ fn same_validators(shared: &Shared, response: &Response) -> bool {
 }
 
 /// Follow the original URL again (a signed link may have expired). Pins the
-/// new final URL when it still serves the same file.
+/// new final URL, with its login, when it still serves the same file.
 async fn reresolve(shared: &Shared, cancel: &mut watch::Receiver<bool>) -> bool {
     let probe = tokio::select! {
         biased;
         () = cancelled(cancel) => return false,
-        p = super::probe(&shared.client, &shared.original) => p,
+        p = super::probe(&shared.client, &shared.original, &shared.logins) => p,
     };
     match probe {
         Ok(p)
@@ -950,7 +968,7 @@ async fn reresolve(shared: &Shared, cancel: &mut watch::Receiver<bool>) -> bool 
                     &p,
                 ) =>
         {
-            shared.set_url(p.final_url);
+            shared.pin(p.final_url, p.login);
             true
         }
         _ => false,

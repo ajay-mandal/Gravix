@@ -12,11 +12,13 @@
 use std::assert_matches;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use gravix_core::{
     CoreError, CoreEvent, Download, DownloadOptions, DownloadState, ErrorCode, Manager, MediaKind, Settings,
 };
+use keyring_core::CredentialStore;
 use tokio::sync::broadcast::Receiver;
 
 #[path = "support/server.rs"]
@@ -36,6 +38,9 @@ struct Env {
     manager: Manager,
     events: Receiver<CoreEvent>,
     server: TestServer,
+    /// Stands in for the Keychain, which tests never touch; kept across
+    /// `reopen`.
+    logins: Arc<CredentialStore>,
 }
 
 fn install(bin: &Path, name: &str, source: Option<&str>) {
@@ -55,7 +60,10 @@ async fn env_with(settings: impl FnOnce(Settings) -> Settings) -> Env {
     std::fs::create_dir_all(&bin).unwrap();
     install(&bin, "yt-dlp", Some(FAKE));
     install(&bin, "ffmpeg", None);
-    let manager = Manager::open(&data).await.unwrap();
+    let logins: Arc<CredentialStore> = keyring_core::mock::Store::new().unwrap();
+    let manager = Manager::open_with(&data, Some(Arc::clone(&logins)))
+        .await
+        .unwrap();
     let defaults = Settings {
         download_dir: out.to_string_lossy().into_owned(),
         ..manager.settings().await
@@ -69,6 +77,7 @@ async fn env_with(settings: impl FnOnce(Settings) -> Settings) -> Env {
         manager,
         events,
         server: TestServer::start().await,
+        logins,
     }
 }
 
@@ -710,8 +719,6 @@ mod metadata {
 }
 
 mod files {
-    use std::sync::Arc;
-
     use gravix_core::{AudioFormat, DownloadKind, FormatChoice};
     use server::{Route, body};
 
@@ -747,12 +754,13 @@ mod files {
                 manager,
                 events,
                 server,
+                logins,
             } = self;
             manager.shutdown().await;
             drop((manager, events));
             let manager = tokio::time::timeout(WAIT, async {
                 loop {
-                    match Manager::open(&data).await {
+                    match Manager::open_with(&data, Some(Arc::clone(&logins))).await {
                         Err(e) if e.code == ErrorCode::Busy => {
                             tokio::time::sleep(Duration::from_millis(20)).await;
                         }
@@ -770,6 +778,7 @@ mod files {
                 manager,
                 events,
                 server,
+                logins,
             }
         }
 
@@ -1738,7 +1747,7 @@ mod files {
             }
 
             /// Wait for `id` to complete or fail.
-            async fn finish(&mut self, id: &str) -> Download {
+            pub(super) async fn finish(&mut self, id: &str) -> Download {
                 let events = &mut self.events;
                 tokio::time::timeout(WAIT, async {
                     loop {
@@ -2205,6 +2214,589 @@ mod files {
                 code(env.manager.update_settings(s).await),
                 ErrorCode::InvalidSettings
             );
+        }
+    }
+
+    mod logins {
+        use std::any::Any;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use keyring_core::api::CredentialStoreApi;
+        use keyring_core::{CredentialStore, Entry};
+        use server::Auth;
+
+        use super::*;
+
+        /// `Authorization` for me:pw.
+        const ME_PW: &str = "Basic bWU6cHc=";
+
+        fn locked(len: usize) -> Resource {
+            let mut r = Resource::new(len);
+            r.auth = Some(Auth::basic(ME_PW));
+            r
+        }
+
+        impl Env {
+            async fn save_login(&self, user: &str, password: &str, remember: bool) {
+                self.manager
+                    .save_credentials(&self.server.base, user, password, remember)
+                    .await
+                    .unwrap();
+            }
+
+            /// Start `url` and return how it ended: `Ok` with the file's
+            /// bytes, or the download's error.
+            async fn result_of(&mut self, url: &str, options: DownloadOptions) -> Result<Vec<u8>, CoreError> {
+                let d = self.manager.start_download(url, options).await.unwrap();
+                let done = self.finish(&d.id).await;
+                match done.state {
+                    DownloadState::Completed => Ok(std::fs::read(done.file_path.unwrap()).unwrap()),
+                    _ => Err(done.error.unwrap()),
+                }
+            }
+
+            /// The `Authorization` headers the server got for `path`, in order.
+            fn authorizations(&self, path: &str) -> Vec<Option<String>> {
+                self.server
+                    .requests(path)
+                    .into_iter()
+                    .map(|r| r.authorization)
+                    .collect()
+            }
+        }
+
+        /// Counts the entries asked of a store: every read or write of a
+        /// login builds one.
+        struct Counting {
+            inner: Arc<CredentialStore>,
+            builds: AtomicUsize,
+        }
+
+        impl CredentialStoreApi for Counting {
+            fn vendor(&self) -> String {
+                self.inner.vendor()
+            }
+
+            fn id(&self) -> String {
+                self.inner.id()
+            }
+
+            fn build(
+                &self,
+                service: &str,
+                user: &str,
+                modifiers: Option<&HashMap<&str, &str>>,
+            ) -> keyring_core::Result<Entry> {
+                self.builds.fetch_add(1, Ordering::SeqCst);
+                self.inner.build(service, user, modifiers)
+            }
+
+            fn as_any(&self) -> &dyn Any {
+                self
+            }
+        }
+
+        /// An environment whose Manager counts its store calls.
+        async fn counted() -> (Env, Arc<Counting>) {
+            let env = env().await;
+            let counting = Arc::new(Counting {
+                inner: keyring_core::mock::Store::new().unwrap(),
+                builds: AtomicUsize::new(0),
+            });
+            let store: Arc<CredentialStore> = counting.clone();
+            let env = Env { logins: store, ..env }.reopen().await;
+            (env, counting)
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_behind_a_login_asks_for_one() {
+            let mut env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+
+            let e = env.result_of(&url, DownloadOptions::default()).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.origin),
+                (ErrorCode::CredentialsRequired, Some(env.server.base.clone()))
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn saving_the_login_then_retrying_completes() {
+            let mut env = env().await;
+            let url = env.server.file("/app.bin", locked(4 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for(&d.id, DownloadState::Failed).await;
+            env.save_login("me", "pw", false).await;
+
+            env.manager.retry(&d.id).await.unwrap();
+            let done = env.finish(&d.id).await;
+
+            assert!(std::fs::read(done.file_path.unwrap()).unwrap() == body(4 * MIB));
+        }
+
+        /// Only each run's first request goes without the login; every
+        /// segment, after a pause too, carries it.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn every_segment_carries_the_login_across_a_pause() {
+            let mut env = env().await;
+            let mut r = paced(8 * MIB);
+            r.auth = Some(Auth::basic(ME_PW));
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", true).await;
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, 256 * 1024).await;
+            env.manager.pause(&d.id).await.unwrap();
+            env.server.update("/app.bin", |r| r.delay = Duration::ZERO);
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.finish(&d.id).await;
+
+            let signed = env.authorizations("/app.bin");
+            assert!(std::fs::read(done.file_path.unwrap()).unwrap() == body(8 * MIB));
+            assert_eq!(
+                (
+                    signed.iter().filter(|a| a.is_none()).count(),
+                    signed.iter().filter(|a| a.as_deref() == Some(ME_PW)).count() > 2,
+                    signed.iter().flatten().all(|a| a == ME_PW)
+                ),
+                (2, true, true),
+                "{signed:?}"
+            );
+        }
+
+        /// A segment refused part-way (the server forgot the session) follows
+        /// the link again, logs in again, and goes on with the login.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn refused_segment_logs_in_again() {
+            let mut env = env().await;
+            let mut r = locked(4 * MIB);
+            r.fail_resumes = [401].into();
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", false).await;
+
+            let got = env.result_of(&url, DownloadOptions::default()).await;
+
+            assert!(got.unwrap() == body(4 * MIB));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn refused_login_is_sent_once() {
+            let mut env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+            env.save_login("me", "wrong", false).await;
+
+            let e = env.result_of(&url, DownloadOptions::default()).await.unwrap_err();
+
+            assert_eq!(
+                (
+                    e.code,
+                    e.message.contains("refused"),
+                    env.authorizations("/app.bin")
+                ),
+                (
+                    ErrorCode::CredentialsRequired,
+                    true,
+                    vec![None, Some("Basic bWU6d3Jvbmc=".into())]
+                )
+            );
+        }
+
+        /// A login goes to its own site only: a redirect to another site
+        /// asks for that site's.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn login_stays_with_its_site_across_a_redirect() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            other.file("/app.bin", locked(MIB));
+            env.server
+                .route("/go", Route::Redirect(vec![other.url("/app.bin")]));
+            env.save_login("me", "pw", false).await;
+
+            let e = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await
+                .unwrap_err();
+
+            let sent: Vec<_> = other
+                .requests("/app.bin")
+                .into_iter()
+                .map(|r| r.authorization)
+                .collect();
+            assert_eq!(
+                (e.code, e.origin, sent),
+                (
+                    ErrorCode::CredentialsRequired,
+                    Some(other.base.clone()),
+                    vec![None]
+                )
+            );
+        }
+
+        /// The login is looked up for the site that asked, after redirects.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn redirected_site_gets_its_own_login() {
+            let mut env = env().await;
+            let other = TestServer::start().await;
+            other.file("/app.bin", locked(MIB));
+            env.server
+                .route("/go", Route::Redirect(vec![other.url("/app.bin")]));
+            env.manager
+                .save_credentials(&other.url("/anything"), "me", "pw", false)
+                .await
+                .unwrap();
+
+            let got = env
+                .result_of(&env.server.url("/go"), DownloadOptions::default())
+                .await;
+
+            assert!(got.unwrap() == body(MIB));
+        }
+
+        #[rstest::rstest]
+        #[case::remembered(true, true)]
+        #[case::session_only(false, false)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn login_after_a_restart(#[case] remember: bool, #[case] kept: bool) {
+            let env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+            env.save_login("me", "pw", remember).await;
+            let mut env = env.reopen().await;
+
+            let got = env.result_of(&url, DownloadOptions::default()).await;
+
+            assert_eq!(got.map(|_| ()).map_err(|e| e.code).is_ok(), kept);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn removed_login_is_asked_for_again() {
+            let mut env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+            env.save_login("me", "pw", true).await;
+            env.save_login("me", "pw", false).await;
+
+            env.manager.remove_credentials(&env.server.base).await.unwrap();
+
+            let e = env.result_of(&url, DownloadOptions::default()).await.unwrap_err();
+            assert_eq!(e.code, ErrorCode::CredentialsRequired);
+        }
+
+        /// Only a Basic challenge is answered with a login; others keep
+        /// going to yt-dlp, which doesn't know the (fake) site.
+        #[rstest::rstest]
+        #[case::lowercase(&[r#"basic realm="files""#], Ok(()))]
+        #[case::after_digest(&[r#"Digest realm="a", nonce="b", Basic realm="c""#], Ok(()))]
+        #[case::second_header(&[r#"Digest realm="a""#, r#"Basic realm="c""#], Ok(()))]
+        #[case::digest_only(&[r#"Digest realm="a", nonce="b""#], Err(ErrorCode::UnsupportedUrl))]
+        #[case::no_challenge(&[], Err(ErrorCode::UnsupportedUrl))]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn challenge_decides_whether_the_login_is_sent(
+            #[case] challenges: &[&str],
+            #[case] expected: Result<(), ErrorCode>,
+        ) {
+            let mut env = env().await;
+            let mut r = locked(MIB);
+            r.auth = Some(Auth {
+                expected: ME_PW.into(),
+                challenges: challenges.iter().map(|c| (*c).to_owned()).collect(),
+            });
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", false).await;
+
+            let got = env.result_of(&url, DownloadOptions::default()).await;
+
+            assert_eq!(got.map(|_| ()).map_err(|e| e.code), expected);
+        }
+
+        /// A link's user name and password (percent-encoded here) log in,
+        /// and neither they nor their Basic form are kept anywhere.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn pasted_login_logs_in_and_is_kept_nowhere() {
+            let mut env = env().await;
+            let expected = "Basic bWVAaG9tZS5uZXQ6czNjcjN0OnB3";
+            let mut r = Resource::new(MIB);
+            r.auth = Some(Auth::basic(expected));
+            env.server.file("/app.bin", r);
+            let url = env
+                .server
+                .url("/app.bin")
+                .replacen("://", "://me%40home.net:s3cr3t%3Apw@", 1);
+            let mut seen = Vec::new();
+
+            let info = env.manager.fetch_metadata(&url, false).await.unwrap();
+            let d = env.start_url(&url).await;
+            let done = loop {
+                let event = tokio::time::timeout(WAIT, env.events.recv())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                seen.push(serde_json::to_string(&event).unwrap());
+                if let CoreEvent::DownloadUpdated { download } = event
+                    && download.id == d.id
+                    && download.state == DownloadState::Completed
+                {
+                    break *download;
+                }
+            };
+            env.manager.shutdown().await;
+
+            let mut kept = seen.join("\n").into_bytes();
+            kept.extend(serde_json::to_vec(&(&info, &d, &done)).unwrap());
+            for entry in std::fs::read_dir(&env.data).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_file() {
+                    kept.extend(std::fs::read(path).unwrap());
+                }
+            }
+            let found: Vec<&str> = ["s3cr3t", "czNjcjN0", "bWVAaG9tZS5uZXQ6czNjcjN0OnB3", "home.net"]
+                .into_iter()
+                .filter(|needle| kept.windows(needle.len()).any(|w| w == needle.as_bytes()))
+                .collect();
+            assert_eq!(
+                (
+                    info.kind,
+                    d.url,
+                    found,
+                    env.authorizations("/app.bin").contains(&Some(expected.into()))
+                ),
+                (
+                    MediaKind::File,
+                    env.server.url("/app.bin"),
+                    Vec::<&str>::new(),
+                    true
+                )
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn pasted_login_lasts_for_the_session_only() {
+            let env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+            let pasted = url.replacen("://", "://me:pw@", 1);
+            env.manager.fetch_metadata(&pasted, false).await.unwrap();
+            let env = env.reopen().await;
+
+            let e = env.manager.fetch_metadata(&url, false).await.unwrap_err();
+
+            assert_eq!(e.code, ErrorCode::CredentialsRequired);
+        }
+
+        /// A file whose session login is gone after a restart asks for it at
+        /// once on resume, without the outage retries, and keeps its part.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn resume_after_a_restart_asks_for_the_session_login_at_once() {
+            let mut env = env().await;
+            let mut r = paced(8 * MIB);
+            r.auth = Some(Auth::basic(ME_PW));
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", false).await;
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, 256 * 1024).await;
+            env.manager.pause(&d.id).await.unwrap();
+            let mut env = env.reopen().await;
+            env.server.clear_log();
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.finish(&d.id).await;
+
+            assert_eq!(
+                (
+                    done.error.map(|e| e.code),
+                    env.authorizations("/app.bin"),
+                    part_files(&env.out).len()
+                ),
+                (Some(ErrorCode::CredentialsRequired), vec![None], 1)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metadata_of_a_file_behind_a_login_asks_for_one() {
+            let env = env().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+
+            let e = env.manager.fetch_metadata(&url, false).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.origin),
+                (ErrorCode::CredentialsRequired, Some(env.server.base.clone()))
+            );
+        }
+
+        /// yt-dlp never gets a login, so a media file behind one is a plain
+        /// file, even though yt-dlp is installed.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metadata_of_media_behind_a_login_describes_a_file() {
+            let env = env().await;
+            let mut r = locked(MIB);
+            r.content_type = "video/mp4".into();
+            let url = env.server.file("/clip.mp4", r);
+            env.save_login("me", "pw", false).await;
+
+            let info = env.manager.fetch_metadata(&url, false).await.unwrap();
+
+            assert_eq!(info.kind, MediaKind::File);
+        }
+
+        /// A page or a stream behind a login would need yt-dlp, which never
+        /// gets the login.
+        #[rstest::rstest]
+        #[case::page("text/html", FormatChoice::Best)]
+        #[case::audio_only("video/mp4", FormatChoice::AudioOnly { format: AudioFormat::Mp3 })]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn page_behind_a_login_is_not_for_yt_dlp(
+            #[case] content_type: &str,
+            #[case] format: FormatChoice,
+        ) {
+            let mut env = env().await;
+            let mut r = locked(MIB);
+            r.content_type = content_type.into();
+            let url = env.server.file("/watch", r);
+            env.save_login("me", "pw", false).await;
+            let options = DownloadOptions {
+                format: Some(format),
+                ..DownloadOptions::default()
+            };
+
+            let e = env.result_of(&url, options).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.message.contains("login")),
+                (ErrorCode::UnsupportedUrl, true)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn metadata_of_a_page_behind_a_login_is_not_for_yt_dlp() {
+            let env = env().await;
+            let mut r = locked(MIB);
+            r.content_type = "text/html".into();
+            let url = env.server.file("/watch", r);
+            env.save_login("me", "pw", false).await;
+
+            let e = env.manager.fetch_metadata(&url, false).await.unwrap_err();
+
+            assert_eq!(
+                (e.code, e.message.contains("login")),
+                (ErrorCode::UnsupportedUrl, true)
+            );
+        }
+
+        /// A login that gets in to a link that then fails says how it failed.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn failing_link_behind_a_login_keeps_its_status() {
+            let env = env().await;
+            let mut r = locked(MIB);
+            // Checked after the login: logged in, the link answers 404.
+            r.require_query = Some("signed".into());
+            r.expired_status = 404;
+            let url = env.server.file("/app.bin", r);
+            env.save_login("me", "pw", false).await;
+
+            let e = env.manager.fetch_metadata(&url, false).await.unwrap_err();
+
+            assert_eq!(e.code, ErrorCode::Unavailable);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_behind_a_login_without_yt_dlp_asks_for_one() {
+            let env = env_with(|s| Settings {
+                yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+                ..s
+            })
+            .await;
+            let url = env.server.file("/app.bin", locked(MIB));
+
+            let e = env
+                .manager
+                .start_download(&url, DownloadOptions::default())
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                (e.code, e.origin),
+                (ErrorCode::CredentialsRequired, Some(env.server.base.clone()))
+            );
+        }
+
+        /// Downloads that no site asks a login for never read the store.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn ordinary_downloads_never_read_the_logins() {
+            let (mut env, counting) = counted().await;
+            let file = env.server.file("/app.bin", Resource::new(MIB));
+            let page = env.url("ok");
+
+            env.result_of(&file, DownloadOptions::default()).await.unwrap();
+            env.result_of(&page, DownloadOptions::default()).await.unwrap();
+            env.manager.fetch_metadata(&file, false).await.unwrap();
+
+            assert_eq!(counting.builds.load(Ordering::SeqCst), 0);
+        }
+
+        /// The counter above sees a lookup: a site that asks is looked up.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn site_asking_for_a_login_reads_the_logins() {
+            let (mut env, counting) = counted().await;
+            let url = env.server.file("/app.bin", locked(MIB));
+
+            let _ = env.result_of(&url, DownloadOptions::default()).await;
+
+            assert_eq!(counting.builds.load(Ordering::SeqCst), 1);
+        }
+
+        #[rstest::rstest]
+        #[case::not_a_link("files.test", ErrorCode::InvalidUrl)]
+        #[case::ftp("ftp://files.test", ErrorCode::InvalidUrl)]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn login_for_something_that_is_no_site_is_refused(
+            #[case] origin: &str,
+            #[case] expected: ErrorCode,
+        ) {
+            let env = env().await;
+
+            let saved = env.manager.save_credentials(origin, "me", "pw", false).await;
+            let removed = env.manager.remove_credentials(origin).await;
+
+            assert_eq!((code(saved), code(removed)), (expected, expected));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn logins_after_shutdown_are_refused() {
+            let env = env().await;
+            env.manager.shutdown().await;
+
+            let saved = env
+                .manager
+                .save_credentials(&env.server.base, "me", "pw", false)
+                .await;
+            let removed = env.manager.remove_credentials(&env.server.base).await;
+
+            assert_eq!(
+                (code(saved), code(removed)),
+                (ErrorCode::InvalidState, ErrorCode::InvalidState)
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn user_name_with_a_colon_is_refused() {
+            let env = env().await;
+
+            let saved = env
+                .manager
+                .save_credentials(&env.server.base, "me:you", "pw", false)
+                .await;
+
+            assert_eq!(code(saved), ErrorCode::InvalidSettings);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn pasted_user_name_with_a_colon_is_refused() {
+            let env = env().await;
+            let url = env.server.url("/app.bin").replacen("://", "://me%3Ayou:pw@", 1);
+
+            let started = env.manager.start_download(&url, DownloadOptions::default()).await;
+
+            assert_eq!(code(started), ErrorCode::InvalidSettings);
         }
     }
 }

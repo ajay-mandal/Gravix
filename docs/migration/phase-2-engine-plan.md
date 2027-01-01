@@ -391,7 +391,15 @@ Follow-ups (not in this phase):
 - **yt-dlp for file links.** Done: `start_download` accepts a plain file link when yt-dlp or
   ffmpeg is missing (it probes only then); a page link is still refused with `tool_missing`.
 - **Not yet migrated from the MVP list.**
-  - Basic/Digest auth and Keychain (2.7)
+  - Basic auth and Keychain (2.7): done for servers. A 401 with a `Basic` challenge makes the
+    probe look up the login saved for the final URL's origin (this session's, then the macOS
+    Keychain's, account = origin) and resend once; the login is pinned with the URL for every
+    segment of the run. Nothing reaches the database, events, logs or argv; a link's
+    `user:pass@` becomes a session login. `save_credentials` / `remove_credentials`,
+    `credentials_required` with `CoreError.origin`, CLI `login` / `logout`. yt-dlp never gets a
+    login: a page behind one fails with `unsupported_url`. Follow-ups: Digest auth (2.12), a
+    list of saved logins (6.9), proxy user name and password, and a segment refused mid-run
+    after the re-check still says `login_required`.
   - manual HTTP/SOCKS proxy: done, the `proxy` setting (system, none, or an http, https,
     socks5 or socks5h URL), also passed to yt-dlp as `--proxy`. A URL with a user name or
     password is refused until the Keychain work (2.7), so no secret reaches the database,

@@ -3,7 +3,7 @@
 //! Uses its own data folder (not the desktop app's), so the two never compete
 //! for the same database. Ctrl-C during `get` or `resume` pauses the download.
 
-use std::io::Write as _;
+use std::io::{BufRead, Write as _};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -74,6 +74,19 @@ enum Command {
     List,
     /// Show where yt-dlp, ffmpeg and deno were found.
     Tools,
+    /// Save a site's user name and password in the Keychain, for sites that
+    /// ask for a Basic login. The password is the first line of standard
+    /// input (`printf %s "$PW" | gravix login …`), never an argument.
+    Login {
+        /// Any link to the site.
+        site: String,
+        username: String,
+    },
+    /// Forget a site's user name and password.
+    Logout {
+        /// Any link to the site.
+        site: String,
+    },
 }
 
 #[tokio::main]
@@ -174,8 +187,22 @@ async fn run(manager: &Manager, data_dir: &Path, command: Command, json: bool) -
             }
         }
         Command::List => list(data_dir, json)?,
+        Command::Login { site, username } => {
+            let password = read_password(std::io::stdin().lock())?;
+            manager
+                .save_credentials(&site, &username, &password, true)
+                .await?;
+        }
+        Command::Logout { site } => manager.remove_credentials(&site).await?,
     }
     Ok(())
+}
+
+/// The first line of `input`, without its line ending.
+fn read_password(mut input: impl BufRead) -> Result<String> {
+    let mut line = String::new();
+    input.read_line(&mut line).context("reading the password")?;
+    Ok(line.trim_end_matches(['\n', '\r']).to_owned())
 }
 
 fn list(data_dir: &Path, json: bool) -> Result<()> {
@@ -414,6 +441,18 @@ mod tests {
             parse_format("137+140").unwrap(),
             FormatChoice::FormatId { id: "137+140".into() }
         );
+    }
+
+    #[test]
+    fn password_is_the_first_line_without_its_ending() {
+        let got = read_password("p w\t \r\nnext\n".as_bytes()).unwrap();
+
+        assert_eq!(got, "p w\t ");
+    }
+
+    #[test]
+    fn password_without_a_line_ending_is_whole() {
+        assert_eq!(read_password("pw".as_bytes()).unwrap(), "pw");
     }
 
     #[test]

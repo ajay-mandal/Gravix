@@ -93,6 +93,27 @@ async fn update_settings(manager: State<'_, Manager>, settings: Settings) -> Cmd
     manager.update_settings(settings).await
 }
 
+/// Save a site's user name and password (`origin`: any link to the site);
+/// `remember` keeps it in the Keychain, otherwise it lasts for this session.
+#[tauri::command]
+async fn save_credentials(
+    manager: State<'_, Manager>,
+    origin: String,
+    username: String,
+    password: String,
+    remember: bool,
+) -> CmdResult<()> {
+    manager
+        .save_credentials(&origin, &username, &password, remember)
+        .await
+}
+
+/// Forget a site's user name and password.
+#[tauri::command]
+async fn remove_credentials(manager: State<'_, Manager>, origin: String) -> CmdResult<()> {
+    manager.remove_credentials(&origin).await
+}
+
 /// Where yt-dlp, ffmpeg and Deno were found; `refresh` searches again first.
 #[tauri::command]
 async fn tools_status(manager: State<'_, Manager>, refresh: Option<bool>) -> CmdResult<ToolsStatus> {
@@ -119,6 +140,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         get_download,
         get_settings,
         update_settings,
+        save_credentials,
+        remove_credentials,
         tools_status,
     ])
 }
@@ -232,6 +255,8 @@ mod tests {
         app: tauri::App<MockRuntime>,
         webview: WebviewWindow<MockRuntime>,
         server: server::TestServer,
+        /// Stands in for the Keychain.
+        logins: Arc<keyring_core::CredentialStore>,
     }
 
     fn harness() -> Harness {
@@ -248,7 +273,10 @@ mod tests {
             )
             .unwrap();
         }
-        let manager = tauri::async_runtime::block_on(Manager::open(&data)).unwrap();
+        // Tests never touch the Keychain.
+        let logins: Arc<keyring_core::CredentialStore> = keyring_core::mock::Store::new().unwrap();
+        let manager =
+            tauri::async_runtime::block_on(Manager::open_with(&data, Some(Arc::clone(&logins)))).unwrap();
         let app = with_commands(mock_builder())
             .build(mock_context(noop_assets()))
             .unwrap();
@@ -263,6 +291,7 @@ mod tests {
             app,
             webview,
             server,
+            logins,
         }
     }
 
@@ -444,6 +473,89 @@ mod tests {
         assert_eq!(
             (err["code"].clone(), err["message"].is_string()),
             (json!("invalid_settings"), true)
+        );
+    }
+
+    /// A file that wants the Basic login me:pw.
+    fn locked_file(h: &Harness) -> String {
+        let mut r = server::Resource::new(1024);
+        r.auth = Some(server::Auth::basic("Basic bWU6cHc="));
+        h.server.file("/app.bin", r)
+    }
+
+    fn save_login(h: &Harness) -> Result<Value, Value> {
+        let args = json!({ "origin": h.server.base, "username": "me", "password": "pw", "remember": true });
+        invoke(h, "save_credentials", args)
+    }
+
+    #[test]
+    fn credentials_required_error_names_the_site() {
+        let h = harness();
+        let url = locked_file(&h);
+
+        let err = invoke(&h, "fetch_metadata", json!({ "url": url })).unwrap_err();
+
+        assert_eq!(
+            (err["code"].clone(), err["origin"].clone()),
+            (json!("credentials_required"), json!(h.server.base))
+        );
+    }
+
+    #[test]
+    fn other_errors_have_no_origin() {
+        let h = harness();
+
+        let err = invoke(&h, "fetch_metadata", json!({ "url": "ftp://x" })).unwrap_err();
+
+        assert_eq!(err.get("origin"), None);
+    }
+
+    #[test]
+    fn save_credentials_opens_a_locked_file() {
+        let h = harness();
+        let url = locked_file(&h);
+
+        let saved = save_login(&h);
+
+        assert_eq!(
+            (
+                saved,
+                invoke(&h, "fetch_metadata", json!({ "url": url })).unwrap()["kind"].clone()
+            ),
+            (Ok(Value::Null), json!("file"))
+        );
+    }
+
+    /// `remember: true` reaches the Keychain: another manager on the same
+    /// store finds the login.
+    #[test]
+    fn remembered_credentials_reach_the_keychain() {
+        let h = harness();
+        let url = locked_file(&h);
+        save_login(&h).unwrap();
+
+        let other = tauri::async_runtime::block_on(async {
+            let m = Manager::open_with(&h.dir.path().join("other"), Some(Arc::clone(&h.logins))).await?;
+            m.fetch_metadata(&url, false).await
+        });
+
+        assert_eq!(other.map(|info| info.title), Ok(Some("app.bin".into())));
+    }
+
+    #[test]
+    fn remove_credentials_forgets_the_login() {
+        let h = harness();
+        let url = locked_file(&h);
+        save_login(&h).unwrap();
+
+        let removed = invoke(&h, "remove_credentials", json!({ "origin": h.server.base }));
+
+        assert_eq!(
+            (
+                removed,
+                error_code(invoke(&h, "fetch_metadata", json!({ "url": url })))
+            ),
+            (Ok(Value::Null), json!("credentials_required"))
         );
     }
 

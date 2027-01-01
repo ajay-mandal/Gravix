@@ -25,6 +25,7 @@ struct Env {
     out: PathBuf,
     store: Store,
     client: Client,
+    logins: Arc<Logins>,
     limiter: Arc<Limiter>,
     /// The download's own limit.
     own_limiter: Arc<Limiter>,
@@ -44,6 +45,7 @@ impl Env {
             _dir: dir,
             store,
             client: super::super::client(&crate::model::ProxySetting::System, false).unwrap(),
+            logins: Arc::new(Logins::new(None)),
             limiter: Arc::new(Limiter::new(0)),
             own_limiter: Arc::new(Limiter::new(0)),
             max_segments: AtomicUsize::new(8),
@@ -61,6 +63,7 @@ impl Env {
             overwrite: self.overwrite,
             max_segments: &self.max_segments,
             client: &self.client,
+            logins: &self.logins,
             limiters: [&self.limiter, &self.own_limiter],
             store: &self.store,
         }
@@ -69,7 +72,7 @@ impl Env {
     /// Probe, then run to the end.
     async fn run(&self, url: &str) -> (Outcome<()>, Vec<Event>) {
         let url = Url::parse(url).unwrap();
-        let first = super::super::probe(&self.client, &url).await;
+        let first = super::super::probe(&self.client, &url, &self.logins).await;
         let mut events = Vec::new();
         let mut stop = std::future::pending::<()>();
         let out = run(&self.job(&url), first, &mut stop, &mut |e| events.push(e)).await;
@@ -80,7 +83,7 @@ impl Env {
     /// if the download ends first (the test's file is too fast).
     async fn run_until(&self, url: &str, bytes: u64) {
         let url = Url::parse(url).unwrap();
-        let first = super::super::probe(&self.client, &url).await;
+        let first = super::super::probe(&self.client, &url, &self.logins).await;
         let (tx, mut stop): (_, Stop) = oneshot::channel();
         let mut tx = Some(tx);
         let mut on_event = |e: Event| {
@@ -108,7 +111,7 @@ impl Env {
         to: usize,
     ) -> (Outcome<()>, Vec<u32>) {
         let url = Url::parse(url).unwrap();
-        let first = super::super::probe(&self.client, &url).await;
+        let first = super::super::probe(&self.client, &url, &self.logins).await;
         let (mut changed, mut after) = (false, Vec::new());
         let mut on_event = |e: Event| {
             if let Event::Progress { connections, .. } = &e {
@@ -403,7 +406,7 @@ async fn burst_of_503_is_retried() {
     r.drop_after = Some((64 * KIB as u64, 1));
     let url = env.server.file("/b.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server
         .update("/b.bin", |r| r.fail_first = [503, 503, 503].into_iter().collect());
     let mut stop = std::future::pending::<()>();
@@ -422,7 +425,7 @@ async fn not_found_on_the_only_connection_fails_as_unavailable() {
     r.drop_after = Some((64 * KIB as u64, 1));
     let url = env.server.file("/g.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.route("/g.bin", Route::Status(404));
     let mut stop = std::future::pending::<()>();
 
@@ -443,7 +446,7 @@ async fn failed_download_keeps_the_part_file_and_journal() {
     r.drop_after = Some((64 * KIB as u64, 1));
     let url = env.server.file("/g.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.route("/g.bin", Route::Status(403));
     let mut stop = std::future::pending::<()>();
 
@@ -569,7 +572,7 @@ async fn file_changing_mid_download_starts_over_once() {
     let env = Env::new().await;
     let url = env.server.file("/m.bin", slow(4 * MIB));
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     let new_body: Vec<u8> = body(4 * MIB).into_iter().map(|b| b ^ 0x55).collect();
     env.server.update("/m.bin", |r| {
         r.body = Arc::new(new_body.clone());
@@ -641,7 +644,7 @@ async fn users_stem_keeps_the_resolved_extension() {
     let env = Env::new().await;
     let url_s = env.server.file("/a.zip", Resource::new(1000));
     let url = Url::parse(&url_s).unwrap();
-    let first = super::super::probe(&env.client, &url).await;
+    let first = super::super::probe(&env.client, &url, &env.logins).await;
     let mut job = env.job(&url);
     job.stem = Some("mine");
     let mut stop = std::future::pending::<()>();
@@ -728,7 +731,7 @@ async fn expired_signed_url_is_resolved_again(#[case] status: u16) {
     env.server
         .route("/sign", Route::Redirect(vec!["/f.bin?sig=1".into()]));
     let url = Url::parse(&env.server.url("/sign")).unwrap();
-    let first = super::super::probe(&env.client, &url).await;
+    let first = super::super::probe(&env.client, &url, &env.logins).await;
     // The signature expires: the old link now gets 403, the redirector hands out a new one.
     env.server
         .update("/f.bin", |r| r.require_query = Some("sig=2".into()));
@@ -747,7 +750,7 @@ async fn server_that_stops_honouring_ranges_completes_on_the_first_connection() 
     let env = Env::new().await;
     let url = env.server.file("/r.bin", slow(ODD));
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.update("/r.bin", |r| r.ranges = false);
     let mut stop = std::future::pending::<()>();
 
@@ -762,7 +765,7 @@ async fn shrunken_file_mid_download_starts_over() {
     let env = Env::new().await;
     let url = env.server.file("/s.bin", slow(2 * MIB));
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     // Range requests past the new end get 416.
     env.server.update("/s.bin", |r| r.body = Arc::new(body(64 * KIB)));
     let mut stop = std::future::pending::<()>();
@@ -781,7 +784,7 @@ async fn permanent_503_fails_as_a_network_error() {
     r.drop_after = Some((64 * KIB as u64, 1));
     let url = env.server.file("/u.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.route("/u.bin", Route::Status(503));
     let mut stop = std::future::pending::<()>();
 
@@ -1007,8 +1010,9 @@ fn shared_state(env: &Env, url: Url, table: SegmentTable, len: u64) -> (Shared, 
         table: Mutex::new(table),
         file: Arc::new(file),
         client: env.client.clone(),
+        logins: Arc::clone(&env.logins),
         original: url.clone(),
-        url: Mutex::new(url),
+        pinned: Mutex::new((url, None)),
         total: Some(len),
         etag: Some("\"v1\"".into()),
         last_modified: None,
@@ -1162,7 +1166,7 @@ async fn page_after_a_mid_download_mismatch_keeps_the_progress() {
     r.drop_after = Some((512 * KIB as u64, 1));
     let url = env.server.file("/p.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     let to_page = async {
         // After every segment has connected, before the first periodic save.
         tokio::time::sleep(Duration::from_millis(300)).await;
@@ -1199,7 +1203,7 @@ async fn run_through_outage(
     r.drop_after = Some((u64::try_from(chunks).unwrap() * 16 * KIB as u64, 1));
     let url = env.server.file(path, r.clone());
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server.route(path, Route::HangUp);
     r.drop_after = None;
     r.delay = Duration::ZERO;
@@ -1258,7 +1262,7 @@ async fn resume_into_outage(
     env.server.route(path, Route::HangUp);
     env.server.clear_log();
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     let restore = async {
         if let Some(d) = back_at {
             tokio::time::sleep(d).await;
@@ -1356,7 +1360,7 @@ async fn unknown_length_retry_that_ends_sooner_leaves_no_stale_tail(#[case] retr
     r.drop_after = Some((512 * KIB as u64, 1));
     let url = env.server.file("/t.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     env.server
         .update("/t.bin", |r| r.body = Arc::new(body(retry_len)));
     let mut stop = std::future::pending::<()>();
@@ -1382,7 +1386,7 @@ async fn range_of_a_changed_file_is_never_mixed_in(#[case] etag: bool) {
     }
     let url = env.server.file("/v.bin", r);
     let probe_url = Url::parse(&url).unwrap();
-    let first = super::super::probe(&env.client, &probe_url).await;
+    let first = super::super::probe(&env.client, &probe_url, &env.logins).await;
     let new_body: Vec<u8> = body(2 * MIB).into_iter().map(|b| b ^ 0x5A).collect();
     env.server.update("/v.bin", |r| {
         r.body = Arc::new(new_body.clone());
@@ -1486,6 +1490,7 @@ fn same_file_when(
         last_modified: p_lm.map(String::from),
         content_type: None,
         disposition: None,
+        login: None,
     };
     assert_eq!(same_file(total, etag, lm, &p), expected);
 }
@@ -1632,7 +1637,7 @@ async fn link_resolved_again_to_a_changed_file_is_not_used() {
     env.server
         .route("/sign", Route::Redirect(vec!["/f.bin?sig=1".into()]));
     let url = Url::parse(&env.server.url("/sign")).unwrap();
-    let first = super::super::probe(&env.client, &url).await;
+    let first = super::super::probe(&env.client, &url, &env.logins).await;
     // The new link serves another version of the file.
     env.server.update("/f.bin", |r| {
         r.require_query = Some("sig=2".into());
