@@ -26,4 +26,9 @@ speedLimit?: number,
  * Accept any TLS certificate for this download (self-signed, expired,
  * another site's), as after a `certificate` error. Kept with the download.
  */
-ignoreCertificateErrors?: boolean, };
+ignoreCertificateErrors?: boolean, 
+/**
+ * "Download later": add it to the download queue, paused, instead of
+ * starting it. It runs when the queue is started, or when resumed.
+ */
+later?: boolean, };

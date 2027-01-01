@@ -18,4 +18,8 @@ id: string, } | { "type": "progress",
 /**
  * One entry per download that changed since the last batch.
  */
-updates: Array<ProgressUpdate>, };
+updates: Array<ProgressUpdate>, } | { "type": "queueChanged", 
+/**
+ * Whether it now runs its members.
+ */
+running: boolean, };

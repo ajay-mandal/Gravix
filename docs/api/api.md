@@ -25,7 +25,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 | Command | Arguments | Resolves to | Notable errors |
 |---|---|---|---|
 | `fetch_metadata` | `url: string`, `ignoreCertificateErrors?: boolean` | `MediaInfo` | `invalid_url`, `unsupported_url`, `unavailable`, `login_required`, `credentials_required`, `proxy_login_required`, `network`, `certificate`, `timeout`, `tool_missing` |
-| `start_download` | `url: string`, `options?: DownloadOptions` | `Download` (state `queued`) | `invalid_url`, `tool_missing`, `credentials_required` (only without yt-dlp), `invalid_settings` |
+| `start_download` | `url: string`, `options?: DownloadOptions` | `Download` (state `queued`, or `paused` with `later`) | `invalid_url`, `tool_missing`, `credentials_required` (only without yt-dlp), `invalid_settings` |
 | `pause_download` | `id: string` | `Download` | `not_found`, `invalid_state` |
 | `resume_download` | `id: string` | `Download` (state `queued`) | `not_found`, `invalid_state` |
 | `cancel_download` | `id: string` | `Download` (state `canceled`) | `not_found`, `invalid_state` |
@@ -40,6 +40,9 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 | `remove_credentials` | `origin: string` | `null` | `invalid_url`, `storage` |
 | `save_proxy_credentials` | `username: string`, `password: string`, `remember: boolean` | `null` | `invalid_settings`, `storage` |
 | `remove_proxy_credentials` | none | `null` | `invalid_settings`, `storage` |
+| `start_queue` | none | `null` | `invalid_state` (after shutdown) |
+| `stop_queue` | none | `null` | `invalid_state` (after shutdown), `storage` |
+| `queue_running` | none | `boolean` | none |
 | `tools_status` | `refresh?: boolean` | `ToolsStatus` | none |
 
 ### Notes per command
@@ -65,6 +68,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
   - A user name and password in the link (`https://me:pw@host/f`, percent-encoded as usual) become the site's login for this session (as `save_credentials` with `remember: false`) and are removed from `Download.url`.
   - `ignoreCertificateErrors`: accept any TLS certificate for this download: self-signed, expired, or issued for another site. For the file engine and yt-dlp (`--no-check-certificates`) alike, redirect targets and an `https://` proxy included. Offer it, with a warning, after a `certificate` error; the connection is no longer protected against impersonation. Stored as `Download.ignoreCertificateErrors`, so resumes and restarts keep it. A download started without it can't gain it: start the link again with it.
   - `Download.category` (`documents`, `compressed`, `music`, `programs`, `videos`, `other`) comes from the file's extension, whatever `sortByCategory` says, for grouping the list. It is `null` until the file name is known. An `audioOnly` download is `music` whatever its extension.
+  - `later: true` ("Download later"): the download is added to the download queue instead of started. It comes back `paused`, with `Download.queue` set to `"default"` (`null` otherwise), and runs when the queue is started or when it is resumed.
   - A plain file link starts even when yt-dlp or ffmpeg is missing (the engine needs neither); a page link then fails with `tool_missing`.
 
   The first start requests the URL to decide who downloads it, and records the decision in `Download.kind`:
@@ -76,6 +80,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 - **`remove_download`** with `deleteFile: true` also deletes the finished file (completed downloads only). Partial data (yt-dlp's work folder, a file's `<name>.part`) is always deleted.
 - **Files in progress** sit in the output folder as `<name>.part`, preallocated to the full size, and are renamed when complete. A file is resumed only when the server still serves the same file: same size, and same ETag (or Last-Modified). If it changed, the download starts over. If the link now answers with a web page or an error, the download fails with the part file kept, so a later resume can still continue.
 - **`set_speed_limit`** works in any state. A running file download follows at once (and a `download-updated` event carries the new value); otherwise it applies from the next start. yt-dlp downloads are not limited.
+- **`start_queue`, `stop_queue`, `queue_running`**: the download queue (XDM's default queue). A started queue runs its members (`Download.queue` is `"default"`) that are `paused` or `failed`, one at a time and oldest first, whatever `maxConcurrent` allows; other downloads keep their own slots. A member runs once per start: one that fails, or that the user pauses, isn't started again until the queue is. Members added while it runs join it. Resuming a member by hand runs it at once, and the queue waits for it. `stop_queue` pauses the members that are queued or running. The queue is stopped at each launch, and its members keep their place. Starting a started queue, or stopping a stopped one, changes nothing and sends no event.
 - **`tools_status`**: `ready: false` means yt-dlp is missing and nothing can download. A missing `ffmpeg` blocks formats that merge or convert; a missing `deno` weakens YouTube support.
 
 ## Events
@@ -85,6 +90,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 | `gravix://download-updated` | `Download` | added, state changed, metadata resolved, completed, failed |
 | `gravix://download-removed` | `{ id: string }` | removed |
 | `gravix://progress` | `ProgressUpdate[]` | at most every 250 ms, with one entry per download that changed |
+| `gravix://queue-changed` | `{ running: boolean }` | the download queue was started or stopped |
 
 ```ts
 await listen<Download>("gravix://download-updated", (e) => upsert(e.payload));
@@ -98,7 +104,7 @@ Delivery guarantees:
 - **Falling behind resyncs.** If the backend's event buffer overflows, it re-sends `download-updated` for every download.
 
 **Page load, without losing events:**
-1. Await the three `listen` calls first, and only then call `list_downloads`. Anything emitted between the two would otherwise be lost.
+1. Await the `listen` calls first, and only then call `list_downloads` (and `queue_running`). Anything emitted between the two would otherwise be lost.
 2. Keep the newer copy of each download. Every `Download` carries `updatedAt` (ms), so ignore one older than the copy you hold. This covers the list racing the events.
 3. The same applies to the `Download` returned by `start_download` and the other commands: its `starting` event can arrive before the command resolves.
 

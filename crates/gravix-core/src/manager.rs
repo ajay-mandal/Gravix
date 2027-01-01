@@ -6,7 +6,7 @@
 //! of the download's final state. `pause`, `cancel` and `remove` signal the job
 //! and wait for it to finish, so a command and a dying process never race.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -25,8 +25,9 @@ use crate::http::engine::{self, FileJob};
 use crate::http::{self, Limiter, Probe, Target};
 use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
-    Category, CategoryFolders, CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo,
-    FormatChoice, MediaInfo, MediaKind, ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolsStatus,
+    Category, CategoryFolders, CoreEvent, DEFAULT_QUEUE, Download, DownloadKind, DownloadOptions,
+    DownloadState, FileInfo, FormatChoice, MediaInfo, MediaKind, ProgressUpdate, ProxySetting,
+    SegmentProgress, Settings, ToolsStatus,
 };
 use crate::process;
 use crate::progress::ProgressTracker;
@@ -92,6 +93,8 @@ struct Inner {
     /// download is written, so a job never saves a stale limit.
     limits: StdMutex<HashMap<String, Arc<Limiter>>>,
     registry: Mutex<Registry>,
+    /// The download queue's run; not saved, so it is stopped at each launch (as XDM's).
+    queue_run: StdMutex<QueueRun>,
     events: broadcast::Sender<CoreEvent>,
     /// Latest progress per download since the last batch.
     pending: StdMutex<BTreeMap<String, ProgressUpdate>>,
@@ -112,6 +115,16 @@ impl Drop for Inner {
 struct Registry {
     queue: VecDeque<String>,
     jobs: HashMap<String, Job>,
+}
+
+/// A started download queue starts its paused and failed members, oldest
+/// first, one at a time. Each member is started once per run, so one that
+/// fails or that the user pauses is not started again until the queue is.
+#[derive(Default)]
+struct QueueRun {
+    running: bool,
+    /// Members this run has started.
+    started: HashSet<String>,
 }
 
 struct Job {
@@ -216,6 +229,7 @@ impl Manager {
             max_segments,
             limits: StdMutex::new(HashMap::new()),
             registry: Mutex::new(Registry::default()),
+            queue_run: StdMutex::new(QueueRun::default()),
             events,
             pending: StdMutex::new(BTreeMap::new()),
             kick: Arc::clone(&kick),
@@ -303,6 +317,7 @@ impl Manager {
         let settings = inner.settings.read().await.clone();
         let format = options.format.unwrap_or(settings.default_format);
         let ignore_certificate_errors = options.ignore_certificate_errors.unwrap_or(false);
+        let later = options.later.unwrap_or(false);
         let tools = check_tools(&*inner.tools.read().await, &format);
         if let Err(e) = tools {
             // A plain file goes to the engine, which needs neither tool.
@@ -341,8 +356,13 @@ impl Manager {
             ignore_certificate_errors,
             category: None,
             folder_pending,
+            queue: later.then(|| DEFAULT_QUEUE.to_owned()),
             file_path: None,
-            state: DownloadState::Queued,
+            state: if later {
+                DownloadState::Paused
+            } else {
+                DownloadState::Queued
+            },
             error: None,
             downloaded_bytes: 0,
             total_bytes: None,
@@ -355,7 +375,9 @@ impl Manager {
         inner.ensure_open()?;
         inner.store.save(&download)?;
         inner.emit_updated(&download);
-        reg.queue.push_back(download.id.clone());
+        if !later {
+            reg.queue.push_back(download.id.clone());
+        }
         drop(reg);
         inner.kick.notify_one();
         Ok(download)
@@ -375,6 +397,9 @@ impl Manager {
         ensure(d.state, Action::Pause)?;
         reg.queue.retain(|q| q != id);
         inner.set_state(&mut d, DownloadState::Paused);
+        drop(reg);
+        // A queued member of the download queue ends no job: let it move on.
+        inner.kick.notify_one();
         Ok(d)
     }
 
@@ -403,6 +428,8 @@ impl Manager {
         d.downloaded_bytes = 0;
         d.error = None;
         inner.set_state(&mut d, DownloadState::Canceled);
+        drop(reg);
+        inner.kick.notify_one();
         Ok(d)
     }
 
@@ -426,6 +453,7 @@ impl Manager {
         reg.queue.retain(|q| q != id);
         inner.store.delete(id)?;
         drop(reg);
+        inner.kick.notify_one();
         inner.remove_work_dir(id).await;
         let _ = inner
             .events
@@ -676,12 +704,64 @@ impl Manager {
             d.file_path = None;
             d.completed_at = None;
         }
-        d.error = None;
-        inner.set_state(&mut d, DownloadState::Queued);
-        reg.queue.push_back(d.id.clone());
+        inner.enqueue(&mut reg, &mut d);
         drop(reg);
         inner.kick.notify_one();
         Ok(d)
+    }
+
+    /// Start the download queue: its paused and failed members run one at a
+    /// time, oldest first, each once per start; members added while it runs
+    /// join. Starting a running queue changes nothing.
+    ///
+    /// # Errors
+    /// `InvalidState` after shutdown.
+    pub async fn start_queue(&self) -> Result<()> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        {
+            let mut run = inner.queue_run();
+            if run.running {
+                return Ok(());
+            }
+            *run = QueueRun {
+                running: true,
+                started: HashSet::new(),
+            };
+        }
+        inner.emit_queue(true);
+        inner.kick.notify_one();
+        Ok(())
+    }
+
+    /// Stop the download queue and pause its queued and running members.
+    ///
+    /// # Errors
+    /// `InvalidState` after shutdown; `Storage`.
+    pub async fn stop_queue(&self) -> Result<()> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let was_running = std::mem::take(&mut inner.queue_run().running);
+        for d in inner.store.list()? {
+            let busy = d.state == DownloadState::Queued || d.state.is_active();
+            if busy && d.queue.as_deref() == Some(DEFAULT_QUEUE) {
+                // It may have finished or gone since the list was read.
+                if let Err(e) = self.pause(&d.id).await
+                    && !matches!(e.code, ErrorCode::InvalidState | ErrorCode::NotFound)
+                {
+                    return Err(e);
+                }
+            }
+        }
+        if was_running {
+            inner.emit_queue(false);
+        }
+        Ok(())
+    }
+
+    /// Whether the download queue is started.
+    pub fn queue_running(&self) -> bool {
+        self.inner.queue_run().running
     }
 }
 
@@ -722,6 +802,59 @@ impl Inner {
 
     fn get(&self, id: &str) -> Result<Download> {
         self.store.get(id)?.ok_or_else(|| CoreError::not_found(id))
+    }
+
+    /// Mark a download queued, to start when a slot is free.
+    fn enqueue(&self, reg: &mut Registry, d: &mut Download) {
+        d.error = None;
+        self.set_state(d, DownloadState::Queued);
+        reg.queue.push_back(d.id.clone());
+    }
+
+    fn queue_run(&self) -> std::sync::MutexGuard<'_, QueueRun> {
+        self.queue_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn emit_queue(&self, running: bool) {
+        let _ = self.events.send(CoreEvent::QueueChanged { running });
+    }
+
+    /// When the download queue runs and none of its members is queued or
+    /// running, queue its oldest paused or failed member not yet started in
+    /// this run.
+    fn advance_queue(&self, reg: &mut Registry) {
+        let mut run = self.queue_run();
+        if !run.running {
+            return;
+        }
+        let all = match self.store.list() {
+            Ok(all) => all,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the download queue");
+                return;
+            }
+        };
+        let mut members: Vec<Download> = all
+            .into_iter()
+            .filter(|d| d.queue.as_deref() == Some(DEFAULT_QUEUE))
+            .collect();
+        if members
+            .iter()
+            .any(|d| d.state == DownloadState::Queued || d.state.is_active())
+        {
+            return;
+        }
+        // The list is newest first.
+        let next = members.iter().rposition(|d| {
+            matches!(d.state, DownloadState::Paused | DownloadState::Failed) && !run.started.contains(&d.id)
+        });
+        if let Some(i) = next {
+            let mut d = members.swap_remove(i);
+            run.started.insert(d.id.clone());
+            self.enqueue(reg, &mut d);
+        }
     }
 
     fn work_dir(&self, id: &str) -> PathBuf {
@@ -867,6 +1000,7 @@ impl Inner {
         }
         let max = self.settings.read().await.max_concurrent.clamp(1, 10) as usize;
         let mut reg = self.registry.lock().await;
+        self.advance_queue(&mut reg);
         while reg.jobs.len() < max && !self.closed.load(Ordering::SeqCst) {
             let Some(id) = reg.queue.pop_front() else { break };
             let (stop_tx, stop_rx) = oneshot::channel();

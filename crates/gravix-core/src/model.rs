@@ -204,7 +204,14 @@ pub struct DownloadOptions {
     /// another site's), as after a `certificate` error. Kept with the download.
     #[ts(optional)]
     pub ignore_certificate_errors: Option<bool>,
+    /// "Download later": add it to the download queue, paused, instead of
+    /// starting it. It runs when the queue is started, or when resumed.
+    #[ts(optional)]
+    pub later: Option<bool>,
 }
+
+/// The one download queue ("Download later"), as `Download::queue` names it.
+pub const DEFAULT_QUEUE: &str = "default";
 
 /// One download, as stored and as shown in the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -251,6 +258,10 @@ pub struct Download {
     /// until then), then this turns false.
     #[serde(default)]
     pub folder_pending: bool,
+    /// The queue it was added to (`"default"`, the only one), or `null`. A
+    /// started queue runs its paused and failed members one at a time.
+    #[serde(default)]
+    pub queue: Option<String>,
     /// Final file, set when completed.
     pub file_path: Option<String>,
     /// Lifecycle state.
@@ -293,6 +304,7 @@ impl Download {
             ignore_certificate_errors: false,
             category: None,
             folder_pending: false,
+            queue: None,
             file_path: None,
             state,
             error: None,
@@ -370,6 +382,11 @@ pub enum CoreEvent {
     Progress {
         /// One entry per download that changed since the last batch.
         updates: Vec<ProgressUpdate>,
+    },
+    /// The download queue was started or stopped.
+    QueueChanged {
+        /// Whether it now runs its members.
+        running: bool,
     },
 }
 

@@ -269,12 +269,14 @@ mod tests {
     }
 
     /// Rows saved before a field existed still load, with its default (no
-    /// limit, certificates checked, no category, the stored folder kept).
+    /// limit, certificates checked, no category, the stored folder kept, in no
+    /// queue).
     #[rstest]
     #[case("speedLimit")]
     #[case("ignoreCertificateErrors")]
     #[case("category")]
     #[case("folderPending")]
+    #[case("queue")]
     fn download_saved_without_a_later_field_loads_with_its_default(#[case] field: &str) {
         let (_dir, s) = store();
         let d = download("a", 1, DownloadState::Paused);

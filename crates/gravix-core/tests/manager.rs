@@ -608,6 +608,328 @@ mod control {
     }
 }
 
+/// The download queue ("Download later").
+mod queue {
+    use gravix_core::DEFAULT_QUEUE;
+
+    use super::*;
+
+    impl Env {
+        /// A download added to the queue instead of started.
+        async fn later(&self, scenario: &str) -> Download {
+            let options = DownloadOptions {
+                later: Some(true),
+                ..DownloadOptions::default()
+            };
+            self.manager
+                .start_download(&self.url(scenario), options)
+                .await
+                .unwrap()
+        }
+
+        fn state_of(&self, d: &Download) -> DownloadState {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.manager.get(&d.id))
+            })
+            .unwrap()
+            .state
+        }
+
+        /// The queue-changed events seen so far.
+        fn queue_events(&mut self) -> Vec<bool> {
+            let mut seen = Vec::new();
+            while let Ok(event) = self.events.try_recv() {
+                if let CoreEvent::QueueChanged { running } = event {
+                    seen.push(running);
+                }
+            }
+            seen
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn later_download_is_held_in_the_queue() {
+        let env = env().await;
+
+        let d = env.later("ok").await;
+
+        assert_eq!(
+            (d.state, d.queue.as_deref()),
+            (DownloadState::Paused, Some(DEFAULT_QUEUE))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn download_started_now_is_in_no_queue() {
+        let env = env().await;
+
+        let d = env.start("ok").await;
+
+        assert_eq!((d.state, d.queue), (DownloadState::Queued, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_download_waits_while_others_run() {
+        let mut env = env().await;
+        let held = env.later("ok").await;
+        let now = env.start("ok").await;
+
+        env.wait_for(&now.id, DownloadState::Completed).await;
+
+        assert_eq!(env.state_of(&held), DownloadState::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn started_queue_runs_its_members_oldest_first() {
+        let mut env = env().await;
+        let first = env.later("hang").await;
+        let second = env.later("ok").await;
+
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&first.id, DownloadState::Downloading).await;
+
+        assert_eq!(env.state_of(&second), DownloadState::Paused);
+    }
+
+    /// One member at a time, whatever `maxConcurrent` allows (3 here): the
+    /// next starts once the current one is paused, and the paused one isn't
+    /// started again in this run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_moves_on_when_its_member_is_paused() {
+        let mut env = env().await;
+        let first = env.later("hang").await;
+        let second = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&first.id, DownloadState::Downloading).await;
+
+        env.manager.pause(&first.id).await.unwrap();
+        env.wait_for(&second.id, DownloadState::Completed).await;
+
+        assert_eq!(env.state_of(&first), DownloadState::Paused);
+    }
+
+    /// A failed member is skipped for the rest of the run: a member added
+    /// later runs before it, though it is older.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_member_is_not_started_again_in_the_run() {
+        let mut env = env().await;
+        let failing = env.later("private").await;
+        let next = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&failing.id, DownloadState::Failed).await;
+        env.wait_for(&next.id, DownloadState::Completed).await;
+
+        let added = env.later("ok").await;
+        env.wait_for(&added.id, DownloadState::Completed).await;
+
+        assert_eq!(env.state_of(&failing), DownloadState::Failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_retries_a_member_that_failed_before_it_started() {
+        let mut env = env().await;
+        let member = env.later("private").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Failed).await;
+        env.manager.stop_queue().await.unwrap();
+
+        env.manager.start_queue().await.unwrap();
+
+        env.wait_for(&member.id, DownloadState::Starting).await;
+    }
+
+    /// With the only slot taken, the member waits as `queued`; stopping it
+    /// ends no job, and the queue still moves on to the next member.
+    #[rstest::rstest]
+    #[case::paused("pause")]
+    #[case::canceled("cancel")]
+    #[case::removed("remove")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_moves_on_from_a_waiting_member(#[case] action: &str) {
+        let mut env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        let busy = env.start("hang").await;
+        env.wait_for(&busy.id, DownloadState::Downloading).await;
+        let first = env.later("ok").await;
+        let second = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&first.id, DownloadState::Queued).await;
+
+        match action {
+            "pause" => env.manager.pause(&first.id).await.map(|_| ()),
+            "cancel" => env.manager.cancel(&first.id).await.map(|_| ()),
+            _ => env.manager.remove(&first.id, false).await,
+        }
+        .unwrap();
+
+        env.wait_for(&second.id, DownloadState::Queued).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopped_queue_pauses_its_running_member() {
+        let mut env = env().await;
+        let member = env.later("hang").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!(env.state_of(&member), DownloadState::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopped_queue_leaves_other_downloads_running() {
+        let mut env = env().await;
+        let member = env.later("hang").await;
+        let other = env.start("hang").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+        env.wait_for(&other.id, DownloadState::Downloading).await;
+
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!(env.state_of(&other), DownloadState::Downloading);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopped_queue_pauses_a_waiting_member() {
+        let mut env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        let busy = env.start("hang").await;
+        env.wait_for(&busy.id, DownloadState::Downloading).await;
+        let member = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Queued).await;
+
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!(env.state_of(&member), DownloadState::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopped_queue_starts_nothing_more() {
+        let mut env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        let busy = env.start("hang").await;
+        env.wait_for(&busy.id, DownloadState::Downloading).await;
+        let member = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.manager.stop_queue().await.unwrap();
+
+        env.manager.pause(&busy.id).await.unwrap();
+        let after = env.start("ok").await;
+        env.wait_for(&after.id, DownloadState::Completed).await;
+
+        assert_eq!(env.state_of(&member), DownloadState::Paused);
+    }
+
+    /// Starting it again starts a new run: its paused member runs again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_queue_resumes_its_paused_member() {
+        let mut env = env().await;
+        let member = env.later("hang").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+        env.manager.stop_queue().await.unwrap();
+
+        env.manager.start_queue().await.unwrap();
+
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_running_follows_start_and_stop() {
+        let env = env().await;
+        env.manager.start_queue().await.unwrap();
+        let started = env.manager.queue_running();
+
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!((started, env.manager.queue_running()), (true, false));
+    }
+
+    /// One event per change: starting a started queue or stopping a stopped
+    /// one sends none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_changes_are_announced_once() {
+        let mut env = env().await;
+
+        env.manager.stop_queue().await.unwrap();
+        env.manager.start_queue().await.unwrap();
+        env.manager.start_queue().await.unwrap();
+        env.manager.stop_queue().await.unwrap();
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!(env.queue_events(), [true, false]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_download_runs_when_resumed() {
+        let mut env = env().await;
+        let held = env.later("ok").await;
+
+        env.manager.resume(&held.id).await.unwrap();
+
+        env.wait_for(&held.id, DownloadState::Completed).await;
+    }
+
+    /// A held download stays in the queue, and the queue is stopped, after
+    /// a restart (as in XDM, whose running flag isn't saved).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_download_is_still_held_after_a_restart() {
+        let env = env().await;
+        let held = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.manager.stop_queue().await.unwrap();
+
+        let env = env.reopen().await;
+        let after = env.manager.get(&held.id).await.unwrap();
+
+        assert_eq!(
+            (after.state, after.queue.as_deref(), env.manager.queue_running()),
+            (DownloadState::Paused, Some(DEFAULT_QUEUE), false)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_queue_is_stopped_after_a_restart() {
+        let mut env = env().await;
+        let member = env.later("hang").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+
+        let env = env.reopen().await;
+
+        assert_eq!(
+            (env.state_of(&member), env.manager.queue_running()),
+            (DownloadState::Paused, false)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_is_refused_after_shutdown() {
+        let env = env().await;
+        env.manager.shutdown().await;
+
+        assert_eq!(
+            (
+                code(env.manager.start_queue().await),
+                code(env.manager.stop_queue().await)
+            ),
+            (ErrorCode::InvalidState, ErrorCode::InvalidState)
+        );
+    }
+}
+
 mod data_folder {
     use super::*;
 
@@ -746,7 +1068,7 @@ mod files {
     impl Env {
         /// Shut the manager down and open the same data folder again. The
         /// background tasks may hold the folder for up to one more tick.
-        async fn reopen(self) -> Env {
+        pub(super) async fn reopen(self) -> Env {
             let Env {
                 _dir,
                 data,

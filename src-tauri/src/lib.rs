@@ -134,6 +134,24 @@ async fn remove_proxy_credentials(manager: State<'_, Manager>) -> CmdResult<()> 
     manager.remove_proxy_credentials().await
 }
 
+/// Start the download queue: its paused and failed members run one at a time.
+#[tauri::command]
+async fn start_queue(manager: State<'_, Manager>) -> CmdResult<()> {
+    manager.start_queue().await
+}
+
+/// Stop the download queue and pause its queued and running members.
+#[tauri::command]
+async fn stop_queue(manager: State<'_, Manager>) -> CmdResult<()> {
+    manager.stop_queue().await
+}
+
+/// Whether the download queue is started.
+#[tauri::command]
+async fn queue_running(manager: State<'_, Manager>) -> CmdResult<bool> {
+    Ok(manager.queue_running())
+}
+
 /// Where yt-dlp, ffmpeg and Deno were found; `refresh` searches again first.
 #[tauri::command]
 async fn tools_status(manager: State<'_, Manager>, refresh: Option<bool>) -> CmdResult<ToolsStatus> {
@@ -164,6 +182,9 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         remove_credentials,
         save_proxy_credentials,
         remove_proxy_credentials,
+        start_queue,
+        stop_queue,
+        queue_running,
         tools_status,
     ])
 }
@@ -181,6 +202,9 @@ fn spawn_event_bridge<R: Runtime>(app: AppHandle<R>, manager: Manager) {
                     app.emit(events::DOWNLOAD_REMOVED, serde_json::json!({ "id": id }))
                 }
                 Ok(CoreEvent::Progress { updates }) => app.emit(events::PROGRESS, &updates),
+                Ok(CoreEvent::QueueChanged { running }) => {
+                    app.emit(events::QUEUE_CHANGED, serde_json::json!({ "running": running }))
+                }
                 Err(RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "event bridge lagged; resending all downloads");
                     match manager.list().await {
@@ -386,6 +410,38 @@ mod tests {
         invoke(&h, "remove_download", json!({ "id": id, "deleteFile": false })).unwrap();
 
         wait_until(&seen, |(_, p)| *p == json!({ "id": id }));
+    }
+
+    #[test]
+    fn start_queue_runs_a_download_added_for_later() {
+        let h = harness();
+        let seen = record(&h, &[events::DOWNLOAD_UPDATED]);
+        let out = h.dir.path().join("out").to_string_lossy().into_owned();
+        let args = json!({ "url": h.server.url("/ok"), "options": { "outputDir": out, "later": true } });
+        let id = invoke(&h, "start_download", args).unwrap()["id"].clone();
+
+        invoke(&h, "start_queue", json!({})).unwrap();
+
+        wait_until(&seen, |(_, d)| d["id"] == id && d["state"] == "completed");
+    }
+
+    #[test]
+    fn bridge_emits_the_queue_starting_and_stopping() {
+        let h = harness();
+        let seen = record(&h, &[events::QUEUE_CHANGED]);
+
+        invoke(&h, "start_queue", json!({})).unwrap();
+        invoke(&h, "stop_queue", json!({})).unwrap();
+
+        wait_until(&seen, |(_, p)| *p == json!({ "running": false }));
+    }
+
+    #[test]
+    fn queue_running_reports_a_started_queue() {
+        let h = harness();
+        invoke(&h, "start_queue", json!({})).unwrap();
+
+        assert_eq!(invoke(&h, "queue_running", json!({})), Ok(json!(true)));
     }
 
     fn invoke(h: &Harness, cmd: &str, args: Value) -> Result<Value, Value> {

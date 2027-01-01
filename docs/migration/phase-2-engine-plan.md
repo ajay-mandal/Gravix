@@ -425,6 +425,13 @@ Follow-ups (not in this phase):
   - per-download TLS opt-out: done, the `ignoreCertificateErrors` option of `start_download` and
     `fetch_metadata` (also yt-dlp's `--no-check-certificates`) and the `certificate` error code.
     Turning it on for an existing download is a follow-up; starting the link again covers it.
+  - default queue, "Download later" (2.5): done, the `later` download option (held `paused`
+    with `Download.queue = "default"`), `start_queue` / `stop_queue` / `queue_running` and the
+    `queue-changed` event. Ported from XDM's `DownloadQueue`: one member at a time, oldest
+    first, paused and failed members only, stop pauses the running ones, the running flag not
+    saved. Not ported: XDM's pass wraps to the start on the next event, so a failing member
+    is retried forever; here each member runs once per start. Follow-ups (with 2.10):
+    adding an existing download to the queue or taking one out, and reordering.
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
 - **Live `maxSegments` changes.** Done: running downloads read it on every planning pass, kept
