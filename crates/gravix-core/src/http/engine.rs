@@ -28,7 +28,7 @@ use tokio::task::JoinSet;
 use super::limiter::Limiter;
 use super::naming;
 use super::probe::{Probe, Target};
-use super::segments::{SegmentRecord, SegmentTable, UNKNOWN_END};
+use super::segments::{SegmentRecord, SegmentTable, UNKNOWN_END, backoff};
 use super::{parse_content_range, retryable_status, status_error, transport_error};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::store::Store;
@@ -124,6 +124,10 @@ where
     let mut probe = first;
     let mut restarted = false;
     loop {
+        probe = match wait_for_an_answer(job, probe, stop).await {
+            Ok(p) => p,
+            Err(s) => return Outcome::Stopped(s),
+        };
         let prepared = match prepare(job, probe).await {
             Ok(p) => p,
             Err(e) => return Outcome::Failed(e),
@@ -161,6 +165,31 @@ where
             }
         }
     }
+}
+
+/// A probe error means no response (the network is down), so probe again,
+/// with the segments' backoff, until [`OFFLINE_LIMIT`] has passed: the rule a
+/// run follows for an outage. `Err` is `stop`'s output.
+async fn wait_for_an_answer<F: Future + Unpin>(
+    job: &FileJob<'_>,
+    mut probe: Result<Probe>,
+    stop: &mut F,
+) -> std::result::Result<Result<Probe>, F::Output> {
+    let started = Instant::now();
+    let mut fails = 0;
+    while probe.is_err() && started.elapsed() < OFFLINE_LIMIT {
+        fails += 1;
+        tracing::info!(id = job.id, fails, "no answer from the server; trying again");
+        let again = async {
+            tokio::time::sleep(backoff(fails)).await;
+            super::probe(job.client, job.url).await
+        };
+        probe = tokio::select! {
+            s = &mut *stop => return Err(s),
+            p = again => p,
+        };
+    }
+    Ok(probe)
 }
 
 /// Delete a download's part file and journal (cancel, retry, remove, restart).

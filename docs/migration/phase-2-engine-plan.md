@@ -396,7 +396,8 @@ Follow-ups (not in this phase):
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
 - **Live `maxSegments` changes.** A changed `maxSegments` applies from the next start.
-- **Outage at the start.** A resume whose probe gets no response fails at once (the 5-minute
-  rule covers outages during a run).
+- **Outage at the start.** Done: a probe that gets no response (at a resume, or the check
+  after a mismatch) is repeated with the segments' backoff for up to 5 minutes, the rule a
+  run follows for an outage. Pausing stops the wait; giving up keeps the part file.
 - **Progress detail.** Segment details (per-connection bars) aren't exposed; only the
   connection count is.

@@ -1071,6 +1071,103 @@ async fn network_outage_fails_after_the_offline_limit() {
     assert!(env.journal().unwrap().part_path.exists());
 }
 
+/// Pause a download at 1 MiB, then resume it while the server hangs up on
+/// every request until `back_at` (never, for `None`). `stop_at` pauses again.
+/// The server's log then holds only the resume's requests.
+async fn resume_into_outage(
+    env: &Env,
+    path: &str,
+    back_at: Option<Duration>,
+    stop_at: Option<Duration>,
+) -> Outcome<()> {
+    let r = paced(4 * MIB);
+    let url = env.server.file(path, r.clone());
+    env.run_until(&url, MIB as u64).await;
+    env.server.route(path, Route::HangUp);
+    env.server.clear_log();
+    let probe_url = Url::parse(&url).unwrap();
+    let first = super::super::probe(&env.client, &probe_url).await;
+    let restore = async {
+        if let Some(d) = back_at {
+            tokio::time::sleep(d).await;
+            env.server.route(path, Route::File(Box::new(r)));
+        }
+    };
+    let mut stop = Box::pin(async {
+        match stop_at {
+            Some(d) => tokio::time::sleep(d).await,
+            None => std::future::pending().await,
+        }
+    });
+    let job = env.job(&probe_url);
+    let mut emit = |_| {};
+    let (out, ()) = tokio::join!(run(&job, first, &mut stop, &mut emit), restore);
+    out
+}
+
+#[tokio::test]
+async fn outage_at_the_start_of_a_resume_is_waited_out() {
+    let env = Env::new().await;
+    let started = Instant::now();
+
+    let out = resume_into_outage(&env, "/w.bin", Some(Duration::from_secs(2)), None).await;
+
+    let (part, _) = completed(out);
+    assert!(contents(&part) == body(4 * MIB));
+    assert!(started.elapsed() >= Duration::from_secs(2));
+}
+
+#[tokio::test]
+async fn outage_at_the_start_of_a_resume_fails_after_the_offline_limit() {
+    let env = Env::new().await;
+    let started = Instant::now();
+
+    let out = resume_into_outage(&env, "/w.bin", None, None).await;
+
+    assert_eq!(failed(out).code, ErrorCode::Network);
+    assert!(started.elapsed() >= OFFLINE_LIMIT);
+    let journal = env.journal().unwrap();
+    assert!(journal.part_path.exists() && journal.segments.iter().any(|s| s.written > 0));
+}
+
+/// The waiting probes back off: 6 s of outage under test takes about 16
+/// probes with backoff, over 100 without.
+#[tokio::test]
+async fn outage_at_the_start_of_a_resume_is_probed_with_backoff() {
+    let env = Env::new().await;
+
+    resume_into_outage(&env, "/w.bin", None, None).await;
+
+    let probes = env.server.requests("/w.bin").len();
+    assert!((10..=20).contains(&probes), "{probes} probes");
+}
+
+/// 1 s of outage: about 5 probes with backoff, 20 without.
+#[tokio::test]
+async fn first_second_of_an_outage_is_probed_with_backoff() {
+    let env = Env::new().await;
+
+    resume_into_outage(&env, "/w.bin", None, Some(Duration::from_secs(1))).await;
+
+    let probes = env.server.requests("/w.bin").len();
+    assert!((3..=8).contains(&probes), "{probes} probes");
+}
+
+#[tokio::test]
+async fn pause_while_waiting_out_an_outage_stops_at_once() {
+    let env = Env::new().await;
+    let started = Instant::now();
+
+    let out = resume_into_outage(&env, "/w.bin", None, Some(Duration::from_secs(1))).await;
+
+    assert!(
+        matches!(out, Outcome::Stopped(())),
+        "expected a pause, got {out:?}"
+    );
+    assert!(started.elapsed() < OFFLINE_LIMIT);
+    assert!(env.journal().unwrap().part_path.exists());
+}
+
 /// Unknown length, no ranges: the first attempt breaks off after 512 KiB and
 /// the retry (from the start) gets a shorter body. Nothing of the longer
 /// attempt may stay past the end.
