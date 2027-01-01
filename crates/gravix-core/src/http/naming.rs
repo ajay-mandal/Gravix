@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Xtreme Download Manager (XDM), Copyright (C) Subhra Das Gupta,
+// GNU GPL with no version limit (used here under version 3, GPL-2.0 §9): HttpDownloader.java, MimeUtil.java.
+// Changed for Gravix: rewritten in Rust, 2027.
+
 //! File names for direct downloads, in XDM's order (`HttpDownloader.chunkConfirmed`):
 //! the Content-Disposition name, else the last segment of the final URL, else
 //! `download`; a name without an extension gets one from the MIME type.

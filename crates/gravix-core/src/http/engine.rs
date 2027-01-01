@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Xtreme Download Manager (XDM), Copyright (C) Subhra Das Gupta,
+// GNU GPL with no version limit (used here under version 3, GPL-2.0 §9): SegmentDownloader.java, AbstractChannel.java, HttpChannel.java.
+// Changed for Gravix: rewritten in Rust, 2027.
+
 //! Runs one direct-file download: prepares the part file and journal, keeps up
 //! to `max_segments` connections busy (XDM's `SegmentDownloader`), checkpoints
 //! the journal, and restarts once if the file changes on the server.

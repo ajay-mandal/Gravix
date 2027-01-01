@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Xtreme Download Manager (XDM), Copyright (C) Subhra Das Gupta,
+// GNU GPL with no version limit (used here under version 3, GPL-2.0 §9): HttpDownloader.java, HttpChannel.java.
+// Changed for Gravix: rewritten in Rust, 2027.
+
 //! The first request of a download (XDM's `Range: bytes=0-`): learns the
 //! length, range support, validators and name, and decides whether the URL is
 //! a file for the engine or a page for yt-dlp. On a fresh download its

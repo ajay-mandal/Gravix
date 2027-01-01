@@ -1,3 +1,8 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Ported from Xtreme Download Manager (XDM), Copyright (C) Subhra Das Gupta,
+// GNU GPL with no version limit (used here under version 3, GPL-2.0 §9): HttpChannel.java.
+// Changed for Gravix: rewritten in Rust, 2027.
+
 //! Gravix's own segmented HTTP download engine, ported from XDM: several
 //! connections per file, one preallocated part file, a resume journal.
 //!

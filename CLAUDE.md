@@ -54,4 +54,4 @@ Tests run with shortened timers (`cfg!(test)`: backoff a tenth, offline limit 6 
 - yt-dlp, ffmpeg and Deno come from the developer's machine for now (Homebrew). Bundling them is a later phase.
 - Keep each change to its task; note wider ideas in the plan docs instead of implementing them.
 - Work on `development`. One task, one commit: when a task is done and checked ("Checking the tests"), commit it before starting the next, so each diff and its mutation check stay small. Push only when asked.
-- Licence is undecided (migration plan D1); don't add a `license` field.
+- Licence: GPL-3.0-or-later, as a derivative of XDM, whose GPL has no version limit; version 3 is the one compatible with the Apache-2.0 dependencies (migration plan D1, `LICENSE`, README "Origin and licence"). `cargo deny check licenses` (`deny.toml`) must pass for every new dependency. Files ported from XDM start with an SPDX line and a "Ported from XDM" header naming the XDM files; keep them, and add one to any file newly ported from XDM.
