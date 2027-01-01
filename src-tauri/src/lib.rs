@@ -214,6 +214,10 @@ fn spawn_event_bridge<R: Runtime>(app: AppHandle<R>, manager: Manager) {
                 }
                 Err(RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "event bridge lagged; resending all downloads");
+                    let running = serde_json::json!({ "running": manager.queue_running() });
+                    if let Err(e) = app.emit(events::QUEUE_CHANGED, running) {
+                        tracing::warn!(error = %e, "could not emit event");
+                    }
                     match manager.list().await {
                         Ok(all) => all.iter().try_for_each(|d| app.emit(events::DOWNLOAD_UPDATED, d)),
                         Err(e) => {

@@ -104,7 +104,7 @@ await listen<ProgressUpdate[]>("gravix://progress", (e) => e.payload.forEach(app
 Delivery guarantees:
 - **Progress never follows the final state.** After a `download-updated` with `completed`, `failed`, `paused` or `canceled`, no `progress` entry for that id arrives until it runs again. It's safe to clear live progress when you see a final state.
 - **Reacting to a final state is safe.** When `failed` arrives, `retry_download` and `resume_download` are accepted immediately.
-- **Falling behind resyncs.** If the backend's event buffer overflows, it re-sends `download-updated` for every download.
+- **Falling behind resyncs.** If the backend's event buffer overflows, it re-sends `queue-changed` with the queue's state and `download-updated` for every download.
 
 **Page load, without losing events:**
 1. Await the `listen` calls first, and only then call `list_downloads` (and `queue_running`). Anything emitted between the two would otherwise be lost.

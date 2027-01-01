@@ -122,12 +122,13 @@ struct Registry {
 }
 
 /// A started download queue starts its paused and failed members, oldest
-/// first, one at a time. Each member is started once per run, so one that
-/// fails or that the user pauses is not started again until the queue is.
+/// first, one at a time. Each member is started once per run, by the queue or
+/// by hand, so one that fails or that the user pauses is not started again
+/// until the queue is.
 #[derive(Default)]
 struct QueueRun {
     running: bool,
-    /// Members this run has started.
+    /// Members started in this run, by the queue or by hand.
     started: HashSet<String>,
 }
 
@@ -738,6 +739,8 @@ impl Manager {
             d.file_path = None;
             d.completed_at = None;
         }
+        // Started by hand: the queue's run doesn't start it again.
+        inner.queue_run().started.insert(d.id.clone());
         inner.enqueue(&mut reg, &mut d);
         drop(reg);
         inner.kick.notify_one();

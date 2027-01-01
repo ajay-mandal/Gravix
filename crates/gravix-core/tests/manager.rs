@@ -809,6 +809,35 @@ mod queue {
         env.wait_for(&member.id, DownloadState::Starting).await;
     }
 
+    /// A member the user resumed and then paused (or that failed) while the
+    /// queue ran counts as started in this run: a newer member runs instead.
+    #[rstest::rstest]
+    #[case::paused("hang")]
+    #[case::failed("private")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn member_started_by_hand_is_not_started_again_in_the_run(#[case] scenario: &str) {
+        let mut env = env().await;
+        let current = env.later("hang").await;
+        let by_hand = env.later(scenario).await;
+        let newer = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&current.id, DownloadState::Downloading).await;
+        env.manager.resume(&by_hand.id).await.unwrap();
+        let settled = if scenario == "hang" {
+            env.wait_for(&by_hand.id, DownloadState::Downloading).await;
+            env.manager.pause(&by_hand.id).await.unwrap()
+        } else {
+            env.wait_for(&by_hand.id, DownloadState::Failed).await
+        };
+
+        env.manager.pause(&current.id).await.unwrap();
+        env.wait_for(&newer.id, DownloadState::Completed).await;
+
+        // A run in between would have changed its state or its time.
+        let now = env.manager.get(&by_hand.id).await.unwrap();
+        assert_eq!((now.state, now.updated_at), (settled.state, settled.updated_at));
+    }
+
     /// With the only slot taken, the member waits as `queued`; stopping it
     /// ends no job, and the queue still moves on to the next member.
     #[rstest::rstest]
