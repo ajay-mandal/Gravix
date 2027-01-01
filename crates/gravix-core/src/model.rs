@@ -401,6 +401,10 @@ pub struct Settings {
     pub max_concurrent: u32,
     /// Connections per file download, 1–32.
     pub max_segments: u32,
+    /// Seconds a file download's connection may stay silent before it is
+    /// dropped and retried (XDM's "timeout"), 0–3600; 0 = never. A change
+    /// applies from each download's next start.
+    pub network_timeout: u32,
     /// Total download speed limit in KiB/s across all file downloads; 0 = no limit.
     /// Applies at once to running downloads. yt-dlp downloads are not limited.
     pub speed_limit: u64,
@@ -438,6 +442,7 @@ impl Default for Settings {
             download_dir,
             max_concurrent: 3,
             max_segments: 8,
+            network_timeout: 60,
             speed_limit: 0,
             overwrite_existing: false,
             proxy: ProxySetting::System,

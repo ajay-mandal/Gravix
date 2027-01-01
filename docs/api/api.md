@@ -190,6 +190,7 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 | `downloadDir` | `~/Downloads` | absolute path |
 | `maxConcurrent` | `3` | 1–10; raising it starts queued downloads at once |
 | `maxSegments` | `8` | 1–32 connections per file download; applies to running downloads too (lowering it starts no new connections and stops none) |
+| `networkTimeout` | `60` | 0–3600 seconds a file download's connection may stay silent before it is dropped and opened again (XDM's "timeout"); `0` = never. Applies from each download's next start. yt-dlp keeps its own |
 | `speedLimit` | `0` | KiB/s across all file downloads together, `0` = no limit; applies at once. yt-dlp downloads are not limited |
 | `sortByCategory` | `false` | Put each download without an `outputDir` in its category's folder (XDM's default; off here, as macOS keeps one Downloads folder). Applies to downloads whose folder isn't chosen yet |
 | `categoryFolders` | `{}` | `{ documents?, compressed?, music?, programs?, videos?, other? }`: absolute folders for `sortByCategory`. An unset one is `<base>/Documents`, `<base>/Compressed`, `<base>/Music`, `<base>/Programs` or `<base>/Videos`; `other` is the base itself. The base is the download's folder when it started (`downloadDir` then). A relative folder is refused (`invalid_settings`) |

@@ -292,6 +292,22 @@ mod tests {
         assert_eq!(s.get("a").unwrap(), Some(d));
     }
 
+    /// Settings saved before `networkTimeout` existed keep XDM's 60 s.
+    #[test]
+    fn settings_saved_without_the_network_timeout_keep_a_minute() {
+        let (_dir, s) = store();
+        s.save_settings(&Settings::default()).unwrap();
+        let conn = s.conn().unwrap();
+        conn.execute(
+            "UPDATE settings SET value = json_remove(value, '$.networkTimeout')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(s.load_settings().unwrap().unwrap().network_timeout, 60);
+    }
+
     #[test]
     fn save_replaces_existing_row() {
         let (_dir, s) = store();

@@ -50,6 +50,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
 const MAX_SEGMENTS_RANGE: std::ops::RangeInclusive<u32> = 1..=32;
+/// An hour, in seconds.
+const MAX_NETWORK_TIMEOUT: u32 = 3600;
 
 /// Read the download list without opening a [`Manager`]: no lock, no crash
 /// recovery, never touches running jobs. For `gravix list` while the owner runs.
@@ -201,13 +203,13 @@ impl Manager {
         };
         // A stored proxy was checked when saved; should it fail anyway, the
         // system's keeps the app usable, for yt-dlp too, until it is fixed.
-        let client = match http::client(&settings.proxy, proxy_login.as_ref(), false) {
+        let client = match http::client(&settings, proxy_login.as_ref(), false) {
             Ok(client) => client,
             Err(e) => {
                 tracing::warn!(error = %e.message, "the proxy setting is unusable; using the system's");
                 settings.proxy = ProxySetting::System;
                 proxy_login = None;
-                http::client(&settings.proxy, None, false)?
+                http::client(&settings, None, false)?
             }
         };
         let limiter = Arc::new(Limiter::new(settings.speed_limit.saturating_mul(1024)));
@@ -551,7 +553,7 @@ impl Manager {
             .proxy_logins
             .save(&key, login.clone(), remember)
             .await?;
-        let client = http::client(&current.proxy, Some(&login), false)?;
+        let client = http::client(&current, Some(&login), false)?;
         self.inner.use_client(client, Some(login));
         Ok(())
     }
@@ -566,7 +568,7 @@ impl Manager {
         let current = self.inner.settings.write().await;
         let key = manual_proxy_key(&current.proxy).ok_or_else(no_manual_proxy)?;
         self.inner.proxy_logins.remove(&key).await?;
-        let client = http::client(&current.proxy, None, false)?;
+        let client = http::client(&current, None, false)?;
         self.inner.use_client(client, None);
         Ok(())
     }
@@ -632,6 +634,12 @@ impl Manager {
                 "maxSegments must be between 1 and 32",
             ));
         }
+        if settings.network_timeout > MAX_NETWORK_TIMEOUT {
+            return Err(CoreError::new(
+                ErrorCode::InvalidSettings,
+                format!("networkTimeout must be between 0 and {MAX_NETWORK_TIMEOUT} seconds"),
+            ));
+        }
         if !Path::new(&settings.download_dir).is_absolute() {
             return Err(CoreError::new(
                 ErrorCode::InvalidSettings,
@@ -651,14 +659,15 @@ impl Manager {
         // Held to the end, so racing saves leave the client on the saved proxy.
         let mut current = inner.settings.write().await;
         // Built before anything is saved: it also checks the proxy.
-        let client = if settings.proxy == current.proxy {
+        let client = if settings.proxy == current.proxy && settings.network_timeout == current.network_timeout
+        {
             None
         } else {
             let login = match manual_proxy_key(&settings.proxy) {
                 Some(key) => inner.proxy_logins.get(&key).await,
                 None => None,
             };
-            Some((http::client(&settings.proxy, login.as_ref(), false)?, login))
+            Some((http::client(&settings, login.as_ref(), false)?, login))
         };
         inner.store.save_settings(&settings)?;
         *inner.tools.write().await = ToolPaths::resolve(&settings, &inner.data_dir.join(BIN_DIR));
@@ -935,7 +944,7 @@ impl Inner {
         if ignore_certificate_errors {
             // Under the guard, so a proxy change can't pair this proxy with another's login.
             let settings = self.settings.read().await;
-            return http::client(&settings.proxy, self.proxy_login().as_ref(), true);
+            return http::client(&settings, self.proxy_login().as_ref(), true);
         }
         Ok(self
             .client

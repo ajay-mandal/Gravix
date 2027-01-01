@@ -27,15 +27,14 @@ pub(crate) use probe::{Probe, Target, probe};
 
 use crate::credentials::Credentials;
 use crate::error::{CoreError, ErrorCode, Result};
-use crate::model::ProxySetting;
+use crate::model::{ProxySetting, Settings};
 
 const USER_AGENT: &str = concat!("Gravix/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// XDM's `networkTimeout`: a connection silent this long is dropped and retried.
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 10;
 
-/// An HTTP client through `proxy`, with `proxy_login` for a manual one: the
+/// An HTTP client through the settings' proxy, with `proxy_login` for a
+/// manual one, dropping connections silent for `networkTimeout`: the
 /// one shared by every download of a manager, or, with
 /// `ignore_certificate_errors`, one for a single download run, so that no
 /// verified download reuses its connections.
@@ -44,7 +43,7 @@ const MAX_REDIRECTS: usize = 10;
 /// `InvalidSettings` for a proxy [`check_proxy`] refuses; `Unknown` when the
 /// TLS backend can't start.
 pub(crate) fn client(
-    proxy: &ProxySetting,
+    settings: &Settings,
     proxy_login: Option<&Credentials>,
     ignore_certificate_errors: bool,
 ) -> Result<reqwest::Client> {
@@ -54,10 +53,12 @@ pub(crate) fn client(
         .user_agent(USER_AGENT)
         .default_headers(headers)
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .tls_danger_accept_invalid_certs(ignore_certificate_errors);
-    builder = match proxy {
+    if let Some(timeout) = read_timeout(settings.network_timeout) {
+        builder = builder.read_timeout(timeout);
+    }
+    builder = match &settings.proxy {
         ProxySetting::System => builder,
         ProxySetting::None => builder.no_proxy(),
         ProxySetting::Manual { url } => {
@@ -74,6 +75,11 @@ pub(crate) fn client(
             format!("could not start the HTTP client: {e}"),
         )
     })
+}
+
+/// XDM's `networkTimeout`: how long a connection may stay silent; 0 = forever.
+fn read_timeout(seconds: u32) -> Option<Duration> {
+    (seconds > 0).then(|| Duration::from_secs(seconds.into()))
 }
 
 /// A manual proxy's URL: http, https, socks5 or socks5h, with a host and a
@@ -351,11 +357,53 @@ mod tests {
         assert_eq!(transport_error(&e).code, ErrorCode::Timeout);
     }
 
+    #[rstest]
+    #[case::never(0, None)]
+    #[case::one_second(1, Some(Duration::from_secs(1)))]
+    #[case::xdm_default(60, Some(Duration::from_secs(60)))]
+    #[case::an_hour(3600, Some(Duration::from_secs(3600)))]
+    fn network_timeout_is_the_read_timeout(#[case] seconds: u32, #[case] expected: Option<Duration>) {
+        assert_eq!(read_timeout(seconds), expected);
+    }
+
+    /// The server pauses 3 s between 16 KiB chunks; a 1 s `networkTimeout`
+    /// drops the connection at the pause.
+    #[tokio::test]
+    async fn silent_connection_is_dropped_after_the_network_timeout() {
+        let server = crate::test_server::TestServer::start().await;
+        let mut r = crate::test_server::Resource::new(64 * 1024);
+        r.delay = Duration::from_secs(3);
+        let url = server.file("/stall", r);
+        let settings = Settings {
+            network_timeout: 1,
+            ..Settings::default()
+        };
+        let started = std::time::Instant::now();
+
+        let e = client(&settings, None, false)
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            (
+                transport_error(&e).code,
+                started.elapsed() < Duration::from_secs(3)
+            ),
+            (ErrorCode::Timeout, true)
+        );
+    }
+
     #[tokio::test]
     async fn self_signed_site_is_a_certificate_error() {
         let server = crate::test_server::TestServer::start().await;
         let tls = crate::test_tls::TlsFront::start(&server.base).await;
-        let e = client(&ProxySetting::System, None, false)
+        let e = client(&Settings::default(), None, false)
             .unwrap()
             .get(tls.url("/"))
             .send()
@@ -371,7 +419,7 @@ mod tests {
         let tls = crate::test_tls::TlsFront::start(&server.base).await;
         server.file("/f", crate::test_server::Resource::new(10));
 
-        let r = client(&ProxySetting::System, None, true)
+        let r = client(&Settings::default(), None, true)
             .unwrap()
             .get(tls.url("/f"))
             .send()
@@ -418,7 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_connection_is_a_network_error() {
-        let e = client(&ProxySetting::System, None, false)
+        let e = client(&Settings::default(), None, false)
             .unwrap()
             .get("http://127.0.0.1:9/")
             .send()

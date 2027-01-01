@@ -20,6 +20,12 @@ maxConcurrent: number,
  */
 maxSegments: number, 
 /**
+ * Seconds a file download's connection may stay silent before it is
+ * dropped and retried (XDM's "timeout"), 0–3600; 0 = never. A change
+ * applies from each download's next start.
+ */
+networkTimeout: number, 
+/**
  * Total download speed limit in KiB/s across all file downloads; 0 = no limit.
  * Applies at once to running downloads. yt-dlp downloads are not limited.
  */

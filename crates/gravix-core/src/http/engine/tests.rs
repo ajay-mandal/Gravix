@@ -44,7 +44,7 @@ impl Env {
             out: dir.path().join("out"),
             _dir: dir,
             store,
-            client: super::super::client(&crate::model::ProxySetting::System, None, false).unwrap(),
+            client: super::super::client(&crate::model::Settings::default(), None, false).unwrap(),
             logins: Arc::new(Logins::new(None)),
             limiter: Arc::new(Limiter::new(0)),
             own_limiter: Arc::new(Limiter::new(0)),

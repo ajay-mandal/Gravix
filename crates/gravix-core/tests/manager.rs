@@ -1026,6 +1026,21 @@ mod data_folder {
         assert_eq!(ids, [d.id]);
     }
 
+    #[rstest::rstest]
+    #[case::never(0, true)]
+    #[case::an_hour(3600, true)]
+    #[case::over_an_hour(3601, false)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn network_timeout_is_an_hour_at_most(#[case] seconds: u32, #[case] accepted: bool) {
+        let env = env().await;
+        let s = Settings {
+            network_timeout: seconds,
+            ..env.manager.settings().await
+        };
+
+        assert_eq!(env.manager.update_settings(s).await.is_ok(), accepted);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn settings_outside_range_are_refused() {
         let env = env().await;
@@ -1770,6 +1785,38 @@ mod files {
             ),
             (true, true)
         );
+    }
+
+    /// A lowered `networkTimeout` applies to the next download: its connection,
+    /// silent for 3 s before each 16 KiB, is dropped after 1 s and opened
+    /// again. The file is below one segment: one probe, then one connection
+    /// at a time, so a third request is a reconnection (the default minute
+    /// would allow none within the wait).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn network_timeout_drops_a_silent_connection() {
+        let env = env().await;
+        let s = env.manager.settings().await;
+        env.manager
+            .update_settings(Settings {
+                network_timeout: 1,
+                ..s
+            })
+            .await
+            .unwrap();
+        let mut r = Resource::new(64 * 1024);
+        r.delay = Duration::from_secs(3);
+        let url = env.server.file("/stall.bin", r);
+        let d = env.start_url(&url).await;
+
+        let reconnected = tokio::time::timeout(WAIT, async {
+            while env.server.requests("/stall.bin").len() < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+
+        assert!(reconnected.is_ok(), "{:?}", env.server.requests("/stall.bin"));
+        env.manager.cancel(&d.id).await.unwrap();
     }
 
     #[tokio::test(flavor = "multi_thread")]
