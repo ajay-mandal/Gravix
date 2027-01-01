@@ -24,7 +24,7 @@ use crate::http::{self, Limiter, Probe, Target};
 use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
     CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo, FormatChoice, MediaInfo,
-    MediaKind, ProgressUpdate, SegmentProgress, Settings, ToolsStatus,
+    MediaKind, ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolsStatus,
 };
 use crate::process;
 use crate::progress::ProgressTracker;
@@ -72,8 +72,9 @@ struct Inner {
     store: Store,
     settings: RwLock<Settings>,
     tools: RwLock<ToolPaths>,
-    /// HTTP/1.1 client for probes and the file engine.
-    client: reqwest::Client,
+    /// HTTP/1.1 client for probes and the file engine, through the proxy
+    /// setting; replaced when it changes.
+    client: std::sync::RwLock<reqwest::Client>,
     /// Global speed limit for file downloads.
     limiter: Arc<Limiter>,
     /// `maxSegments`, read live by running file downloads.
@@ -157,7 +158,15 @@ impl Manager {
         let store = Store::open(&data_dir.join(DB_FILE))?;
         let settings = store.load_settings()?.unwrap_or_default();
         let tools = ToolPaths::resolve(&settings, &data_dir.join(BIN_DIR));
-        let client = http::client()?;
+        // A stored proxy was checked when saved; should it fail anyway, the
+        // system's keeps the app usable until the setting is fixed.
+        let client = match http::client(&settings.proxy) {
+            Ok(client) => client,
+            Err(e) => {
+                tracing::warn!(error = %e.message, "the proxy setting is unusable; using the system's");
+                http::client(&ProxySetting::System)?
+            }
+        };
         let limiter = Arc::new(Limiter::new(settings.speed_limit.saturating_mul(1024)));
         let max_segments = AtomicUsize::new(segments_setting(&settings));
         recover(&store).await?;
@@ -169,7 +178,7 @@ impl Manager {
             store,
             settings: RwLock::new(settings),
             tools: RwLock::new(tools),
-            client,
+            client: std::sync::RwLock::new(client),
             limiter,
             max_segments,
             limits: StdMutex::new(HashMap::new()),
@@ -221,14 +230,17 @@ impl Manager {
         let url = normalize_url(url)?;
         let tools = self.inner.tools.read().await.clone();
         if let Ok(parsed) = Url::parse(&url)
-            && let Ok(probe) = http::probe(&self.inner.client, &parsed).await
+            && let Ok(probe) = http::probe(&self.inner.client(), &parsed).await
             && probe.target(false) == Some(Target::File)
             && (!probe.is_media() || tools.yt_dlp.is_none())
         {
             return Ok(file_info(&url, &probe));
         }
-        let cookies = self.inner.settings.read().await.cookies_from_browser.clone();
-        ytdlp::fetch_metadata(&url, &tools, cookies.as_deref()).await
+        let (cookies, proxy) = {
+            let s = self.inner.settings.read().await;
+            (s.cookies_from_browser.clone(), s.proxy.clone())
+        };
+        ytdlp::fetch_metadata(&url, &tools, cookies.as_deref(), proxy.yt_dlp_value()).await
     }
 
     /// Queue a download of a page or a plain file. It starts as soon as a slot is free.
@@ -247,7 +259,7 @@ impl Manager {
         if let Err(e) = tools {
             // A plain file goes to the engine, which needs neither tool.
             let probe = match Url::parse(&url) {
-                Ok(parsed) => http::probe(&inner.client, &parsed).await,
+                Ok(parsed) => http::probe(&inner.client(), &parsed).await,
                 Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
             };
             if route(&probe, &format) != Some(Target::File) {
@@ -427,7 +439,8 @@ impl Manager {
     ///
     /// # Errors
     /// `InvalidSettings` for `max_concurrent` outside 1–10, `max_segments`
-    /// outside 1–32, or a relative download folder; `Storage`.
+    /// outside 1–32, a relative download folder, or a proxy
+    /// [`http::check_proxy`] refuses; `Storage`.
     pub async fn update_settings(&self, settings: Settings) -> Result<Settings> {
         let inner = &self.inner;
         if !MAX_CONCURRENT_RANGE.contains(&settings.max_concurrent) {
@@ -448,13 +461,28 @@ impl Manager {
                 "downloadDir must be an absolute path",
             ));
         }
+        // Held to the end, so racing saves leave the client on the saved proxy.
+        let mut current = inner.settings.write().await;
+        // Built before anything is saved: it also checks the proxy.
+        let client = if settings.proxy == current.proxy {
+            None
+        } else {
+            Some(http::client(&settings.proxy)?)
+        };
         inner.store.save_settings(&settings)?;
         *inner.tools.write().await = ToolPaths::resolve(&settings, &inner.data_dir.join(BIN_DIR));
         inner.limiter.set_rate(settings.speed_limit.saturating_mul(1024));
         inner
             .max_segments
             .store(segments_setting(&settings), Ordering::Relaxed);
-        *inner.settings.write().await = settings.clone();
+        if let Some(client) = client {
+            *inner
+                .client
+                .write()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+        }
+        *current = settings.clone();
+        drop(current);
         inner.kick.notify_one();
         Ok(settings)
     }
@@ -566,6 +594,14 @@ impl Inner {
         if let Err(e) = self.write(d) {
             tracing::warn!(id = %d.id, error = %e, "could not save progress");
         }
+    }
+
+    /// The current HTTP client (a cheap handle to a shared pool).
+    fn client(&self) -> reqwest::Client {
+        self.client
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn limits(&self) -> std::sync::MutexGuard<'_, HashMap<String, Arc<Limiter>>> {
@@ -705,10 +741,11 @@ impl Inner {
             None => None,
         };
         if kind != Some(DownloadKind::Media) {
+            let client = self.client();
             let probe = match Url::parse(&d.url) {
                 Ok(url) => tokio::select! {
                     s = &mut *stop => return Outcome::Stopped(s.unwrap_or(Stop::Pause)),
-                    p = http::probe(&self.client, &url) => p,
+                    p = http::probe(&client, &url) => p,
                 },
                 Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
             };
@@ -748,6 +785,7 @@ impl Inner {
         let output_dir = PathBuf::from(&d.output_dir);
         let stem = d.filename.clone();
         let overwrite = self.settings.read().await.overwrite_existing;
+        let client = self.client();
         let job = FileJob {
             id: &d.id.clone(),
             url: &url,
@@ -755,7 +793,7 @@ impl Inner {
             stem: stem.as_deref(),
             overwrite,
             max_segments: &self.max_segments,
-            client: &self.client,
+            client: &client,
             limiters: [&self.limiter, limit],
             store: &self.store,
         };
@@ -799,7 +837,10 @@ impl Inner {
     /// Run yt-dlp for one download until it finishes, fails or is stopped.
     async fn execute_media(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
         let tools = self.tools.read().await.clone();
-        let cookies = self.settings.read().await.cookies_from_browser.clone();
+        let (cookies, proxy) = {
+            let s = self.settings.read().await;
+            (s.cookies_from_browser.clone(), s.proxy.clone())
+        };
         if let Err(e) = check_tools(&tools, &d.format) {
             return Outcome::Failed(e);
         }
@@ -818,6 +859,7 @@ impl Inner {
                 work_dir: &work,
                 filename: d.filename.as_deref(),
                 cookies_from_browser: cookies.as_deref(),
+                proxy: proxy.yt_dlp_value(),
             },
             &tools,
         );

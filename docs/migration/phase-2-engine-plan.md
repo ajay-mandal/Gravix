@@ -83,7 +83,9 @@ follow-up.
 ## 4. HTTP client
 
 reqwest 0.13 without default features, with `rustls` (OS trust store through
-rustls-platform-verifier) and `system-proxy` (macOS system proxy settings). No `http2` feature, so
+rustls-platform-verifier), `system-proxy` (macOS system proxy settings) and `socks` (manual
+SOCKS5 proxies; the `proxy` setting picks system, none or a manual URL, and a change rebuilds the
+client for the next download start). No `http2` feature, so
 every connection is HTTP/1.1 (§4.3.1) and no decompression feature, plus
 `Accept-Encoding: identity` on every request (§4.3.2). One client per manager, shared by all
 connections: connect timeout 30 s, read timeout 60 s (XDM's `networkTimeout`), up to 10
@@ -388,7 +390,10 @@ Follow-ups (not in this phase):
   ffmpeg is missing (it probes only then); a page link is still refused with `tool_missing`.
 - **Not yet migrated from the MVP list.**
   - Basic/Digest auth and Keychain (2.7)
-  - manual HTTP/SOCKS proxy (2.8; the system proxy works)
+  - manual HTTP/SOCKS proxy: done, the `proxy` setting (system, none, or an http, https,
+    socks5 or socks5h URL), also passed to yt-dlp as `--proxy`. A URL with a user name or
+    password is refused until the Keychain work (2.7), so no secret reaches the database,
+    the logs or yt-dlp's command line.
   - per-download speed limit: done, the `speedLimit` download option and `set_speed_limit`
   - "overwrite" duplicate action: done, the `overwriteExisting` setting (XDM's checkbox)
   - categories

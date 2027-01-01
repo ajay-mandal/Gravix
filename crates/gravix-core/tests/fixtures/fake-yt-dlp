@@ -1,12 +1,12 @@
 #!/bin/bash
 # Stand-in for yt-dlp in the integration tests. Behaviour is picked by the
 # URL's last path segment (https://fake.test/<scenario>) and it honours the
-# flags Gravix passes: -J, -f, -P home:/temp:, -o, --playlist-items.
+# flags Gravix passes: -J, -f, -P home:/temp:, -o, --playlist-items, --proxy.
 set -u
 
 if [ "${1:-}" = "--version" ]; then echo "2099.01.01"; exit 0; fi
 
-json=0 format="" home="" temp="" template="" items="1" url=""
+json=0 format="" home="" temp="" template="" items="1" url="" proxy="unset"
 while [ $# -gt 0 ]; do
   case "$1" in
     -J) json=1 ;;
@@ -14,6 +14,7 @@ while [ $# -gt 0 ]; do
     -P) case "$2" in home:*) home="${2#home:}" ;; temp:*) temp="${2#temp:}" ;; esac; shift ;;
     -o) template="$2"; shift ;;
     --playlist-items) items="$2"; shift ;;
+    --proxy) proxy="${2:-direct}"; shift ;;
     --) url="$2"; break ;;
   esac
   shift
@@ -22,6 +23,10 @@ scenario="${url##*/}"
 
 if [ "$json" = 1 ]; then
   case "$scenario" in
+    # The title reports the --proxy value: unset, direct (empty) or the URL.
+    proxy) echo '{"id":"proxy","title":"proxy '"$proxy"'","webpage_url":"https://fake.test/proxy","extractor_key":"Fake","formats":[{"format_id":"18","ext":"mp4","vcodec":"avc1","acodec":"mp4a"}]}' ;;
+    # A one-entry playlist whose entry is fetched again: the second run must get --proxy too.
+    playlist-proxy) echo '{"_type":"playlist","id":"pp","title":"One","entries":[{"_type":"url","id":"proxy","url":"https://fake.test/proxy"}]}' ;;
     ok) echo '{"id":"ok","title":"Fake Video","webpage_url":"https://fake.test/ok","extractor_key":"Fake","duration":10,"formats":[{"format_id":"137","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080},{"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a"}]}' ;;
     zip) echo '{"id":"zip","title":"file","direct":true,"ext":"unknown_video","format_id":"0","webpage_url":"https://fake.test/zip"}' ;;
     playlist1) echo '{"_type":"playlist","id":"p1","title":"One","entries":[{"_type":"url","id":"ok","url":"https://fake.test/ok"}]}' ;;
@@ -39,9 +44,10 @@ case "$items" in *-*) requested=$(( ${items#*-} - ${items%-*} + 1 )) ;; esac
 actual=1; [ "$scenario" = playlist2 ] && actual=2
 n_entries=$(( requested < actual ? requested : actual ))
 
+title="Fake Video"
 start() { # start <format_id> <fids-json> <sizes-json>; n_entries from $entries (NA outside playlists)
-  printf 'GRAVIX_START {"format_id":"%s","title":"Fake Video","id":"%s","duration":10,"thumbnail":NA,"extractor":"Fake","is_live":false,"playlist_index":NA,"n_entries":%s,"direct":NA,"ext":"mp4","filename":"x","fids":%s,"sizes":%s,"approx":NA,"size":NA,"size_approx":NA}\n' \
-    "$1" "$scenario" "${entries:-NA}" "$2" "$3"
+  printf 'GRAVIX_START {"format_id":"%s","title":"%s","id":"%s","duration":10,"thumbnail":NA,"extractor":"Fake","is_live":false,"playlist_index":NA,"n_entries":%s,"direct":NA,"ext":"mp4","filename":"x","fids":%s,"sizes":%s,"approx":NA,"size":NA,"size_approx":NA}\n' \
+    "$1" "$title" "$scenario" "${entries:-NA}" "$2" "$3"
 }
 progress() { # progress <status> <fmt> <downloaded|NA> <total>
   printf 'GRAVIX_PROGRESS {"status":"%s","fmt":"%s","downloaded":%s,"total":%s,"estimate":NA,"speed":1000,"eta":1}\n' "$1" "$2" "$3" "$4"
@@ -74,6 +80,7 @@ two_streams() {
 
 case "$scenario" in
   ok) two_streams ;;
+  proxy) title="proxy $proxy"; two_streams ;;
   slow)
     # Progress over about a second, so several 250 ms batches go out.
     start 137+140 '["137","140"]' '[900,100]'

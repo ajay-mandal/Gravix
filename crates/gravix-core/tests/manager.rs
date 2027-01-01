@@ -1477,4 +1477,198 @@ mod files {
 
         assert!(env.manager.update_settings(s).await.is_ok());
     }
+
+    mod proxy {
+        use gravix_core::ProxySetting;
+
+        use super::*;
+
+        fn manual(url: &str) -> ProxySetting {
+            ProxySetting::Manual { url: url.into() }
+        }
+
+        impl Env {
+            /// The test server's `host:port`.
+            fn server_addr(&self) -> &str {
+                self.server.base.trim_start_matches("http://")
+            }
+
+            async fn set_proxy(&self, proxy: ProxySetting) {
+                let s = Settings {
+                    proxy,
+                    ..self.manager.settings().await
+                };
+                self.manager.update_settings(s).await.unwrap();
+            }
+
+            /// How each request for `path` reached the server.
+            fn vias(&self, path: &str) -> Vec<Option<String>> {
+                self.server.requests(path).into_iter().map(|l| l.via).collect()
+            }
+
+            /// Download `url` (served as `/app.bin`) and return how it was reached.
+            async fn download_app(&mut self, url: &str) -> Vec<Option<String>> {
+                self.server.file("/app.bin", Resource::new(MIB));
+                let d = self.start_url(url).await;
+                self.wait_for(&d.id, DownloadState::Completed).await;
+                let mut vias = self.vias("/app.bin");
+                vias.dedup();
+                vias
+            }
+        }
+
+        /// The test server is also the proxy: it serves the path of a request
+        /// for another host, so the file only arrives through the proxy.
+        #[rstest::rstest]
+        #[case::http("http://{addr}", "http://files.invalid/app.bin", "http://files.invalid")]
+        #[case::socks5h(
+            "socks5h://{addr}",
+            "http://files.invalid/app.bin",
+            "socks5://files.invalid:80"
+        )]
+        #[case::socks5("socks5://{addr}", "http://127.0.0.1:9/app.bin", "socks5://127.0.0.1:9")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn manual_proxy_carries_file_downloads(
+            #[case] proxy: &str,
+            #[case] url: &str,
+            #[case] via: &str,
+        ) {
+            let mut env = env().await;
+            env.set_proxy(manual(&proxy.replace("{addr}", env.server_addr())))
+                .await;
+
+            assert_eq!(env.download_app(url).await, [Some(via.to_owned())]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn turning_the_proxy_off_connects_directly() {
+            let mut env = env().await;
+            env.set_proxy(manual(&env.server.base)).await;
+            env.set_proxy(ProxySetting::None).await;
+            let url = env.server.url("/app.bin");
+
+            assert_eq!(env.download_app(&url).await, [None]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn saved_proxy_applies_after_a_restart() {
+            let env = env().await;
+            env.set_proxy(manual(&env.server.base)).await;
+            let mut env = env.reopen().await;
+
+            assert_eq!(
+                env.download_app("http://files.invalid/app.bin").await,
+                [Some("http://files.invalid".to_owned())]
+            );
+        }
+
+        /// A stored proxy the check refuses (the database edited by hand, or a
+        /// stricter check in a later version) still lets the app open: it
+        /// connects as the system settings say until the setting is fixed.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn unusable_saved_proxy_falls_back_to_the_systems() {
+            let env = env().await;
+            rusqlite::Connection::open(env.data.join("gravix.db"))
+                .unwrap()
+                .execute(
+                    "UPDATE settings SET value = json_set(value, '$.proxy', \
+                     json('{\"mode\":\"manual\",\"url\":\"ftp://127.0.0.1:21\"}'))",
+                    [],
+                )
+                .unwrap();
+            let mut env = env.reopen().await;
+            let url = env.server.url("/app.bin");
+
+            assert_eq!(env.download_app(&url).await, [None]);
+        }
+
+        /// The fake yt-dlp names the `--proxy` it got in the title: fetching a
+        /// page, fetching a playlist's entry again, and downloading.
+        #[rstest::rstest]
+        #[case::system(None, "proxy unset")]
+        #[case::none(Some(ProxySetting::None), "proxy direct")]
+        #[case::manual(Some(manual("socks5h://127.0.0.1:1080")), "proxy socks5h://127.0.0.1:1080")]
+        #[case::manual_padded(Some(manual(" socks5h://127.0.0.1:1080 ")), "proxy socks5h://127.0.0.1:1080")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn proxy_setting_reaches_yt_dlp(#[case] proxy: Option<ProxySetting>, #[case] title: &str) {
+            let mut env = env().await;
+            if let Some(proxy) = proxy {
+                env.set_proxy(proxy).await;
+            }
+            // No proxy listens at 1080: the probe ahead of yt-dlp fails and
+            // leaves the page to yt-dlp.
+            let url = env.url("proxy");
+
+            let page = env.manager.fetch_metadata(&url).await.unwrap().title;
+            let entry = env
+                .manager
+                .fetch_metadata(&env.url("playlist-proxy"))
+                .await
+                .unwrap()
+                .title;
+            let d = env.start("proxy").await;
+            let done = env.wait_for(&d.id, DownloadState::Completed).await.title;
+
+            let title = Some(title.to_owned());
+            assert_eq!((page, entry, done), (title.clone(), title.clone(), title));
+        }
+
+        #[rstest::rstest]
+        #[case::not_a_url("127.0.0.1:1080 proxy")]
+        #[case::no_scheme_host("http://")]
+        #[case::ftp("ftp://127.0.0.1:21")]
+        #[case::socks4("socks4://127.0.0.1:1080")]
+        #[case::no_host("socks5://:1080")]
+        #[case::one_slash("socks5:/127.0.0.1:1080")]
+        #[case::no_port("socks5://127.0.0.1")]
+        #[case::user("http://me@127.0.0.1:8080")]
+        #[case::password("http://:secret@127.0.0.1:8080")]
+        #[case::user_and_password("socks5h://me:secret@127.0.0.1:1080")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn unusable_proxy_is_refused(#[case] url: &str) {
+            let env = env().await;
+            let s = Settings {
+                proxy: manual(url),
+                ..env.manager.settings().await
+            };
+
+            assert_eq!(
+                code(env.manager.update_settings(s).await),
+                ErrorCode::InvalidSettings
+            );
+        }
+
+        /// http and https have a default port.
+        #[rstest::rstest]
+        #[case("http://127.0.0.1:8080")]
+        #[case("http://proxy.test")]
+        #[case("https://proxy.test")]
+        #[case("socks5://127.0.0.1:1080")]
+        #[case("socks5h://proxy.test:1080")]
+        #[case(" http://127.0.0.1:8080 ")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn usable_proxy_is_saved(#[case] url: &str) {
+            let env = env().await;
+            let s = Settings {
+                proxy: manual(url),
+                ..env.manager.settings().await
+            };
+
+            assert_eq!(env.manager.update_settings(s).await.unwrap().proxy, manual(url));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn refused_proxy_keeps_the_saved_settings() {
+            let env = env().await;
+            let before = env.manager.settings().await;
+            let s = Settings {
+                proxy: manual("ftp://127.0.0.1:21"),
+                max_concurrent: 5,
+                ..before.clone()
+            };
+            let _ = env.manager.update_settings(s).await;
+
+            assert_eq!(env.manager.settings().await, before);
+        }
+    }
 }

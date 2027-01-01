@@ -18,13 +18,14 @@ pub(crate) mod segments;
 
 use std::time::Duration;
 
-use reqwest::StatusCode;
 use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderValue};
+use reqwest::{StatusCode, Url};
 
 pub(crate) use limiter::Limiter;
 pub(crate) use probe::{Probe, Target, probe};
 
 use crate::error::{CoreError, ErrorCode, Result};
+use crate::model::ProxySetting;
 
 const USER_AGENT: &str = concat!("Gravix/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -32,26 +33,61 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 10;
 
-/// The client shared by every download of a manager.
+/// The client shared by every download of a manager, through `proxy`.
 ///
 /// # Errors
-/// `Unknown` when the TLS backend can't start.
-pub(crate) fn client() -> Result<reqwest::Client> {
+/// `InvalidSettings` for a proxy [`check_proxy`] refuses; `Unknown` when the
+/// TLS backend can't start.
+pub(crate) fn client(proxy: &ProxySetting) -> Result<reqwest::Client> {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
-    reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(headers)
         .connect_timeout(CONNECT_TIMEOUT)
         .read_timeout(READ_TIMEOUT)
-        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
-        .build()
-        .map_err(|e| {
-            CoreError::new(
-                ErrorCode::Unknown,
-                format!("could not start the HTTP client: {e}"),
-            )
-        })
+        .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS));
+    builder = match proxy {
+        ProxySetting::System => builder,
+        ProxySetting::None => builder.no_proxy(),
+        ProxySetting::Manual { url } => {
+            let url = check_proxy(url)?;
+            let proxy = reqwest::Proxy::all(url.as_str())
+                .map_err(|e| CoreError::new(ErrorCode::InvalidSettings, format!("unusable proxy: {e}")))?;
+            builder.proxy(proxy)
+        }
+    };
+    builder.build().map_err(|e| {
+        CoreError::new(
+            ErrorCode::Unknown,
+            format!("could not start the HTTP client: {e}"),
+        )
+    })
+}
+
+/// A manual proxy's URL: http, https, socks5 or socks5h, with a host and a
+/// port, and without a user name or password (they would be stored in the
+/// database and passed to yt-dlp on its command line).
+///
+/// # Errors
+/// `InvalidSettings`, saying what is wrong.
+pub(crate) fn check_proxy(url: &str) -> Result<Url> {
+    let invalid = |why: &str| CoreError::new(ErrorCode::InvalidSettings, format!("proxy {why}: {url}"));
+    // The parser trims spaces and refuses an empty host.
+    let parsed = Url::parse(url).map_err(|_| invalid("is not a URL"))?;
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(invalid(
+            "must start with http://, https://, socks5:// or socks5h://",
+        ));
+    }
+    // Without a host there is no port either.
+    if parsed.port_or_known_default().is_none() {
+        return Err(invalid("needs a host and a port"));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(invalid("can't include a user name or password yet"));
+    }
+    Ok(parsed)
 }
 
 /// A failure below HTTP: DNS, connect, TLS, reset, timeout.
@@ -146,7 +182,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_connection_is_a_network_error() {
-        let e = client()
+        let e = client(&ProxySetting::System)
             .unwrap()
             .get("http://127.0.0.1:9/")
             .send()

@@ -8,7 +8,7 @@ license.workspace = true
 bytes = "1.12.2"
 dirs = "7.0.0"
 libc = "0.2.192"
-reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "system-proxy"] }
+reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "system-proxy", "socks"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.158"

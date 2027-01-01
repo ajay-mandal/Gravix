@@ -125,8 +125,9 @@ flowchart TB
 - **Batched writes.** Chunks are collected into buffers of up to 256 KiB before each
   reserve/write/commit. That means fewer syscalls, fewer lock acquisitions and fewer
   `spawn_blocking` hops per byte. The buffer is reused across writes, not reallocated.
-- **One shared HTTP client** (rustls, system proxy) for every download: one TLS configuration
-  and one connection pool.
+- **One shared HTTP client** (rustls, the `proxy` setting) for every download: one TLS
+  configuration and one connection pool. It is rebuilt only when the proxy setting changes;
+  running downloads keep the client they started with.
 
 ## 6. A speed limit that doesn't cost throughput
 

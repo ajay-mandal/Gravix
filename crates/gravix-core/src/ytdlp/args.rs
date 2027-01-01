@@ -38,8 +38,9 @@ const PROGRESS_TEMPLATE: &str = concat!(
 
 const FILE_TEMPLATE: &str = "after_move:GRAVIX_FILE %(filepath)j";
 
-/// Options shared by metadata and download runs.
-fn common(tools: &ToolPaths, cookies_from_browser: Option<&str>) -> Vec<String> {
+/// Options shared by metadata and download runs. `proxy` is `--proxy`'s value:
+/// absent for the system's proxy, empty for a direct connection.
+fn common(tools: &ToolPaths, cookies_from_browser: Option<&str>, proxy: Option<&str>) -> Vec<String> {
     let mut a: Vec<String> = [
         "--ignore-config",
         "--no-update",
@@ -66,13 +67,22 @@ fn common(tools: &ToolPaths, cookies_from_browser: Option<&str>) -> Vec<String> 
         a.push("--cookies-from-browser".into());
         a.push(browser.to_string());
     }
+    if let Some(proxy) = proxy {
+        a.push("--proxy".into());
+        a.push(proxy.to_string());
+    }
     a
 }
 
 /// `yt-dlp -J`: metadata only. Playlists are listed flat (no per-entry extraction);
 /// a watch URL that also carries a playlist id returns just the video.
-pub(crate) fn metadata_args(url: &str, tools: &ToolPaths, cookies_from_browser: Option<&str>) -> Vec<String> {
-    let mut a = common(tools, cookies_from_browser);
+pub(crate) fn metadata_args(
+    url: &str,
+    tools: &ToolPaths,
+    cookies_from_browser: Option<&str>,
+    proxy: Option<&str>,
+) -> Vec<String> {
+    let mut a = common(tools, cookies_from_browser, proxy);
     a.extend(["-J", "--flat-playlist", "--no-playlist", "--", url].map(String::from));
     a
 }
@@ -89,11 +99,13 @@ pub(crate) struct DownloadSpec<'a> {
     pub work_dir: &'a Path,
     pub filename: Option<&'a str>,
     pub cookies_from_browser: Option<&'a str>,
+    /// `--proxy`'s value: absent for the system's proxy, empty for none.
+    pub proxy: Option<&'a str>,
 }
 
 /// Arguments for one download run.
 pub(crate) fn download_args(spec: &DownloadSpec<'_>, tools: &ToolPaths) -> Vec<String> {
-    let mut a = common(tools, spec.cookies_from_browser);
+    let mut a = common(tools, spec.cookies_from_browser, spec.proxy);
     let sel = selector(spec.format);
     let format = spec.resolved_format.map_or(sel.format, str::to_string);
     a.extend(["-f".to_string(), format]);
@@ -264,28 +276,28 @@ mod tests {
 
         #[test]
         fn puts_url_last() {
-            let a = metadata_args("https://e.com/-v", &tools(), None);
+            let a = metadata_args("https://e.com/-v", &tools(), None, None);
 
             assert_eq!(a.last().map(String::as_str), Some("https://e.com/-v"));
         }
 
         #[test]
         fn puts_double_dash_before_url() {
-            let a = metadata_args("https://e.com/-v", &tools(), None);
+            let a = metadata_args("https://e.com/-v", &tools(), None, None);
 
             assert_eq!(a[a.len() - 2], "--");
         }
 
         #[test]
         fn ignores_user_config() {
-            let a = metadata_args("https://e.com", &tools(), None);
+            let a = metadata_args("https://e.com", &tools(), None, None);
 
             assert!(has(&a, "--ignore-config"));
         }
 
         #[test]
         fn passes_deno_as_js_runtime() {
-            let a = metadata_args("https://e.com", &tools(), None);
+            let a = metadata_args("https://e.com", &tools(), None, None);
 
             assert_eq!(
                 value_after(&a, "--js-runtimes"),
@@ -295,7 +307,7 @@ mod tests {
 
         #[test]
         fn passes_ffmpeg_location() {
-            let a = metadata_args("https://e.com", &tools(), None);
+            let a = metadata_args("https://e.com", &tools(), None, None);
 
             assert_eq!(
                 value_after(&a, "--ffmpeg-location"),
@@ -312,14 +324,14 @@ mod tests {
                 ..Default::default()
             };
 
-            let a = metadata_args("https://e.com", &t, None);
+            let a = metadata_args("https://e.com", &t, None, None);
 
             assert!(!has(&a, flag));
         }
 
         #[test]
         fn passes_cookies_from_browser_trimmed() {
-            let a = metadata_args("https://e.com", &tools(), Some(" chrome "));
+            let a = metadata_args("https://e.com", &tools(), Some(" chrome "), None);
 
             assert_eq!(value_after(&a, "--cookies-from-browser"), Some("chrome"));
         }
@@ -328,9 +340,26 @@ mod tests {
         #[case(None)]
         #[case(Some("  "))]
         fn omits_cookies_when_unset_or_blank(#[case] browser: Option<&str>) {
-            let a = metadata_args("https://e.com", &tools(), browser);
+            let a = metadata_args("https://e.com", &tools(), browser, None);
 
             assert!(!has(&a, "--cookies-from-browser"));
+        }
+
+        /// An empty value is yt-dlp's "connect directly".
+        #[rstest]
+        #[case("socks5h://127.0.0.1:1080")]
+        #[case("")]
+        fn passes_proxy_as_given(#[case] proxy: &str) {
+            let a = metadata_args("https://e.com", &tools(), None, Some(proxy));
+
+            assert_eq!(value_after(&a, "--proxy"), Some(proxy));
+        }
+
+        #[test]
+        fn omits_proxy_when_unset() {
+            let a = metadata_args("https://e.com", &tools(), None, None);
+
+            assert!(!has(&a, "--proxy"));
         }
     }
 
@@ -346,6 +375,7 @@ mod tests {
                 work_dir: &work,
                 filename: None,
                 cookies_from_browser: None,
+                proxy: None,
             };
             download_args(&spec, &tools())
         }

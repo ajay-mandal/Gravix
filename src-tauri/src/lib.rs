@@ -380,6 +380,28 @@ mod tests {
     }
 
     #[test]
+    fn default_proxy_is_the_systems() {
+        let h = harness();
+
+        assert_eq!(
+            invoke(&h, "get_settings", json!({})).unwrap()["proxy"],
+            json!({ "mode": "system" })
+        );
+    }
+
+    #[test]
+    fn update_settings_takes_a_manual_proxy() {
+        let h = harness();
+        let mut settings = invoke(&h, "get_settings", json!({})).unwrap();
+        let proxy = json!({ "mode": "manual", "url": "socks5h://127.0.0.1:1080" });
+        settings["proxy"] = proxy.clone();
+
+        let saved = invoke(&h, "update_settings", json!({ "settings": settings })).unwrap();
+
+        assert_eq!(saved["proxy"], proxy);
+    }
+
+    #[test]
     fn update_settings_error_is_a_code_and_message_object() {
         let h = harness();
         let mut settings = invoke(&h, "get_settings", json!({})).unwrap();

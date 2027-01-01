@@ -122,6 +122,9 @@ pub struct Logged {
     pub range: Option<String>,
     pub if_range: Option<String>,
     pub accept_encoding: Option<String>,
+    /// Reached as a proxy: `http://<host>` for an HTTP proxy request,
+    /// `socks5://<host>:<port>` for a SOCKS5 connection.
+    pub via: Option<String>,
 }
 
 #[derive(Default)]
@@ -202,9 +205,46 @@ struct Request {
     path: String,
     query: Option<String>,
     headers: HashMap<String, String>,
+    via: Option<String>,
+}
+
+/// A SOCKS5 greeting and CONNECT (no authentication): answer as if connected,
+/// then serve the tunnelled HTTP request ourselves. Returns `socks5://host:port`.
+async fn socks5_handshake(sock: &mut TcpStream) -> Option<String> {
+    let mut head = [0u8; 2];
+    sock.read_exact(&mut head).await.ok()?;
+    let mut methods = vec![0u8; usize::from(head[1])];
+    sock.read_exact(&mut methods).await.ok()?;
+    sock.write_all(&[5, 0]).await.ok()?;
+    let mut req = [0u8; 4];
+    sock.read_exact(&mut req).await.ok()?;
+    let host = match req[3] {
+        1 => {
+            let mut ip = [0u8; 4];
+            sock.read_exact(&mut ip).await.ok()?;
+            std::net::Ipv4Addr::from(ip).to_string()
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            sock.read_exact(&mut len).await.ok()?;
+            let mut name = vec![0u8; usize::from(len[0])];
+            sock.read_exact(&mut name).await.ok()?;
+            String::from_utf8(name).ok()?
+        }
+        _ => return None,
+    };
+    let mut port = [0u8; 2];
+    sock.read_exact(&mut port).await.ok()?;
+    sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
+    Some(format!("socks5://{host}:{}", u16::from_be_bytes(port)))
 }
 
 async fn read_request(sock: &mut TcpStream) -> Option<Request> {
+    let mut first = [0u8; 1];
+    let mut via = None;
+    if sock.peek(&mut first).await.ok()? == 1 && first[0] == 5 {
+        via = Some(socks5_handshake(sock).await?);
+    }
     let mut buf = Vec::new();
     let mut byte = [0u8; 1024];
     while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -216,7 +256,13 @@ async fn read_request(sock: &mut TcpStream) -> Option<Request> {
     }
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.split("\r\n");
-    let target = lines.next()?.split(' ').nth(1)?.to_string();
+    let mut target = lines.next()?.split(' ').nth(1)?.to_string();
+    // An HTTP proxy request names the whole URL: serve its path.
+    if let Some(rest) = target.strip_prefix("http://") {
+        let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+        via = Some(format!("http://{host}"));
+        target = if path.is_empty() { "/".into() } else { path.into() };
+    }
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), Some(q.to_string())),
         None => (target, None),
@@ -225,7 +271,12 @@ async fn read_request(sock: &mut TcpStream) -> Option<Request> {
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
-    Some(Request { path, query, headers })
+    Some(Request {
+        path,
+        query,
+        headers,
+        via,
+    })
 }
 
 async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<AtomicUsize>) {
@@ -240,6 +291,7 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
             range: req.headers.get("range").cloned(),
             if_range: req.headers.get("if-range").cloned(),
             accept_encoding: req.headers.get("accept-encoding").cloned(),
+            via: req.via.clone(),
         });
         let route = st.routes.get(&req.path).cloned().unwrap_or(Route::Html);
         match route {

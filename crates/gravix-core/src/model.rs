@@ -58,6 +58,37 @@ pub enum AudioFormat {
     Mp3,
 }
 
+/// How downloads reach the network: file downloads, probes and yt-dlp alike.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+#[ts(export)]
+pub enum ProxySetting {
+    /// The proxy set in the system's network settings, if any.
+    #[default]
+    System,
+    /// Always connect directly.
+    None,
+    /// This proxy: `http://`, `https://`, `socks5://` or `socks5h://` (the proxy
+    /// resolves host names) with a host and a port, e.g. `socks5h://127.0.0.1:1080`.
+    /// A user name or password is refused until they can be kept in the Keychain.
+    Manual {
+        /// The proxy's URL.
+        url: String,
+    },
+}
+
+impl ProxySetting {
+    /// yt-dlp's `--proxy` value: absent for the system's, empty for none.
+    /// Trimmed, as the HTTP client reads it.
+    pub(crate) fn yt_dlp_value(&self) -> Option<&str> {
+        match self {
+            Self::System => None,
+            Self::None => Some(""),
+            Self::Manual { url } => Some(url.trim()),
+        }
+    }
+}
+
 /// What to download. Resolved to a concrete yt-dlp format on first start, and
 /// that resolution (`Download::resolved_format`) is reused on resume.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -287,6 +318,8 @@ pub struct Settings {
     /// A finished download replaces a file of the same name instead of taking
     /// a numbered name (XDM's "overwrite existing file").
     pub overwrite_existing: bool,
+    /// The proxy for every download. A change applies from each download's next start.
+    pub proxy: ProxySetting,
     /// Used when `start_download` gets no format.
     pub default_format: FormatChoice,
     /// Pass the browser's cookies to yt-dlp ("chrome", "firefox", "safari", "brave", "edge"),
@@ -312,6 +345,7 @@ impl Default for Settings {
             max_segments: 8,
             speed_limit: 0,
             overwrite_existing: false,
+            proxy: ProxySetting::System,
             default_format: FormatChoice::Default,
             cookies_from_browser: None,
             yt_dlp_path: None,
