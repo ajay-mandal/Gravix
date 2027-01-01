@@ -774,8 +774,9 @@ impl Inner {
     /// proxy, whose connections no verified download shares.
     async fn client(&self, ignore_certificate_errors: bool) -> Result<reqwest::Client> {
         if ignore_certificate_errors {
-            let login = self.proxy_login();
-            return http::client(&self.settings.read().await.proxy, login.as_ref(), true);
+            // Under the guard, so a proxy change can't pair this proxy with another's login.
+            let settings = self.settings.read().await;
+            return http::client(&settings.proxy, self.proxy_login().as_ref(), true);
         }
         Ok(self
             .client
