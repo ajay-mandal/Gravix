@@ -384,7 +384,8 @@ Verified:
   - The SHA-256 matches a plain `curl` download.
 
 Follow-ups (not in this phase):
-- **yt-dlp for file links.** `start_download` still requires yt-dlp, even for file links.
+- **yt-dlp for file links.** Done: `start_download` accepts a plain file link when yt-dlp or
+  ffmpeg is missing (it probes only then); a page link is still refused with `tool_missing`.
 - **Not yet migrated from the MVP list.**
   - Basic/Digest auth and Keychain (2.7)
   - manual HTTP/SOCKS proxy (2.8; the system proxy works)

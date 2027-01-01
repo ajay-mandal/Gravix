@@ -54,6 +54,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
     - `{ kind: "formatId", id: "137" }`: an id from `MediaInfo.formats`. A video-only id is merged with the best audio automatically.
   - `outputDir`: an absolute folder. Defaults to the download-folder setting.
   - `filename`: without extension. For a file, the server's extension is kept.
+  - A plain file link starts even when yt-dlp or ffmpeg is missing (the engine needs neither); a page link then fails with `tool_missing`.
 
   The first start requests the URL to decide who downloads it, and records the decision in `Download.kind`:
   - `"file"`: Gravix's own engine, with up to `maxSegments` connections. `format` is ignored. The exception is an audio or video file with an `audioOnly` format, which goes to yt-dlp for conversion.

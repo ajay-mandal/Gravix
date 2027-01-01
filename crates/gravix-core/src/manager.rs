@@ -222,18 +222,29 @@ impl Manager {
         ytdlp::fetch_metadata(&url, &tools, cookies.as_deref()).await
     }
 
-    /// Queue a download of a page. It starts as soon as a slot is free.
+    /// Queue a download of a page or a plain file. It starts as soon as a slot is free.
     ///
     /// # Errors
     /// `InvalidUrl`; `ToolMissing` when yt-dlp (or ffmpeg, if the format needs
-    /// it) isn't installed; `InvalidSettings` for a relative output folder.
+    /// it) isn't installed and the link isn't a plain file; `InvalidSettings`
+    /// for a relative output folder.
     pub async fn start_download(&self, url: &str, options: DownloadOptions) -> Result<Download> {
         let inner = &self.inner;
         inner.ensure_open()?;
         let url = normalize_url(url)?;
         let settings = inner.settings.read().await.clone();
         let format = options.format.unwrap_or(settings.default_format);
-        check_tools(&*inner.tools.read().await, &format)?;
+        let tools = check_tools(&*inner.tools.read().await, &format);
+        if let Err(e) = tools {
+            // A plain file goes to the engine, which needs neither tool.
+            let probe = match Url::parse(&url) {
+                Ok(parsed) => http::probe(&inner.client, &parsed).await,
+                Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
+            };
+            if route(&probe, &format) != Some(Target::File) {
+                return Err(e);
+            }
+        }
         let output_dir = non_blank(options.output_dir).unwrap_or(settings.download_dir);
         if !Path::new(&output_dir).is_absolute() {
             return Err(CoreError::new(
@@ -628,8 +639,7 @@ impl Inner {
                 },
                 Err(e) => Err(CoreError::new(ErrorCode::InvalidUrl, e.to_string())),
             };
-            let audio_only = matches!(d.format, FormatChoice::AudioOnly { .. });
-            let target = probe.as_ref().ok().and_then(|p| p.target(audio_only));
+            let target = route(&probe, &d.format);
             match (kind, target) {
                 // Once a file, always the engine: a failed probe keeps the part file.
                 (Some(DownloadKind::File), _) | (None, Some(Target::File)) => {
@@ -916,6 +926,13 @@ async fn ticker(weak: Weak<Inner>) {
 
 async fn wait_done(mut done: watch::Receiver<bool>) {
     let _ = done.wait_for(|d| *d).await;
+}
+
+/// Where a probed link goes: the engine (`File`) or yt-dlp (`Page`); `None`
+/// when the probe says neither.
+fn route(probe: &Result<Probe>, format: &FormatChoice) -> Option<Target> {
+    let audio_only = matches!(format, FormatChoice::AudioOnly { .. });
+    probe.as_ref().ok().and_then(|p| p.target(audio_only))
 }
 
 /// yt-dlp must exist, and ffmpeg too when the format merges or converts.

@@ -770,6 +770,72 @@ mod files {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn file_link_starts_without_yt_dlp() {
+        let mut env = env_with(|s| Settings {
+            yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+            ..s
+        })
+        .await;
+        let url = env.server.file("/files/app.dmg", Resource::new(MIB));
+        let d = env.start_url(&url).await;
+
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert!(std::fs::read(env.out.join("app.dmg")).unwrap() == body(MIB));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn file_link_starts_without_ffmpeg() {
+        let mut env = env_with(|s| Settings {
+            ffmpeg_path: Some("/nonexistent/ffmpeg".into()),
+            ..s
+        })
+        .await;
+        let url = env.server.file("/files/app.dmg", Resource::new(MIB));
+        let d = env.start_url(&url).await;
+
+        env.wait_for(&d.id, DownloadState::Completed).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_link_without_yt_dlp_is_refused() {
+        let env = env_with(|s| Settings {
+            yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+            ..s
+        })
+        .await;
+
+        let result = env
+            .manager
+            .start_download(&env.url("ok"), DownloadOptions::default())
+            .await;
+
+        assert_eq!(code(result), ErrorCode::ToolMissing);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn audio_file_as_audio_only_without_yt_dlp_is_refused() {
+        let env = env_with(|s| Settings {
+            yt_dlp_path: Some("/nonexistent/yt-dlp".into()),
+            ..s
+        })
+        .await;
+        let mut r = Resource::new(MIB);
+        r.content_type = "audio/mpeg".into();
+        let url = env.server.file("/files/song.mp3", r);
+        let opts = DownloadOptions {
+            format: Some(FormatChoice::AudioOnly {
+                format: AudioFormat::Best,
+            }),
+            ..DownloadOptions::default()
+        };
+
+        let result = env.manager.start_download(&url, opts).await;
+
+        assert_eq!(code(result), ErrorCode::ToolMissing);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn page_link_goes_to_yt_dlp() {
         let mut env = env().await;
         let d = env.start("ok").await;
