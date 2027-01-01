@@ -1,6 +1,6 @@
 # Gravix Phase 1: backend core implementation plan
 
-Status: plan, awaiting approval. Date: 2027-01-01.
+Status: built 2027-01-01, with all six "done" checks passing (see §13). Plan date: 2027-01-01.
 
 ## 1. Goal and "done"
 
@@ -66,8 +66,9 @@ crates/gravix-core/        library, no Tauri dependency
   src/ytdlp/args.rs        argv builders, format selectors, output template
   src/ytdlp/parse.rs       marker-line parser, -J parser, stderr → ErrorCode
   src/progress.rs          combine per-stream progress into one percent/ETA
-  src/process.rs           spawn in own process group; stop = SIGINT → SIGTERM → SIGKILL
+  src/process.rs           spawn in own process group; stop = SIGTERM → 3 s → SIGKILL
   src/store.rs             SQLite: downloads, settings; migrations; recovery queries
+  src/lifecycle.rs         transition_allowed(state, action)
   src/manager.rs           Manager: public API, queue, concurrency, job runner, ticker
   tests/fixtures/          trimmed real -J output, fake-yt-dlp script
   tests/manager.rs         integration tests against the fake yt-dlp
@@ -193,7 +194,7 @@ Anything else returns `invalid_state`. All of it is checked in one `transition_a
   - `fetch_metadata` unwraps a one-entry playlist, re-extracting the entry so its formats are returned.
   - `direct` with a non-media extension (e.g. `unknown_video`) → `unsupported_url`, at metadata time and at start.
   - `is_live` → `live_stream`.
-  - `--playlist-items 1` as a backstop.
+  - `--playlist-items 1-2`, not `1`: yt-dlp's `n_entries` counts the *requested* items (verified: 1 with `1`, 2 with `1-2` on a 182-entry playlist), so only `1-2` lets entry 1 reveal a playlist. Entry 1 is then rejected before entry 2 starts.
 - **Stopping a download:** each job runs in its own process group (`process_group(0)`).
   - Stop sends `SIGTERM` to the whole group, waits 3 s, then sends `SIGKILL`.
   - While waiting, the leader is reaped so its zombie isn't mistaken for a live process.
@@ -265,3 +266,53 @@ Each checkpoint is a natural commit point on `development`. I won't commit or pu
 - Cookies from the browser: off by default; a setting turns it on when a site demands login or a bot check.
 - The CLI uses its own data folder (`…/dev.gravix.desktop/cli`), so it never fights the running app over the same database.
 - Licence: still your open decision (D1 in the migration plan); none is set in the manifests.
+
+## 13. Build results and follow-ups (2027-01-01)
+
+**Checks run:**
+- `cargo clippy --all-targets --all-features --locked -- -D warnings`: clean.
+- `cargo test --workspace`: 349 tests pass:
+  - 286 core unit tests, including crash recovery against a live fake process
+  - 42 integration tests against `tests/fixtures/fake-yt-dlp`
+  - 17 Tauri IPC tests: every command, plus the event bridge end to end with the fake yt-dlp
+  - 4 CLI/doc tests
+- Mutation sweep over the guards: every mutant is caught:
+  - playlist, direct-link and live checks; `--playlist-items 1-2`
+  - pending-progress clear; unique-name reservation
+  - orphan kill; cancel-after-stop; URL host check; finished-stream sizing
+- Live, through the CLI:
+  - YouTube and Dailymotion (HLS) download, and ffprobe shows H.264 + AAC for both.
+  - Pausing a 170 MB YouTube download with SIGINT leaves no yt-dlp or ffmpeg. Resume continued from 4.1 MB, and its first tick was 4.69 MB.
+  - After the CLI was killed, reopening marked the row `paused`, and resume continued from 82 MB to completion.
+  - `env -i HOME=$HOME PATH=/usr/bin:/bin` finds all three tools and downloads.
+- Every format choice works on YouTube, and ffprobe confirms each:
+  - `mp3` and `m4a` give audio only; `audio` keeps the original Opus.
+  - `best` gives AV1 + Opus in MKV.
+  - A video-only id (`133`) gets merged with audio.
+- The desktop app:
+  - The placeholder page shows tool versions returned by `tools_status` over real IPC.
+  - A download started from the page shows live `progress` and `download-updated` events.
+  - Quitting through AppKit while downloading runs `RunEvent::Exit` → `shutdown()`: the row is `paused` and no yt-dlp is left.
+  - A second copy logs `busy` and exits with code 1.
+
+**Changed from the plan during the build:**
+- `--playlist-items 1-2` (see §7).
+- The final state is published and the job deregistered under one lock, so `retry`/`resume` right after a `failed` event never sees "still running".
+- stdout and stderr are read lossily, so a non-UTF-8 byte can't stall a job.
+- A `fetch_metadata` one-entry playlist whose entry already carries formats is parsed directly, with no second run.
+- The CLI pauses on SIGTERM as well as Ctrl-C.
+- The placeholder page shows tool status.
+- The Tauri app opens the manager between `build()` and `run()`, not in a `setup` hook. Tauri panics when a setup hook fails (verified: a second copy crashed with exit 134). Now `busy` or a database error logs and exits with code 1.
+- CSP adds `connect-src ipc: http://ipc.localhost` for Tauri's IPC transport.
+- `cancel` clears a failed download's error.
+- **Dropped:** the `#[ignore]` live tests from §10. Live coverage is the manual CLI and app runs listed above, because network tests against real sites are flaky by nature. Add them later if CI gets a network lane.
+
+**Follow-ups (not done; outside phase 1):**
+- A format whose audio codec yt-dlp doesn't know (e.g. archive.org MP4s) reports `hasAudio: false`. The UI may need a third "unknown" state. `FormatId` selection is unaffected, because `acodec!=?none` lets unknown through.
+- Vimeo now needs a login for most videos. It works only with `cookiesFromBrowser` set.
+- Windows:
+  - `rename` onto the reserved name fails when the target exists, so the move needs `MoveFileEx`/replace.
+  - Process groups need job objects.
+  - Orphan detection needs a replacement for `ps`.
+- YouTube sometimes answers HTTP 403 mid-download (seen once in the app at 9.8 MB). Gravix reports `forbidden`, and the download is resumable. If it gets frequent, look at yt-dlp's PO-token / client options.
+- A second app copy exits with a log line. A single-instance plugin that focuses the running window would be friendlier.

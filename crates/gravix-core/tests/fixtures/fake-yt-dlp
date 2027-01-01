@@ -1,0 +1,137 @@
+#!/bin/bash
+# Stand-in for yt-dlp in the integration tests. Behaviour is picked by the
+# URL's last path segment (https://fake.test/<scenario>) and it honours the
+# flags Gravix passes: -J, -f, -P home:/temp:, -o, --playlist-items.
+set -u
+
+if [ "${1:-}" = "--version" ]; then echo "2099.01.01"; exit 0; fi
+
+json=0 format="" home="" temp="" template="" items="1" url=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -J) json=1 ;;
+    -f) format="$2"; shift ;;
+    -P) case "$2" in home:*) home="${2#home:}" ;; temp:*) temp="${2#temp:}" ;; esac; shift ;;
+    -o) template="$2"; shift ;;
+    --playlist-items) items="$2"; shift ;;
+    --) url="$2"; break ;;
+  esac
+  shift
+done
+scenario="${url##*/}"
+
+if [ "$json" = 1 ]; then
+  case "$scenario" in
+    ok) echo '{"id":"ok","title":"Fake Video","webpage_url":"https://fake.test/ok","extractor_key":"Fake","duration":10,"formats":[{"format_id":"137","ext":"mp4","vcodec":"avc1","acodec":"none","height":1080},{"format_id":"140","ext":"m4a","vcodec":"none","acodec":"mp4a"}]}' ;;
+    zip) echo '{"id":"zip","title":"file","direct":true,"ext":"unknown_video","format_id":"0","webpage_url":"https://fake.test/zip"}' ;;
+    playlist1) echo '{"_type":"playlist","id":"p1","title":"One","entries":[{"_type":"url","id":"ok","url":"https://fake.test/ok"}]}' ;;
+    playlist2) echo '{"_type":"playlist","id":"p2","title":"Two","entries":[{"_type":"url","id":"a","url":"https://fake.test/ok"},{"_type":"url","id":"b","url":"https://fake.test/ok"}]}' ;;
+    private) echo "ERROR: [fake] private: Private video. Sign in if you've been granted access" >&2; exit 1 ;;
+    *) echo "ERROR: Unsupported URL: $url" >&2; exit 1 ;;
+  esac
+  exit 0
+fi
+
+# yt-dlp's n_entries: how many of the requested items exist ("1-2" on a
+# one-entry playlist -> 1, on a longer one -> 2).
+requested=1
+case "$items" in *-*) requested=$(( ${items#*-} - ${items%-*} + 1 )) ;; esac
+actual=1; [ "$scenario" = playlist2 ] && actual=2
+n_entries=$(( requested < actual ? requested : actual ))
+
+start() { # start <format_id> <fids-json> <sizes-json>; n_entries from $entries (NA outside playlists)
+  printf 'GRAVIX_START {"format_id":"%s","title":"Fake Video","id":"%s","duration":10,"thumbnail":NA,"extractor":"Fake","is_live":false,"playlist_index":NA,"n_entries":%s,"direct":NA,"ext":"mp4","filename":"x","fids":%s,"sizes":%s,"approx":NA,"size":NA,"size_approx":NA}\n' \
+    "$1" "$scenario" "${entries:-NA}" "$2" "$3"
+}
+progress() { # progress <status> <fmt> <downloaded|NA> <total>
+  printf 'GRAVIX_PROGRESS {"status":"%s","fmt":"%s","downloaded":%s,"total":%s,"estimate":NA,"speed":1000,"eta":1}\n' "$1" "$2" "$3" "$4"
+}
+finish() { # write the finished file into home and report it
+  local name
+  case "$template" in
+    "%(title)"*) name="Fake Video [$scenario].mp4" ;;
+    *) name="${template//%(ext)s/mp4}"; name="${name//%%/%}" ;;
+  esac
+  mkdir -p "$home"
+  printf 'media' > "$home/$name"
+  printf 'GRAVIX_FILE "%s"\n' "$home/$name"
+  exit 0
+}
+hang() { # record this process group's pids, then wait forever (like ffmpeg merging)
+  sleep 300 &
+  echo "$$ $!" > "$temp/pids"
+  while :; do sleep 0.05; done
+}
+two_streams() {
+  start 137+140 '["137","140"]' '[900,100]'
+  progress downloading 137 450 900; sleep 0.05
+  progress finished 137 900 900
+  progress downloading 140 50 100; sleep 0.05
+  progress finished 140 100 100
+  sleep 0.1
+  finish
+}
+
+case "$scenario" in
+  ok) two_streams ;;
+  slow)
+    # Progress over about a second, so several 250 ms batches go out.
+    start 137+140 '["137","140"]' '[900,100]'
+    for n in 100 200 300 400 500 600 700 800; do progress downloading 137 $n 900; sleep 0.12; done
+    progress finished 137 900 900
+    progress finished 140 100 100
+    finish ;;
+  quick|quick-fail)
+    # Exit straight after the last progress line, inside one 250 ms progress
+    # batch, so the final state races a still-pending progress update.
+    start 137+140 '["137","140"]' '[900,100]'
+    progress finished 137 900 900
+    progress downloading 140 50 100
+    [ "$scenario" = quick-fail ] && { echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2; exit 1; }
+    progress finished 140 100 100
+    finish ;;
+  bad-utf8)
+    printf 'noise \377 here\n'; printf 'warn \377\n' >&2
+    two_streams ;;
+  private)
+    echo "ERROR: [fake] private: Private video. Sign in if you've been granted access" >&2; exit 1 ;;
+  fail-after-start)
+    start 137+140 '["137","140"]' '[900,100]'
+    echo "ERROR: unable to download video data: HTTP Error 403: Forbidden" >&2; exit 1 ;;
+  hang)
+    start 137+140 '["137","140"]' '[900,100]'
+    progress downloading 137 10 900
+    hang ;;
+  resumable)
+    # Logged beside the work folder, which is deleted on completion.
+    echo "$format" >> "${temp%/}.formats"
+    if [ ! -e "$temp/part" ]; then
+      start 137+140 '["137","140"]' '[900,100]'
+      progress finished 137 900 900
+      progress downloading 140 10 100
+      touch "$temp/part"
+      hang
+    else
+      # Resumed during the second stream: the first is already on disk and
+      # yt-dlp reports it finished without a byte count.
+      start 137+140 '["137","140"]' '[900,100]'
+      progress finished 137 NA 900
+      progress downloading 140 60 100; sleep 0.05
+      progress finished 140 100 100
+      sleep 0.1
+      finish
+    fi ;;
+  playlist1|playlist2)
+    # Sleep before the start line too: the job must be stoppable while yt-dlp extracts.
+    entries=$n_entries
+    sleep 1
+    two_streams ;;
+  zip)
+    printf 'GRAVIX_START {"format_id":"0","title":"file","id":"zip","direct":true,"ext":"unknown_video","fids":NA,"sizes":NA,"approx":NA,"size":100,"size_approx":NA}\n'
+    sleep 1; finish ;;
+  live)
+    printf 'GRAVIX_START {"format_id":"95","title":"Live","id":"live","is_live":true,"fids":NA,"sizes":NA,"approx":NA,"size":NA,"size_approx":NA}\n'
+    sleep 1; finish ;;
+  *)
+    echo "ERROR: Unsupported URL: $url" >&2; exit 1 ;;
+esac

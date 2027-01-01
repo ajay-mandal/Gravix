@@ -1,14 +1,48 @@
-pub fn add(left: u64, right: u64) -> u64 {
-    left + right
-}
+//! Gravix core: download media pages with yt-dlp, track progress, persist
+//! state in SQLite. No Tauri dependency; the desktop app and the `gravix` CLI
+//! are thin layers over [`Manager`].
+//!
+//! ```no_run
+//! # async fn demo() -> gravix_core::Result<()> {
+//! use gravix_core::{DownloadOptions, Manager};
+//!
+//! let manager = Manager::open(std::path::Path::new("/tmp/gravix-data")).await?;
+//! let mut events = manager.subscribe();
+//! let download = manager.start_download("https://www.youtube.com/watch?v=jNQXAC9IVRw", DownloadOptions::default()).await?;
+//! while let Ok(event) = events.recv().await {
+//!     println!("{event:?}");
+//! }
+//! # let _ = download;
+//! # Ok(())
+//! # }
+//! ```
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+#![warn(missing_docs)]
 
-    #[test]
-    fn it_works() {
-        let result = add(2, 2);
-        assert_eq!(result, 4);
-    }
+mod error;
+mod lifecycle;
+mod manager;
+mod model;
+mod process;
+mod progress;
+mod store;
+mod tools;
+mod url;
+mod ytdlp;
+
+pub use error::{CoreError, ErrorCode, Result};
+pub use manager::{Manager, read_downloads};
+pub use model::{
+    AudioFormat, CoreEvent, Download, DownloadOptions, DownloadState, FormatChoice, MediaFormat, MediaInfo,
+    MediaKind, PlaylistEntry, ProgressUpdate, Settings, ToolInfo, ToolsStatus,
+};
+
+/// Event names the desktop app emits to the frontend, one per [`CoreEvent`] variant.
+pub mod events {
+    /// Payload: [`crate::Download`]. Added, changed state, metadata resolved, finished.
+    pub const DOWNLOAD_UPDATED: &str = "gravix://download-updated";
+    /// Payload: `{ id }`. Removed from the list.
+    pub const DOWNLOAD_REMOVED: &str = "gravix://download-removed";
+    /// Payload: [`crate::ProgressUpdate`]`[]`, at most every 250 ms.
+    pub const PROGRESS: &str = "gravix://progress";
 }

@@ -41,6 +41,8 @@ pub enum ErrorCode {
     Storage,
     /// Local file-system error.
     Io,
+    /// Another Gravix process is using this data folder.
+    Busy,
     /// Anything else; see the message.
     Unknown,
 }
@@ -50,19 +52,27 @@ pub enum ErrorCode {
 #[error("{message}")]
 #[ts(export)]
 pub struct CoreError {
+    /// What went wrong, for code.
     pub code: ErrorCode,
+    /// What went wrong, for people.
     pub message: String,
 }
 
 impl CoreError {
+    /// Builds an error from a code and a human-readable message.
     pub fn new(code: ErrorCode, message: impl Into<String>) -> Self {
-        Self { code, message: message.into() }
+        Self {
+            code,
+            message: message.into(),
+        }
     }
 
+    /// `NotFound` for a download id.
     pub fn not_found(id: &str) -> Self {
         Self::new(ErrorCode::NotFound, format!("no download with id {id}"))
     }
 
+    /// `InvalidState` with an explanation.
     pub fn invalid_state(msg: impl Into<String>) -> Self {
         Self::new(ErrorCode::InvalidState, msg)
     }
@@ -91,4 +101,37 @@ impl From<std::io::Error> for CoreError {
     }
 }
 
+/// Result alias used throughout the crate.
 pub type Result<T> = std::result::Result<T, CoreError>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    mod from_io_error {
+        use super::*;
+
+        #[test]
+        fn maps_no_space_left_to_disk_full() {
+            let err = CoreError::from(std::io::Error::from_raw_os_error(libc::ENOSPC));
+
+            assert_eq!(err.code, ErrorCode::DiskFull);
+        }
+
+        #[test]
+        fn maps_other_errors_to_io() {
+            let err = CoreError::from(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+
+            assert_eq!(err.code, ErrorCode::Io);
+        }
+    }
+
+    #[test]
+    fn serializes_as_code_and_message_object() {
+        let err = CoreError::new(ErrorCode::NotFound, "gone");
+
+        let json = serde_json::to_string(&err).unwrap();
+
+        assert_eq!(json, r#"{"code":"not_found","message":"gone"}"#);
+    }
+}

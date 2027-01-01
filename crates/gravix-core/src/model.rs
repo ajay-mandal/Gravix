@@ -23,9 +23,13 @@ pub enum DownloadState {
     Downloading,
     /// All streams downloaded; merging / converting with ffmpeg.
     Processing,
+    /// Stopped by the user or by an app restart; partial data is kept.
     Paused,
+    /// The file is in the destination folder.
     Completed,
+    /// yt-dlp failed; see `Download::error`.
     Failed,
+    /// Stopped by the user; partial data deleted.
     Canceled,
 }
 
@@ -35,6 +39,7 @@ impl DownloadState {
         matches!(self, Self::Starting | Self::Downloading | Self::Processing)
     }
 
+    /// No further work happens unless the user resumes or retries.
     pub fn is_terminal(self) -> bool {
         matches!(self, Self::Completed | Self::Failed | Self::Canceled)
     }
@@ -55,26 +60,31 @@ pub enum AudioFormat {
 
 /// What to download. Resolved to a concrete yt-dlp format on first start, and
 /// that resolution (`Download::resolved_format`) is reused on resume.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 #[ts(export)]
 pub enum FormatChoice {
     /// Best H.264 + AAC MP4 that plays everywhere (QuickTime, Windows); up to 1080p on YouTube.
+    #[default]
     Default,
     /// Highest quality available (may be VP9/AV1; MP4 when possible, else MKV).
     Best,
     /// Best quality not taller than `height` pixels, preferring MP4/H.264.
-    MaxHeight { height: u32 },
+    MaxHeight {
+        /// Maximum video height in pixels.
+        height: u32,
+    },
     /// Audio only.
-    AudioOnly { format: AudioFormat },
+    AudioOnly {
+        /// Output audio format.
+        format: AudioFormat,
+    },
     /// An exact yt-dlp format id from `MediaInfo::formats`, e.g. `"137+140"` or `"22"`.
-    FormatId { id: String },
-}
-
-impl Default for FormatChoice {
-    fn default() -> Self {
-        Self::Default
-    }
+    /// A format without audio is merged with the best audio stream.
+    FormatId {
+        /// yt-dlp format id.
+        id: String,
+    },
 }
 
 /// Optional parameters for `start_download`. Everything has a sensible default.
@@ -98,10 +108,13 @@ pub struct DownloadOptions {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct Download {
+    /// Gravix's own id (UUID v4).
     pub id: String,
     /// The page URL the user pasted (never the expiring media URL).
     pub url: String,
+    /// Media title, known once metadata is resolved.
     pub title: Option<String>,
+    /// Thumbnail image URL.
     pub thumbnail: Option<String>,
     /// yt-dlp extractor name, e.g. "Youtube", "Vimeo".
     pub extractor: Option<String>,
@@ -109,22 +122,58 @@ pub struct Download {
     pub media_id: Option<String>,
     /// Seconds.
     pub duration: Option<f64>,
+    /// What the user asked for.
     pub format: FormatChoice,
     /// Concrete yt-dlp format picked on first start, e.g. "137+140".
     pub resolved_format: Option<String>,
+    /// Destination folder.
     pub output_dir: String,
+    /// User-chosen file name without extension, if any.
     pub filename: Option<String>,
     /// Final file, set when completed.
     pub file_path: Option<String>,
+    /// Lifecycle state.
     pub state: DownloadState,
+    /// Why the download failed (only in `failed`).
     pub error: Option<CoreError>,
+    /// Bytes downloaded across all streams.
     pub downloaded_bytes: u64,
     /// May be an estimate (HLS/DASH) or unknown.
     pub total_bytes: Option<u64>,
     /// Unix epoch milliseconds.
     pub created_at: i64,
+    /// Unix epoch milliseconds of the last change.
     pub updated_at: i64,
+    /// Unix epoch milliseconds when it completed.
     pub completed_at: Option<i64>,
+}
+
+#[cfg(test)]
+impl Download {
+    /// A minimal download for tests.
+    pub(crate) fn sample(id: &str, created_at: i64, state: DownloadState) -> Self {
+        Self {
+            id: id.into(),
+            url: "https://e.com/v".into(),
+            title: None,
+            thumbnail: None,
+            extractor: None,
+            media_id: None,
+            duration: None,
+            format: FormatChoice::Default,
+            resolved_format: None,
+            output_dir: "/tmp".into(),
+            filename: None,
+            file_path: None,
+            state,
+            error: None,
+            downloaded_bytes: 0,
+            total_bytes: None,
+            created_at,
+            updated_at: created_at,
+            completed_at: None,
+        }
+    }
 }
 
 /// Live progress for one active download, delivered in batches (~4 per second).
@@ -132,9 +181,13 @@ pub struct Download {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ProgressUpdate {
+    /// Download id.
     pub id: String,
+    /// `downloading` or `processing`.
     pub state: DownloadState,
+    /// Bytes downloaded across all streams.
     pub downloaded_bytes: u64,
+    /// Expected total across all streams, when known.
     pub total_bytes: Option<u64>,
     /// 0–100 across all streams of the download.
     pub percent: Option<f64>,
@@ -144,6 +197,7 @@ pub struct ProgressUpdate {
     pub eta: Option<u64>,
     /// 1-based index of the stream being downloaded (video and audio are separate streams).
     pub stream_index: u32,
+    /// Number of streams (1 for a single file, 2 for video + audio).
     pub stream_count: u32,
 }
 
@@ -154,11 +208,20 @@ pub struct ProgressUpdate {
 #[ts(export)]
 pub enum CoreEvent {
     /// A download was added or changed state / metadata.
-    DownloadUpdated { download: Download },
+    DownloadUpdated {
+        /// The download's new state.
+        download: Box<Download>,
+    },
     /// A download was removed from the list.
-    DownloadRemoved { id: String },
+    DownloadRemoved {
+        /// Id of the removed download.
+        id: String,
+    },
     /// Batched progress for active downloads.
-    Progress { updates: Vec<ProgressUpdate> },
+    Progress {
+        /// One entry per download that changed since the last batch.
+        updates: Vec<ProgressUpdate>,
+    },
 }
 
 /// User settings, persisted in the database.
@@ -166,16 +229,20 @@ pub enum CoreEvent {
 #[serde(rename_all = "camelCase", default)]
 #[ts(export)]
 pub struct Settings {
+    /// Where finished files go unless a download says otherwise.
     pub download_dir: String,
-    /// 1–10.
+    /// Downloads running at once, 1–10.
     pub max_concurrent: u32,
+    /// Used when `start_download` gets no format.
     pub default_format: FormatChoice,
     /// Pass the browser's cookies to yt-dlp ("chrome", "firefox", "safari", "brave", "edge"),
     /// for sites that need a login or a bot check. `null` = off.
     pub cookies_from_browser: Option<String>,
-    /// Override tool locations (otherwise found automatically).
+    /// yt-dlp location override (otherwise found automatically).
     pub yt_dlp_path: Option<String>,
+    /// ffmpeg location override.
     pub ffmpeg_path: Option<String>,
+    /// Deno location override.
     pub deno_path: Option<String>,
 }
 
@@ -202,7 +269,9 @@ impl Default for Settings {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ToolInfo {
+    /// Absolute path of the executable.
     pub path: String,
+    /// Reported version, if it answered `--version` in time.
     pub version: Option<String>,
 }
 
@@ -212,18 +281,24 @@ pub struct ToolInfo {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct ToolsStatus {
+    /// yt-dlp, required.
     pub yt_dlp: Option<ToolInfo>,
+    /// ffmpeg, for merging and audio conversion.
     pub ffmpeg: Option<ToolInfo>,
+    /// Deno, for YouTube's JavaScript challenges.
     pub deno: Option<ToolInfo>,
     /// True when downloads can run (yt-dlp found).
     pub ready: bool,
 }
 
+/// What a URL points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
 pub enum MediaKind {
+    /// A single video or audio item.
     Video,
+    /// Several items; start each entry's URL separately.
     Playlist,
 }
 
@@ -232,20 +307,31 @@ pub enum MediaKind {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct MediaFormat {
+    /// Pass to `FormatChoice::FormatId`.
     pub format_id: String,
+    /// File extension, e.g. "mp4", "webm", "m4a".
     pub ext: String,
+    /// Pixels.
     pub width: Option<u32>,
+    /// Pixels.
     pub height: Option<u32>,
+    /// Frames per second.
     pub fps: Option<f64>,
+    /// Video codec, absent for audio-only formats.
     pub vcodec: Option<String>,
+    /// Audio codec, absent for video-only formats.
     pub acodec: Option<String>,
+    /// Contains a video stream.
     pub has_video: bool,
+    /// Contains an audio stream.
     pub has_audio: bool,
     /// Exact size when known, otherwise yt-dlp's estimate.
     pub filesize: Option<u64>,
     /// Total bitrate, kbit/s.
     pub tbr: Option<f64>,
+    /// Transfer protocol, e.g. "https", "m3u8_native".
     pub protocol: Option<String>,
+    /// yt-dlp's label, e.g. "1080p", "medium".
     pub note: Option<String>,
 }
 
@@ -254,9 +340,13 @@ pub struct MediaFormat {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct PlaylistEntry {
+    /// The site's id for the entry.
     pub id: Option<String>,
+    /// Entry title, if the flat listing has it.
     pub title: Option<String>,
+    /// Page URL to pass to `start_download`.
     pub url: String,
+    /// Seconds.
     pub duration: Option<f64>,
 }
 
@@ -265,14 +355,23 @@ pub struct PlaylistEntry {
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct MediaInfo {
+    /// Single item or playlist.
     pub kind: MediaKind,
+    /// The site's id.
     pub id: Option<String>,
+    /// Title.
     pub title: Option<String>,
+    /// Uploader or channel name.
     pub uploader: Option<String>,
+    /// Seconds.
     pub duration: Option<f64>,
+    /// Thumbnail image URL.
     pub thumbnail: Option<String>,
+    /// Canonical page URL.
     pub webpage_url: String,
+    /// yt-dlp extractor name.
     pub extractor: Option<String>,
+    /// A live stream (not downloadable in phase 1).
     pub is_live: bool,
     /// Empty for playlists.
     pub formats: Vec<MediaFormat>,

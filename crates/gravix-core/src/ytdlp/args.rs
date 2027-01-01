@@ -6,16 +6,23 @@ use std::path::Path;
 use crate::model::{AudioFormat, FormatChoice};
 use crate::tools::ToolPaths;
 
-pub const START_MARKER: &str = "GRAVIX_START ";
-pub const PROGRESS_MARKER: &str = "GRAVIX_PROGRESS ";
-pub const FILE_MARKER: &str = "GRAVIX_FILE ";
+/// Prefix of the line printed once just before bytes flow.
+pub(crate) const START_MARKER: &str = "GRAVIX_START ";
+/// Prefix of each progress line.
+pub(crate) const PROGRESS_MARKER: &str = "GRAVIX_PROGRESS ";
+/// Prefix of the line carrying the finished file's path.
+pub(crate) const FILE_MARKER: &str = "GRAVIX_FILE ";
+
+/// Sub-folder of a download's work folder that yt-dlp moves the finished file into.
+pub(crate) const FINAL_SUBDIR: &str = "final";
 
 /// Printed once per download, just before bytes flow. `%(...)j` = JSON-encoded.
 const START_TEMPLATE: &str = concat!(
     "before_dl:GRAVIX_START {",
     r#""format_id":%(format_id)j,"title":%(title)j,"id":%(id)j,"duration":%(duration)j,"#,
     r#""thumbnail":%(thumbnail)j,"extractor":%(extractor_key)j,"is_live":%(is_live)j,"#,
-    r#""playlist_index":%(playlist_index)j,"filename":%(filename)j,"#,
+    r#""playlist_index":%(playlist_index)j,"n_entries":%(n_entries)j,"direct":%(direct)j,"#,
+    r#""ext":%(ext)j,"filename":%(filename)j,"#,
     r#""fids":%(requested_formats.:.format_id)j,"sizes":%(requested_formats.:.filesize)j,"#,
     r#""approx":%(requested_formats.:.filesize_approx)j,"size":%(filesize)j,"size_approx":%(filesize_approx)j}"#
 );
@@ -45,9 +52,8 @@ fn common(tools: &ToolPaths, cookies_from_browser: Option<&str>) -> Vec<String> 
         "--fragment-retries",
         "10",
     ]
-    .iter()
-    .map(|s| s.to_string())
-    .collect();
+    .map(String::from)
+    .to_vec();
     if let Some(ffmpeg) = &tools.ffmpeg {
         a.push("--ffmpeg-location".into());
         a.push(ffmpeg.to_string_lossy().into_owned());
@@ -56,45 +62,50 @@ fn common(tools: &ToolPaths, cookies_from_browser: Option<&str>) -> Vec<String> 
         a.push("--js-runtimes".into());
         a.push(format!("deno:{}", deno.to_string_lossy()));
     }
-    if let Some(browser) = cookies_from_browser.filter(|b| !b.trim().is_empty()) {
+    if let Some(browser) = cookies_from_browser.map(str::trim).filter(|b| !b.is_empty()) {
         a.push("--cookies-from-browser".into());
-        a.push(browser.trim().to_string());
+        a.push(browser.to_string());
     }
     a
 }
 
 /// `yt-dlp -J`: metadata only. Playlists are listed flat (no per-entry extraction);
 /// a watch URL that also carries a playlist id returns just the video.
-pub fn metadata_args(url: &str, tools: &ToolPaths, cookies_from_browser: Option<&str>) -> Vec<String> {
+pub(crate) fn metadata_args(url: &str, tools: &ToolPaths, cookies_from_browser: Option<&str>) -> Vec<String> {
     let mut a = common(tools, cookies_from_browser);
     a.extend(["-J", "--flat-playlist", "--no-playlist", "--", url].map(String::from));
     a
 }
 
 /// Everything needed to (re)start one download.
-pub struct DownloadSpec<'a> {
+pub(crate) struct DownloadSpec<'a> {
     pub url: &'a str,
     pub format: &'a FormatChoice,
     /// Concrete format from a previous run; used instead of the selector so a
     /// resume continues the same streams.
     pub resolved_format: Option<&'a str>,
-    pub output_dir: &'a Path,
-    pub temp_dir: &'a Path,
+    /// The download's own folder: partial files live here and the finished file
+    /// lands in `<work_dir>/final`, never directly in the destination.
+    pub work_dir: &'a Path,
     pub filename: Option<&'a str>,
     pub cookies_from_browser: Option<&'a str>,
 }
 
-pub fn download_args(spec: &DownloadSpec<'_>, tools: &ToolPaths) -> Vec<String> {
+/// Arguments for one download run.
+pub(crate) fn download_args(spec: &DownloadSpec<'_>, tools: &ToolPaths) -> Vec<String> {
     let mut a = common(tools, spec.cookies_from_browser);
     let sel = selector(spec.format);
-    let format = spec.resolved_format.map(str::to_string).unwrap_or(sel.format);
+    let format = spec.resolved_format.map_or(sel.format, str::to_string);
     a.extend(["-f".to_string(), format]);
     a.extend(sel.extra);
     a.extend(
         [
             "--no-playlist",
+            // Two items, not one: `n_entries` counts the requested items, so
+            // entry 1 of a real playlist reports 2 and `StartInfo::check`
+            // rejects it before entry 2 starts (verified on yt-dlp 2026.08.19).
             "--playlist-items",
-            "1",
+            "1-2",
             "--no-mtime",
             "--newline",
             "--progress",
@@ -108,9 +119,12 @@ pub fn download_args(spec: &DownloadSpec<'_>, tools: &ToolPaths) -> Vec<String> 
         .map(String::from),
     );
     a.push("-P".into());
-    a.push(format!("home:{}", spec.output_dir.to_string_lossy()));
+    a.push(format!(
+        "home:{}",
+        spec.work_dir.join(FINAL_SUBDIR).to_string_lossy()
+    ));
     a.push("-P".into());
-    a.push(format!("temp:{}", spec.temp_dir.to_string_lossy()));
+    a.push(format!("temp:{}", spec.work_dir.to_string_lossy()));
     a.push("-o".into());
     a.push(output_template(spec.filename));
     a.push("--".into());
@@ -119,7 +133,7 @@ pub fn download_args(spec: &DownloadSpec<'_>, tools: &ToolPaths) -> Vec<String> 
 }
 
 /// yt-dlp output template. User-supplied names are sanitized and `%` escaped.
-pub fn output_template(filename: Option<&str>) -> String {
+pub(crate) fn output_template(filename: Option<&str>) -> String {
     match filename.map(sanitize_filename).filter(|n| !n.is_empty()) {
         Some(name) => format!("{}.%(ext)s", name.replace('%', "%%")),
         // Title capped at 150 bytes; the id avoids collisions between same-titled videos.
@@ -127,7 +141,9 @@ pub fn output_template(filename: Option<&str>) -> String {
     }
 }
 
-fn sanitize_filename(name: &str) -> String {
+/// Replace path separators and characters macOS Finder or Windows reject,
+/// drop leading dots (hidden files), and cap the length on a char boundary.
+pub(crate) fn sanitize_filename(name: &str) -> String {
     let cleaned: String = name
         .chars()
         .map(|c| match c {
@@ -137,7 +153,7 @@ fn sanitize_filename(name: &str) -> String {
         })
         .collect();
     let trimmed = cleaned.trim().trim_start_matches('.').trim();
-    // Keep well under the 255-byte file-name limit, on a char boundary.
+    // Keep well under the 255-byte file-name limit.
     let mut end = trimmed.len().min(200);
     while !trimmed.is_char_boundary(end) {
         end -= 1;
@@ -145,13 +161,14 @@ fn sanitize_filename(name: &str) -> String {
     trimmed[..end].trim_end().to_string()
 }
 
-pub struct Selector {
+/// A `-f` selector plus the post-processing options that go with it.
+pub(crate) struct Selector {
     pub format: String,
     pub extra: Vec<String>,
 }
 
 /// Map a `FormatChoice` to a yt-dlp `-f` selector plus post-processing options.
-pub fn selector(choice: &FormatChoice) -> Selector {
+pub(crate) fn selector(choice: &FormatChoice) -> Selector {
     let merge = |fmt: &str| vec!["--merge-output-format".to_string(), fmt.to_string()];
     match choice {
         FormatChoice::Default => Selector {
@@ -159,42 +176,69 @@ pub fn selector(choice: &FormatChoice) -> Selector {
             format: "bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[ext=mp4]/bv*+ba/b".into(),
             extra: merge("mp4"),
         },
-        FormatChoice::Best => Selector { format: "bv*+ba/b".into(), extra: merge("mp4/mkv") },
+        FormatChoice::Best => Selector {
+            format: "bv*+ba/b".into(),
+            extra: merge("mp4/mkv"),
+        },
         FormatChoice::MaxHeight { height } => Selector {
             format: format!(
-                "bv*[height<={h}][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[height<={h}][ext=mp4]/bv*[height<={h}]+ba/b[height<={h}]/w",
-                h = height
+                "bv*[height<={height}][ext=mp4][vcodec^=avc1]+ba[ext=m4a]/b[height<={height}][ext=mp4]/\
+                 bv*[height<={height}]+ba/b[height<={height}]/w"
             ),
             extra: merge("mp4/mkv"),
         },
         FormatChoice::AudioOnly { format } => match format {
-            AudioFormat::Best => Selector { format: "ba/b".into(), extra: vec![] },
+            AudioFormat::Best => Selector {
+                format: "ba/b".into(),
+                extra: vec![],
+            },
             AudioFormat::M4a => Selector {
                 format: "ba[ext=m4a]/ba/b".into(),
                 extra: ["-x", "--audio-format", "m4a"].map(String::from).to_vec(),
             },
             AudioFormat::Mp3 => Selector {
                 format: "ba/b".into(),
-                extra: ["-x", "--audio-format", "mp3", "--audio-quality", "0"].map(String::from).to_vec(),
+                extra: ["-x", "--audio-format", "mp3", "--audio-quality", "0"]
+                    .map(String::from)
+                    .to_vec(),
             },
         },
-        FormatChoice::FormatId { id } => Selector { format: id.clone(), extra: merge("mp4/mkv") },
+        FormatChoice::FormatId { id } => Selector {
+            format: format_id_selector(id),
+            extra: merge("mp4/mkv"),
+        },
+    }
+}
+
+/// A single format id is used as-is when it carries audio, and merged with the
+/// best audio otherwise, so a video-only pick never yields a silent file.
+/// Anything with selector operators (`+`, `/`, `[`, `,`) is passed through.
+fn format_id_selector(id: &str) -> String {
+    if id.contains(['+', '/', '[', ',']) {
+        id.to_string()
+    } else {
+        format!("{id}[acodec!=?none]/{id}+ba/{id}")
     }
 }
 
 /// Whether a choice needs ffmpeg (merging separate streams or converting audio).
-pub fn needs_ffmpeg(choice: &FormatChoice) -> bool {
-    match choice {
-        FormatChoice::AudioOnly { format: AudioFormat::Best } => false,
-        FormatChoice::FormatId { id } => id.contains('+'),
-        _ => true,
-    }
+/// An exact format id may turn out to be video-only and get merged, so it does.
+pub(crate) fn needs_ffmpeg(choice: &FormatChoice) -> bool {
+    !matches!(
+        choice,
+        FormatChoice::AudioOnly {
+            format: AudioFormat::Best
+        }
+    )
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use std::path::PathBuf;
+
+    use rstest::rstest;
+
+    use super::*;
 
     fn tools() -> ToolPaths {
         ToolPaths {
@@ -204,81 +248,241 @@ mod tests {
         }
     }
 
-    fn after<'a>(a: &'a [String], flag: &str) -> Option<&'a str> {
-        a.iter().position(|x| x == flag).map(|i| a[i + 1].as_str())
+    fn value_after<'a>(a: &'a [String], flag: &str) -> Option<&'a str> {
+        a.iter()
+            .position(|x| x == flag)
+            .and_then(|i| a.get(i + 1))
+            .map(String::as_str)
     }
 
-    #[test]
-    fn url_is_last_and_after_double_dash() {
-        let a = metadata_args("https://e.com/-v", &tools(), None);
-        assert_eq!(a[a.len() - 2], "--");
-        assert_eq!(a.last().unwrap(), "https://e.com/-v");
-        assert!(a.contains(&"--ignore-config".to_string()));
-        assert_eq!(after(&a, "--js-runtimes"), Some("deno:/opt/homebrew/bin/deno"));
-        assert_eq!(after(&a, "--ffmpeg-location"), Some("/opt/homebrew/bin/ffmpeg"));
+    fn has(a: &[String], s: &str) -> bool {
+        a.iter().any(|x| x == s)
     }
 
-    #[test]
-    fn optional_tools_are_omitted() {
-        let t = ToolPaths { yt_dlp: Some("/x/yt-dlp".into()), ..Default::default() };
-        let a = metadata_args("https://e.com", &t, None);
-        assert!(!a.contains(&"--js-runtimes".to_string()));
-        assert!(!a.contains(&"--ffmpeg-location".to_string()));
+    mod metadata_args {
+        use super::*;
+
+        #[test]
+        fn puts_url_last() {
+            let a = metadata_args("https://e.com/-v", &tools(), None);
+
+            assert_eq!(a.last().map(String::as_str), Some("https://e.com/-v"));
+        }
+
+        #[test]
+        fn puts_double_dash_before_url() {
+            let a = metadata_args("https://e.com/-v", &tools(), None);
+
+            assert_eq!(a[a.len() - 2], "--");
+        }
+
+        #[test]
+        fn ignores_user_config() {
+            let a = metadata_args("https://e.com", &tools(), None);
+
+            assert!(has(&a, "--ignore-config"));
+        }
+
+        #[test]
+        fn passes_deno_as_js_runtime() {
+            let a = metadata_args("https://e.com", &tools(), None);
+
+            assert_eq!(
+                value_after(&a, "--js-runtimes"),
+                Some("deno:/opt/homebrew/bin/deno")
+            );
+        }
+
+        #[test]
+        fn passes_ffmpeg_location() {
+            let a = metadata_args("https://e.com", &tools(), None);
+
+            assert_eq!(
+                value_after(&a, "--ffmpeg-location"),
+                Some("/opt/homebrew/bin/ffmpeg")
+            );
+        }
+
+        #[rstest]
+        #[case("--js-runtimes")]
+        #[case("--ffmpeg-location")]
+        fn omits_missing_optional_tool(#[case] flag: &str) {
+            let t = ToolPaths {
+                yt_dlp: Some("/x/yt-dlp".into()),
+                ..Default::default()
+            };
+
+            let a = metadata_args("https://e.com", &t, None);
+
+            assert!(!has(&a, flag));
+        }
+
+        #[test]
+        fn passes_cookies_from_browser_trimmed() {
+            let a = metadata_args("https://e.com", &tools(), Some(" chrome "));
+
+            assert_eq!(value_after(&a, "--cookies-from-browser"), Some("chrome"));
+        }
+
+        #[rstest]
+        #[case(None)]
+        #[case(Some("  "))]
+        fn omits_cookies_when_unset_or_blank(#[case] browser: Option<&str>) {
+            let a = metadata_args("https://e.com", &tools(), browser);
+
+            assert!(!has(&a, "--cookies-from-browser"));
+        }
     }
 
-    #[test]
-    fn cookies_from_browser_is_passed() {
-        let a = metadata_args("https://e.com", &tools(), Some("chrome"));
-        assert_eq!(after(&a, "--cookies-from-browser"), Some("chrome"));
-        let a = metadata_args("https://e.com", &tools(), Some("  "));
-        assert!(!a.contains(&"--cookies-from-browser".to_string()));
+    mod download_args {
+        use super::*;
+
+        fn args(resolved: Option<&str>) -> Vec<String> {
+            let work = PathBuf::from("/data/tmp/abc");
+            let spec = DownloadSpec {
+                url: "https://e.com/v",
+                format: &FormatChoice::Default,
+                resolved_format: resolved,
+                work_dir: &work,
+                filename: None,
+                cookies_from_browser: None,
+            };
+            download_args(&spec, &tools())
+        }
+
+        #[test]
+        fn uses_resolved_format_instead_of_selector() {
+            assert_eq!(value_after(&args(Some("137+140")), "-f"), Some("137+140"));
+        }
+
+        #[test]
+        fn uses_selector_without_resolved_format() {
+            let expected = selector(&FormatChoice::Default).format;
+
+            assert_eq!(value_after(&args(None), "-f"), Some(expected.as_str()));
+        }
+
+        #[test]
+        fn keeps_merge_format_on_resume() {
+            assert_eq!(
+                value_after(&args(Some("137+140")), "--merge-output-format"),
+                Some("mp4")
+            );
+        }
+
+        #[test]
+        fn writes_finished_file_into_final_subfolder() {
+            assert!(has(&args(None), "home:/data/tmp/abc/final"));
+        }
+
+        #[test]
+        fn writes_partial_files_into_work_folder() {
+            assert!(has(&args(None), "temp:/data/tmp/abc"));
+        }
+
+        #[test]
+        fn requests_two_playlist_items_so_a_playlist_is_detected() {
+            assert_eq!(value_after(&args(None), "--playlist-items"), Some("1-2"));
+        }
+
+        #[test]
+        fn puts_url_last_after_double_dash() {
+            let a = args(None);
+
+            assert_eq!(&a[a.len() - 2..], ["--", "https://e.com/v"]);
+        }
     }
 
-    #[test]
-    fn download_uses_resolved_format_on_resume() {
-        let (out, tmp) = (PathBuf::from("/out"), PathBuf::from("/tmp/x"));
-        let spec = DownloadSpec {
-            url: "https://e.com/v",
-            format: &FormatChoice::Default,
-            resolved_format: Some("137+140"),
-            output_dir: &out,
-            temp_dir: &tmp,
-            filename: None,
-            cookies_from_browser: None,
-        };
-        let a = download_args(&spec, &tools());
-        assert_eq!(after(&a, "-f"), Some("137+140"));
-        assert_eq!(after(&a, "--merge-output-format"), Some("mp4"));
-        assert!(a.contains(&"home:/out".to_string()));
-        assert!(a.contains(&"temp:/tmp/x".to_string()));
-        assert_eq!(a.last().unwrap(), "https://e.com/v");
+    mod selector {
+        use super::*;
+
+        #[test]
+        fn default_prefers_h264_mp4() {
+            let s = selector(&FormatChoice::Default);
+
+            assert!(s.format.starts_with("bv*[ext=mp4][vcodec^=avc1]+ba[ext=m4a]"));
+        }
+
+        #[test]
+        fn max_height_limits_every_alternative_but_worst() {
+            let s = selector(&FormatChoice::MaxHeight { height: 720 });
+
+            assert_eq!(s.format.matches("height<=720").count(), 4);
+        }
+
+        #[test]
+        fn mp3_converts_with_ffmpeg() {
+            let s = selector(&FormatChoice::AudioOnly {
+                format: AudioFormat::Mp3,
+            });
+
+            assert!(s.extra.windows(2).any(|w| w == ["--audio-format", "mp3"]));
+        }
+
+        #[test]
+        fn best_audio_does_not_convert() {
+            let s = selector(&FormatChoice::AudioOnly {
+                format: AudioFormat::Best,
+            });
+
+            assert!(s.extra.is_empty());
+        }
+
+        #[rstest]
+        #[case::plain_id("22", "22[acodec!=?none]/22+ba/22")]
+        #[case::id_with_dash("hls-1080p", "hls-1080p[acodec!=?none]/hls-1080p+ba/hls-1080p")]
+        #[case::id_with_equals(
+            "dash-video=1500",
+            "dash-video=1500[acodec!=?none]/dash-video=1500+ba/dash-video=1500"
+        )]
+        #[case::merged("137+140", "137+140")]
+        #[case::fallback("22/18", "22/18")]
+        #[case::filtered("137[height<=720]", "137[height<=720]")]
+        #[case::multiple("137,140", "137,140")]
+        fn format_id(#[case] id: &str, #[case] expected: &str) {
+            let s = selector(&FormatChoice::FormatId { id: id.into() });
+
+            assert_eq!(s.format, expected);
+        }
     }
 
-    #[test]
-    fn selectors() {
-        assert!(selector(&FormatChoice::Default).format.starts_with("bv*[ext=mp4][vcodec^=avc1]"));
-        assert!(selector(&FormatChoice::MaxHeight { height: 720 }).format.contains("height<=720"));
-        let mp3 = selector(&FormatChoice::AudioOnly { format: AudioFormat::Mp3 });
-        assert!(mp3.extra.windows(2).any(|w| w == ["--audio-format", "mp3"]));
-        assert_eq!(selector(&FormatChoice::FormatId { id: "22".into() }).format, "22");
+    mod needs_ffmpeg {
+        use super::*;
+
+        #[rstest]
+        #[case::default(FormatChoice::Default, true)]
+        #[case::best(FormatChoice::Best, true)]
+        #[case::max_height(FormatChoice::MaxHeight { height: 480 }, true)]
+        #[case::m4a(FormatChoice::AudioOnly { format: AudioFormat::M4a }, true)]
+        #[case::mp3(FormatChoice::AudioOnly { format: AudioFormat::Mp3 }, true)]
+        #[case::best_audio(FormatChoice::AudioOnly { format: AudioFormat::Best }, false)]
+        #[case::single_id(FormatChoice::FormatId { id: "22".into() }, true)]
+        #[case::merged_id(FormatChoice::FormatId { id: "137+140".into() }, true)]
+        fn per_choice(#[case] choice: FormatChoice, #[case] expected: bool) {
+            assert_eq!(needs_ffmpeg(&choice), expected);
+        }
     }
 
-    #[test]
-    fn ffmpeg_need() {
-        assert!(needs_ffmpeg(&FormatChoice::Default));
-        assert!(!needs_ffmpeg(&FormatChoice::AudioOnly { format: AudioFormat::Best }));
-        assert!(!needs_ffmpeg(&FormatChoice::FormatId { id: "22".into() }));
-        assert!(needs_ffmpeg(&FormatChoice::FormatId { id: "137+140".into() }));
-    }
+    mod output_template {
+        use super::*;
 
-    #[test]
-    fn output_templates() {
-        assert_eq!(output_template(None), "%(title).150B [%(id)s].%(ext)s");
-        assert_eq!(output_template(Some("my 100% video")), "my 100%% video.%(ext)s");
-        assert_eq!(output_template(Some("a/b:c")), "a_b_c.%(ext)s");
-        assert_eq!(output_template(Some("  ..  ")), "%(title).150B [%(id)s].%(ext)s");
-        let long = "é".repeat(300);
-        let t = output_template(Some(&long));
-        assert!(t.len() <= 200 + ".%(ext)s".len());
+        #[rstest]
+        #[case::none(None, "%(title).150B [%(id)s].%(ext)s")]
+        #[case::percent_escaped(Some("my 100% video"), "my 100%% video.%(ext)s")]
+        #[case::separators_replaced(Some("a/b:c\\d"), "a_b_c_d.%(ext)s")]
+        #[case::only_dots_falls_back(Some("  ..  "), "%(title).150B [%(id)s].%(ext)s")]
+        #[case::leading_dot_dropped(Some(".hidden"), "hidden.%(ext)s")]
+        fn for_name(#[case] name: Option<&str>, #[case] expected: &str) {
+            assert_eq!(output_template(name), expected);
+        }
+
+        #[test]
+        fn caps_long_names_on_char_boundary() {
+            let long = "é".repeat(300);
+
+            let name = sanitize_filename(&long);
+
+            assert_eq!(name.len(), 200);
+        }
     }
 }
