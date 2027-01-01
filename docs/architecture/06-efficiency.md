@@ -151,8 +151,13 @@ flowchart LR
   that map's lock with its bucket's current rate, so a job never writes back an old limit.
 - **Debt instead of deadlock.** A batch larger than the available tokens is let through, and
   the bucket goes negative; the next caller waits the debt off. No request is ever split to fit.
+- **A changed limit reaches waiting connections.** A waiter remembers the point where its own
+  debt is paid (a running count of tokens earned), and a rate change wakes every waiter to
+  recompute its wait at the new rate. Clearing the limit lets them go at once and drops the
+  debt, so a connection held at a low limit doesn't sleep for minutes after the limit is raised.
 - **Smaller batches when limited.** The batch is `rate / 8` (clamped to 4 KiB–256 KiB), so
-  eight connections share a small limit smoothly instead of in bursts.
+  eight connections share a small limit smoothly instead of in bursts. A connection reads it
+  on every chunk, so it follows a limit changed mid-stream.
 - **Unlimited is almost free.** The rate is read with an atomic load, and with no limit
   `acquire` returns at once.
 - **Live changes.** Changing the setting applies to running downloads immediately.

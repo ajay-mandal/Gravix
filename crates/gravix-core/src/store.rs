@@ -268,6 +268,24 @@ mod tests {
         assert_eq!(s.get("a").unwrap(), Some(d));
     }
 
+    /// Rows saved before `speedLimit` existed still load, without a limit.
+    #[test]
+    fn download_saved_without_a_speed_limit_loads_without_one() {
+        let (_dir, s) = store();
+        s.save(&download("a", 1, DownloadState::Paused)).unwrap();
+        let conn = s.conn().unwrap();
+        conn.execute(
+            "UPDATE downloads SET data = json_remove(data, '$.speedLimit')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let got = s.get("a").unwrap().unwrap();
+
+        assert_eq!(got.speed_limit, 0);
+    }
+
     #[test]
     fn save_replaces_existing_row() {
         let (_dir, s) = store();

@@ -865,6 +865,7 @@ mod files {
         env.wait_for_bytes(&d.id, 256 * 1024).await;
 
         let set = env.manager.set_speed_limit(&d.id, 64).await.unwrap();
+        let announced = env.wait_for(&d.id, DownloadState::Downloading).await;
         // Past the bucket and the batches already in flight.
         tokio::time::sleep(Duration::from_millis(500)).await;
         let from = env.manager.get(&d.id).await.unwrap().downloaded_bytes;
@@ -875,8 +876,32 @@ mod files {
 
         // About 128 KiB in 2 s at 64 KiB/s; unlimited it would be megabytes.
         assert!(after - before < 512 * 1024, "{} bytes", after - before);
-        assert_eq!((set.speed_limit, paused.speed_limit), (64, 64));
+        assert_eq!(
+            (set.speed_limit, announced.speed_limit, paused.speed_limit),
+            (64, 64, 64)
+        );
         assert_eq!(env.manager.get(&d.id).await.unwrap().speed_limit, 64);
+    }
+
+    /// Clearing a limit wakes the connections waiting at the old rate.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn speed_limit_cleared_mid_download_applies_at_once() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 256 * 1024).await;
+        env.manager.set_speed_limit(&d.id, 8).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        env.manager.set_speed_limit(&d.id, 0).await.unwrap();
+
+        // At 8 KiB/s the rest would take many minutes.
+        let done = tokio::time::timeout(
+            Duration::from_secs(3),
+            env.wait_for(&d.id, DownloadState::Completed),
+        )
+        .await;
+        assert!(done.is_ok(), "still limited");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -894,6 +919,83 @@ mod files {
         let running = env.wait_for(&d.id, DownloadState::Downloading).await;
         assert_eq!(running.speed_limit, 32);
         env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    /// `set_speed_limit` racing `remove` (parallel tasks) never brings the
+    /// removed download back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn speed_limit_racing_remove_never_restores_the_download() {
+        let env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        // Holds the only slot, so the downloads below stay queued.
+        env.start("hang").await;
+        let mut restored = 0;
+        for _ in 0..300 {
+            let d = env.start("hang").await;
+            let (a, b) = (env.manager.clone(), env.manager.clone());
+            let (id_a, id_b) = (d.id.clone(), d.id.clone());
+            let set = tokio::spawn(async move { a.set_speed_limit(&id_a, 64).await });
+            let remove = tokio::spawn(async move { b.remove(&id_b, false).await });
+            let _ = set.await.unwrap();
+            remove.await.unwrap().unwrap();
+            if env.manager.get(&d.id).await.is_ok() {
+                restored += 1;
+            }
+        }
+        assert_eq!(restored, 0);
+    }
+
+    /// `set_speed_limit` racing `resume` (parallel tasks) is never lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn speed_limit_racing_resume_is_kept() {
+        let env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        // Holds the only slot, so the download below stays queued when resumed.
+        env.start("hang").await;
+        let d = env.start("hang").await;
+        let mut lost = 0;
+        for limit in 1..=300 {
+            env.manager.pause(&d.id).await.unwrap();
+            let (a, b) = (env.manager.clone(), env.manager.clone());
+            let (id_a, id_b) = (d.id.clone(), d.id.clone());
+            let set = tokio::spawn(async move { a.set_speed_limit(&id_a, limit).await });
+            let resume = tokio::spawn(async move { b.resume(&id_b).await });
+            set.await.unwrap().unwrap();
+            resume.await.unwrap().unwrap();
+            if env.manager.get(&d.id).await.unwrap().speed_limit != limit {
+                lost += 1;
+            }
+        }
+        assert_eq!(lost, 0);
+    }
+
+    /// `set_speed_limit` racing a job's start (parallel tasks) is never lost.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn speed_limit_racing_a_start_is_kept() {
+        let env = env().await;
+        let d = env.start("hang").await;
+        let mut lost = 0;
+        for limit in 1..=100 {
+            env.manager.pause(&d.id).await.unwrap();
+            let (a, b) = (env.manager.clone(), env.manager.clone());
+            let (id_a, id_b) = (d.id.clone(), d.id.clone());
+            let set = tokio::spawn(async move { a.set_speed_limit(&id_a, limit).await });
+            let resume = tokio::spawn(async move { b.resume(&id_b).await });
+            set.await.unwrap().unwrap();
+            resume.await.unwrap().unwrap();
+            // Stopping the job saves it one last time, with its limit.
+            if env.manager.pause(&d.id).await.unwrap().speed_limit != limit {
+                lost += 1;
+            }
+            env.manager.resume(&d.id).await.unwrap();
+        }
+        assert_eq!(lost, 0);
     }
 
     #[tokio::test(flavor = "multi_thread")]

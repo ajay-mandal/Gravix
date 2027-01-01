@@ -463,6 +463,11 @@ struct Shared {
 }
 
 impl Shared {
+    /// Bytes to buffer per write: the smaller of the limits' batches.
+    fn batch(&self) -> usize {
+        self.limiters.iter().map(|l| l.batch()).min().unwrap_or(MAX_BATCH)
+    }
+
     fn table(&self) -> MutexGuard<'_, SegmentTable> {
         self.table
             .lock()
@@ -949,13 +954,7 @@ async fn stream(
     sent_to: u64,
     cancel: &mut watch::Receiver<bool>,
 ) -> Streamed {
-    let batch = shared
-        .limiters
-        .iter()
-        .map(|l| l.batch())
-        .min()
-        .unwrap_or(MAX_BATCH);
-    let mut buf: Vec<u8> = Vec::with_capacity(batch);
+    let mut buf: Vec<u8> = Vec::with_capacity(shared.batch());
     loop {
         let chunk = tokio::select! {
             biased;
@@ -965,7 +964,8 @@ async fn stream(
         match chunk {
             Ok(Some(bytes)) => {
                 buf.extend_from_slice(&bytes);
-                if buf.len() >= batch {
+                // Read each time: a limit may change while the stream runs.
+                if buf.len() >= shared.batch() {
                     match flush(shared, id, &mut buf, cancel).await {
                         Flushed::More => {}
                         Flushed::Done => return Streamed::End(End::Finished),

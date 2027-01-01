@@ -398,6 +398,9 @@ impl Manager {
     /// `NotFound`; `Storage`.
     pub async fn set_speed_limit(&self, id: &str, kib: u64) -> Result<Download> {
         let inner = &self.inner;
+        // The registry first, as every other change of an idle download does
+        // (pause, resume, remove): none can interleave with this one.
+        let reg = inner.registry.lock().await;
         let d = {
             let limits = inner.limits();
             if let Some(limiter) = limits.get(id) {
@@ -410,6 +413,7 @@ impl Manager {
             d
         };
         inner.emit_updated(&d);
+        drop(reg);
         Ok(d)
     }
 
@@ -650,10 +654,18 @@ impl Inner {
         mut stop: oneshot::Receiver<Stop>,
         done: watch::Sender<bool>,
     ) {
-        let finished = match self.get(&id) {
-            Ok(mut d) => {
+        // Read the download and register its limit under one lock, so a
+        // limit set in between isn't lost.
+        let started = {
+            let mut limits = self.limits();
+            self.get(&id).map(|d| {
                 let limit = Arc::new(Limiter::new(d.speed_limit.saturating_mul(1024)));
-                self.limits().insert(id.clone(), Arc::clone(&limit));
+                limits.insert(id.clone(), Arc::clone(&limit));
+                (d, limit)
+            })
+        };
+        let finished = match started {
+            Ok((mut d, limit)) => {
                 let outcome = self.execute(&mut d, &limit, &mut stop).await;
                 let state = self.settle(&mut d, outcome).await;
                 Some((d, state))

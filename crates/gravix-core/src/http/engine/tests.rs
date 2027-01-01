@@ -1016,6 +1016,27 @@ fn shared_state(env: &Env, url: Url, table: SegmentTable, len: u64) -> (Shared, 
     (shared, part)
 }
 
+/// A connection batches for the stricter limit (64 KiB/s batches 8 KiB).
+#[rstest::rstest]
+#[case::none(0, 0, MAX_BATCH)]
+#[case::global(64, 0, 8 * KIB)]
+#[case::own(0, 64, 8 * KIB)]
+#[case::both(64, 128, 8 * KIB)]
+#[tokio::test]
+async fn batch_follows_the_stricter_limit(
+    #[case] global_kib: u64,
+    #[case] own_kib: u64,
+    #[case] batch: usize,
+) {
+    let env = Env::new().await;
+    env.limiter.set_rate(global_kib * 1024);
+    env.own_limiter.set_rate(own_kib * 1024);
+    let url = Url::parse(&env.server.url("/w.bin")).unwrap();
+    let (shared, _) = shared_state(&env, url, SegmentTable::new(Some(1000)), 1000);
+
+    assert_eq!(shared.batch(), batch);
+}
+
 /// What `check` made of a response, in words.
 fn verdict(checked: std::result::Result<u64, Check>) -> String {
     match checked {
