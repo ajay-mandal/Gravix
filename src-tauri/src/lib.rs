@@ -69,6 +69,18 @@ async fn remove_download(manager: State<'_, Manager>, id: String, delete_file: b
     manager.remove(&id, delete_file).await
 }
 
+/// Change the folder and/or name (without extension) of a download that
+/// isn't completed; a running one carries on.
+#[tauri::command]
+async fn set_output(
+    manager: State<'_, Manager>,
+    id: String,
+    output_dir: Option<String>,
+    filename: Option<String>,
+) -> CmdResult<Download> {
+    manager.set_output(&id, output_dir, filename).await
+}
+
 /// Remove every completed download from the list; their files stay.
 #[tauri::command]
 async fn remove_completed(manager: State<'_, Manager>) -> CmdResult<()> {
@@ -180,6 +192,7 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         retry_download,
         remove_download,
         remove_completed,
+        set_output,
         set_speed_limit,
         list_downloads,
         get_download,
@@ -421,6 +434,28 @@ mod tests {
         invoke(&h, "remove_download", json!({ "id": id, "deleteFile": false })).unwrap();
 
         wait_until(&seen, |(_, p)| *p == json!({ "id": id }));
+    }
+
+    #[test]
+    fn set_output_of_unknown_id_is_not_found() {
+        let h = harness();
+
+        assert_eq!(
+            error_code(invoke(&h, "set_output", json!({ "id": "x", "filename": "y" }))),
+            json!("not_found")
+        );
+    }
+
+    #[test]
+    fn set_output_renames_a_held_download() {
+        let h = harness();
+        let out = h.dir.path().join("out").to_string_lossy().into_owned();
+        let args = json!({ "url": h.server.url("/ok"), "options": { "outputDir": out, "later": true } });
+        let id = invoke(&h, "start_download", args).unwrap()["id"].clone();
+
+        let moved = invoke(&h, "set_output", json!({ "id": id, "filename": "clip" })).unwrap();
+
+        assert_eq!(moved["filename"], "clip");
     }
 
     #[test]

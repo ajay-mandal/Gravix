@@ -542,6 +542,55 @@ mod control {
         assert!(Path::new(&done.file_path.unwrap()).exists());
     }
 
+    /// XDM's "save as" on a paused page: yt-dlp resumes its partial files
+    /// (the same template every run), and the finished file gets the new
+    /// name in the new folder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_saved_elsewhere_resumes_under_its_new_name() {
+        let mut env = env().await;
+        let d = env.start("resumable").await;
+        env.wait_for_pids(&d.id).await;
+        env.manager.pause(&d.id).await.unwrap();
+        let to = env.out.with_file_name("elsewhere");
+        env.manager
+            .set_output(
+                &d.id,
+                Some(to.to_string_lossy().into_owned()),
+                Some("clip".into()),
+            )
+            .await
+            .unwrap();
+
+        env.manager.resume(&d.id).await.unwrap();
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        let formats =
+            std::fs::read_to_string(env.data.join("tmp").join(format!("{}.formats", d.id))).unwrap();
+        assert_eq!(
+            (formats.lines().nth(1), done.file_path),
+            (
+                Some("137+140"),
+                Some(to.join("clip.mp4").to_string_lossy().into_owned())
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_page_saved_elsewhere_carries_on() {
+        let mut env = env().await;
+        let d = env.start("resumable").await;
+        env.wait_for_pids(&d.id).await;
+        let to = env.out.with_file_name("elsewhere");
+
+        env.manager
+            .set_output(&d.id, Some(to.to_string_lossy().into_owned()), None)
+            .await
+            .unwrap();
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(done.output_dir, to.to_string_lossy());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn resume_during_second_stream_reaches_full_size() {
         let mut env = env().await;
@@ -1957,6 +2006,283 @@ mod files {
             ),
             (true, true)
         );
+    }
+
+    /// XDM's "save as": a download that isn't completed can be given another
+    /// folder and name; its part file moves with it.
+    mod save_as {
+        use super::*;
+
+        fn elsewhere(env: &Env) -> PathBuf {
+            env.out.with_file_name("elsewhere")
+        }
+
+        fn dir_of(path: &Path) -> String {
+            path.to_string_lossy().into_owned()
+        }
+
+        /// A paused 8 MiB file, at least 4 MiB in: more than a restart
+        /// fetches before its first progress report.
+        async fn paused(env: &mut Env) -> Download {
+            let url = env.server.file("/big.bin", paced(8 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, 4 * MIB as u64).await;
+            env.manager.pause(&d.id).await.unwrap()
+        }
+
+        async fn move_it(env: &Env, d: &Download, dir: Option<&Path>, name: Option<&str>) -> Download {
+            env.manager
+                .set_output(&d.id, dir.map(dir_of), name.map(String::from))
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn part_file_moves_with_the_download() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let to = elsewhere(&env);
+
+            move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            assert_eq!(
+                (part_files(&env.out).len(), part_files(&to)),
+                (0, vec![to.join("renamed.bin.part")])
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn moved_download_resumes_where_it_stopped() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let to = elsewhere(&env);
+            move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            env.manager.resume(&d.id).await.unwrap();
+            let first = env.wait_for_progress(&d.id, |_| true).await;
+
+            assert!(
+                first.downloaded_bytes >= d.downloaded_bytes,
+                "{} < {}",
+                first.downloaded_bytes,
+                d.downloaded_bytes
+            );
+            env.manager.cancel(&d.id).await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn moved_download_completes_in_its_new_place() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let to = elsewhere(&env);
+            let moved = move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                (moved.title.as_deref(), done.file_path),
+                (Some("renamed.bin"), Some(dir_of(&to.join("renamed.bin"))))
+            );
+            assert!(std::fs::read(to.join("renamed.bin")).unwrap() == body(8 * MIB));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn running_download_carries_on_in_its_new_place() {
+            let mut env = env().await;
+            let url = env.server.file("/big.bin", paced(8 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, MIB as u64).await;
+            let to = elsewhere(&env);
+
+            let moved = move_it(&env, &d, Some(&to), None).await;
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                (moved.state, done.file_path),
+                (DownloadState::Queued, Some(dir_of(&to.join("big.bin"))))
+            );
+            assert!(std::fs::read(to.join("big.bin")).unwrap() == body(8 * MIB));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn download_not_started_yet_starts_in_its_new_place() {
+            let mut env = env().await;
+            let url = env.server.file("/small.bin", Resource::new(1000));
+            let options = DownloadOptions {
+                later: Some(true),
+                ..DownloadOptions::default()
+            };
+            let d = env.manager.start_download(&url, options).await.unwrap();
+            let to = elsewhere(&env);
+            move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(done.file_path, Some(dir_of(&to.join("renamed.bin"))));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn new_name_alone_keeps_the_folder() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+
+            move_it(&env, &d, None, Some("renamed")).await;
+
+            assert_eq!(part_files(&env.out), vec![env.out.join("renamed.bin.part")]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn taken_name_gets_a_number() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let to = elsewhere(&env);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::write(to.join("renamed.bin"), "mine").unwrap();
+
+            move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            assert_eq!(part_files(&to), vec![to.join("renamed (1).bin.part")]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn same_place_and_name_change_nothing() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+
+            move_it(&env, &d, Some(&env.out.clone()), None).await;
+
+            assert_eq!(part_files(&env.out), vec![env.out.join("big.bin.part")]);
+        }
+
+        /// The part file was deleted meanwhile: the next run starts over, in
+        /// the new place.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn lost_part_file_starts_over_in_the_new_place() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            std::fs::remove_file(env.out.join("big.bin.part")).unwrap();
+            let to = elsewhere(&env);
+            move_it(&env, &d, Some(&to), None).await;
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(done.file_path, Some(dir_of(&to.join("big.bin"))));
+        }
+
+        /// The new folder can't be written: nothing moves, and the running
+        /// download carries on where it was.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn failed_move_of_a_running_download_changes_nothing() {
+            let mut env = env().await;
+            let url = env.server.file("/big.bin", paced(8 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, MIB as u64).await;
+            let to = elsewhere(&env);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            let refused = env.manager.set_output(&d.id, Some(dir_of(&to)), None).await;
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                (code(refused), done.file_path),
+                (ErrorCode::Io, Some(dir_of(&env.out.join("big.bin"))))
+            );
+        }
+
+        /// A folder that can't be written, or can't be made (the path goes
+        /// through a file): the paused download stays as it was.
+        #[rstest::rstest]
+        #[case::read_only("read-only")]
+        #[case::through_a_file("through-a-file")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn failed_move_of_a_paused_download_changes_nothing(#[case] blocked: &str) {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let base = elsewhere(&env);
+            let to = if blocked == "read-only" {
+                std::fs::create_dir_all(&base).unwrap();
+                std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
+                base.clone()
+            } else {
+                std::fs::write(&base, "a file").unwrap();
+                base.join("sub")
+            };
+
+            let refused = env
+                .manager
+                .set_output(&d.id, Some(dir_of(&to)), Some("renamed".into()))
+                .await;
+
+            if blocked == "read-only" {
+                std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let after = env.manager.get(&d.id).await.unwrap();
+            assert_eq!(
+                (code(refused), after.state, after.filename, part_files(&env.out)),
+                (
+                    ErrorCode::Io,
+                    DownloadState::Paused,
+                    None,
+                    vec![env.out.join("big.bin.part")]
+                )
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_without_extension_takes_the_bare_name() {
+            let mut env = env().await;
+            let mut r = paced(8 * MIB);
+            r.content_type = "application/x-unknown".into();
+            let url = env.server.file("/README", r);
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, MIB as u64).await;
+            env.manager.pause(&d.id).await.unwrap();
+
+            move_it(&env, &d, None, Some("notes")).await;
+
+            assert_eq!(part_files(&env.out), vec![env.out.join("notes.part")]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn save_as_is_refused_after_shutdown() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            env.manager.shutdown().await;
+
+            assert_eq!(
+                code(env.manager.set_output(&d.id, None, Some("x".into())).await),
+                ErrorCode::InvalidState
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn completed_download_is_refused() {
+            let mut env = env().await;
+            let url = env.server.file("/small.bin", Resource::new(1000));
+            let d = env.start_url(&url).await;
+            env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                code(env.manager.set_output(&d.id, None, Some("x".into())).await),
+                ErrorCode::InvalidState
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn relative_folder_is_refused() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+
+            assert_eq!(
+                code(env.manager.set_output(&d.id, Some("rel/dir".into()), None).await),
+                ErrorCode::InvalidSettings
+            );
+        }
     }
 
     /// A lowered `networkTimeout` applies to the next download: its connection,

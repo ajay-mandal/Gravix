@@ -34,7 +34,7 @@ use crate::progress::ProgressTracker;
 use crate::store::Store;
 use crate::tools::ToolPaths;
 use crate::url::normalize_link;
-use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, needs_ffmpeg, stdin_config};
+use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, final_name, needs_ffmpeg, stdin_config};
 use crate::ytdlp::parse::{Line, classify_error, parse_line};
 use crate::ytdlp::{self, require_yt_dlp, spawn_error};
 
@@ -472,6 +472,72 @@ impl Manager {
             }
         }
         Ok(())
+    }
+
+    /// Change where a download that isn't completed will be saved (XDM's
+    /// "save as"): `output_dir` (absolute) and `filename` (without extension;
+    /// the file keeps its own), each kept when `None` or blank. A running
+    /// download is paused, changed and started again; a file's part file
+    /// moves with it, so no progress is lost.
+    ///
+    /// # Errors
+    /// `NotFound`; `InvalidState` when it is completed; `InvalidSettings` for
+    /// a relative folder; `Io` when the part file can't be moved (nothing
+    /// changes).
+    pub async fn set_output(
+        &self,
+        id: &str,
+        output_dir: Option<String>,
+        filename: Option<String>,
+    ) -> Result<Download> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let chosen_dir = non_blank(output_dir);
+        if let Some(dir) = chosen_dir.as_deref().filter(|d| !Path::new(d).is_absolute()) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidSettings,
+                format!("the output folder must be an absolute path: {dir}"),
+            ));
+        }
+        let (mut reg, stopped) = inner.lock_idle(id, Stop::Pause).await;
+        let mut d = inner.get(id)?;
+        if d.state == DownloadState::Completed {
+            return Err(CoreError::invalid_state(
+                "a completed download can't be saved elsewhere",
+            ));
+        }
+        // It was running: it carries on, from where it was.
+        let carry_on = stopped && d.state == DownloadState::Paused;
+        let dir = chosen_dir.clone().unwrap_or_else(|| d.output_dir.clone());
+        let stem = non_blank(filename).or_else(|| d.filename.clone());
+        let overwrite = inner.settings.read().await.overwrite_existing;
+        match engine::relocate(&inner.store, id, PathBuf::from(&dir), stem.as_deref(), overwrite).await {
+            // A file's title is its name.
+            Ok(name) => d.title = name.or(d.title),
+            Err(e) => {
+                if carry_on {
+                    inner.enqueue(&mut reg, &mut d);
+                    drop(reg);
+                    inner.kick.notify_one();
+                }
+                return Err(e);
+            }
+        }
+        d.output_dir = dir;
+        d.filename = stem;
+        if chosen_dir.is_some() {
+            d.folder_pending = false;
+        }
+        if carry_on {
+            inner.enqueue(&mut reg, &mut d);
+        } else {
+            d.updated_at = now_ms();
+            inner.write(&mut d)?;
+            inner.emit_updated(&d);
+        }
+        drop(reg);
+        inner.kick.notify_one();
+        Ok(d)
     }
 
     /// Remove every completed download from the list; their files stay
@@ -1278,7 +1344,6 @@ impl Inner {
                 format: &d.format,
                 resolved_format: d.resolved_format.as_deref(),
                 work_dir: &work,
-                filename: d.filename.as_deref(),
                 cookies_from_browser: cookies.as_deref(),
                 proxy: proxy.as_deref(),
                 ignore_certificate_errors: d.ignore_certificate_errors,
@@ -1329,11 +1394,11 @@ impl Inner {
         match status {
             Ok(s) if s.success() => match run.file.or_else(|| find_file(&work.join(FINAL_SUBDIR))) {
                 Some(file) => {
-                    let name = file
+                    let produced = file
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "download".into());
-                    Outcome::Completed(file, name)
+                    Outcome::Completed(file, final_name(d.filename.as_deref(), &produced))
                 }
                 None => Outcome::Failed(CoreError::new(
                     ErrorCode::Unknown,
@@ -1641,24 +1706,7 @@ fn move_blocking(src: &Path, dest_dir: &Path, name: &str) -> Result<(PathBuf, u6
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
-        return match std::fs::rename(src, &target) {
-            Ok(()) => Ok((target, size)),
-            Err(e) if is_cross_device(&e) => match std::fs::copy(src, &target) {
-                Ok(_) => {
-                    let _ = std::fs::remove_file(src);
-                    Ok((target, size))
-                }
-                Err(e) => {
-                    // Don't leave a truncated file in the user's folder.
-                    let _ = std::fs::remove_file(&target);
-                    Err(e.into())
-                }
-            },
-            Err(e) => {
-                let _ = std::fs::remove_file(&target);
-                Err(e.into())
-            }
-        };
+        return engine::move_onto(src, &target).map(|()| (target, size));
     }
     Err(CoreError::new(
         ErrorCode::Io,
@@ -1720,10 +1768,6 @@ fn file_progress(
         connections: Some(connections),
         segments: Some(segments),
     }
-}
-
-fn is_cross_device(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::CrossesDevices
 }
 
 #[cfg(test)]

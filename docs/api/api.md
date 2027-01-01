@@ -31,6 +31,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 | `cancel_download` | `id: string` | `Download` (state `canceled`) | `not_found`, `invalid_state` |
 | `retry_download` | `id: string` | `Download` (state `queued`) | `not_found`, `invalid_state` |
 | `remove_completed` | none | `null` | `storage` |
+| `set_output` | `id: string`, `outputDir?: string`, `filename?: string` | `Download` | `not_found`, `invalid_state`, `invalid_settings`, `io` |
 | `remove_download` | `id: string`, `deleteFile: boolean` | `null` | `not_found`, `io` |
 | `set_speed_limit` | `id: string`, `speedLimit: number` (KiB/s, `0` = none) | `Download` | `not_found` |
 | `list_downloads` | none | `Download[]`, newest first | `storage` |
@@ -79,6 +80,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
   If the server answers with an error or not at all, that start goes to yt-dlp and `kind` stays `null`, so the next start asks again. For a file, the title (the file name), the size and `resumable` fill in through `download-updated` when the server answers. For media, the title, thumbnail and sizes fill in when yt-dlp starts.
 - **`pause_download`, `cancel_download`, `remove_download`** stop the download's processes and wait for them to exit, then resolve with the final state. This takes up to about 3 s.
 - **`retry_download`** of a completed download downloads it again; the finished file stays, and the new one gets a free name (`name (1).ext`) unless `overwriteExisting` is on.
+- **`set_output`** (XDM's "save as") changes the folder (absolute) and/or the name (without extension; the file keeps its extension) of a download that isn't completed; an absent or blank value keeps the current one. A running download is paused, changed and started again, and comes back `queued`. A file's `<name>.part` moves with it (taking a numbered name if the new one is taken), so no progress is lost; a page's name is applied when it finishes. If the part file can't be moved, the call fails with `io` and nothing changes.
 - **`remove_completed`** removes every completed download from the list, with a `download-removed` event each; the files stay (XDM's "delete completed").
 - **`remove_download`** with `deleteFile: true` also deletes the finished file (completed downloads only). Partial data (yt-dlp's work folder, a file's `<name>.part`) is always deleted.
 - **Files in progress** sit in the output folder as `<name>.part`, preallocated to the full size, and are renamed when complete. A file is resumed only when the server still serves the same file: same size, and same ETag (or Last-Modified). If it changed, the download starts over. If the link now answers with a web page or an error, the download fails with the part file kept, so a later resume can still continue.

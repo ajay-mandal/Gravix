@@ -124,7 +124,6 @@ pub(crate) struct DownloadSpec<'a> {
     /// The download's own folder: partial files live here and the finished file
     /// lands in `<work_dir>/final`, never directly in the destination.
     pub work_dir: &'a Path,
-    pub filename: Option<&'a str>,
     pub cookies_from_browser: Option<&'a str>,
     /// `--proxy`'s value: absent for the system's proxy, empty for none.
     pub proxy: Option<&'a str>,
@@ -172,18 +171,26 @@ pub(crate) fn download_args(spec: &DownloadSpec<'_>, tools: &ToolPaths) -> Vec<S
     a.push("-P".into());
     a.push(format!("temp:{}", spec.work_dir.to_string_lossy()));
     a.push("-o".into());
-    a.push(output_template(spec.filename));
+    a.push(OUTPUT_TEMPLATE.into());
     a.push("--".into());
     a.push(spec.url.to_string());
     a
 }
 
-/// yt-dlp output template. User-supplied names are sanitized and `%` escaped.
-pub(crate) fn output_template(filename: Option<&str>) -> String {
+/// yt-dlp output template, the same on every run so a resume finds its
+/// partial files whatever the user names the download meanwhile. Title
+/// capped at 150 bytes; the id avoids collisions between same-titled videos.
+const OUTPUT_TEMPLATE: &str = "%(title).150B [%(id)s].%(ext)s";
+
+/// The finished file's name: the user's `filename`, sanitized, with the
+/// extension of the file yt-dlp `produced`, or that file's own name.
+pub(crate) fn final_name(filename: Option<&str>, produced: &str) -> String {
     match filename.map(sanitize_filename).filter(|n| !n.is_empty()) {
-        Some(name) => format!("{}.%(ext)s", name.replace('%', "%%")),
-        // Title capped at 150 bytes; the id avoids collisions between same-titled videos.
-        None => "%(title).150B [%(id)s].%(ext)s".to_string(),
+        Some(name) => match Path::new(produced).extension() {
+            Some(ext) => format!("{name}.{}", ext.to_string_lossy()),
+            None => name,
+        },
+        None => produced.to_string(),
     }
 }
 
@@ -449,12 +456,18 @@ mod tests {
                 format: &FormatChoice::Default,
                 resolved_format: resolved,
                 work_dir: &work,
-                filename: None,
                 cookies_from_browser: None,
                 proxy: None,
                 ignore_certificate_errors: false,
             };
             download_args(&spec, &tools())
+        }
+
+        /// The user's name is applied when the file is moved, so the
+        /// partial files keep their names across runs.
+        #[test]
+        fn output_template_is_title_and_id() {
+            assert_eq!(value_after(&args(None), "-o"), Some(OUTPUT_TEMPLATE));
         }
 
         #[test]
@@ -570,17 +583,24 @@ mod tests {
         }
     }
 
-    mod output_template {
+    mod final_name {
         use super::*;
 
+        const PRODUCED: &str = "Fake Video [ok].mp4";
+
         #[rstest]
-        #[case::none(None, "%(title).150B [%(id)s].%(ext)s")]
-        #[case::percent_escaped(Some("my 100% video"), "my 100%% video.%(ext)s")]
-        #[case::separators_replaced(Some("a/b:c\\d"), "a_b_c_d.%(ext)s")]
-        #[case::only_dots_falls_back(Some("  ..  "), "%(title).150B [%(id)s].%(ext)s")]
-        #[case::leading_dot_dropped(Some(".hidden"), "hidden.%(ext)s")]
+        #[case::none(None, PRODUCED)]
+        #[case::percent_kept(Some("my 100% video"), "my 100% video.mp4")]
+        #[case::separators_replaced(Some("a/b:c\\d"), "a_b_c_d.mp4")]
+        #[case::only_dots_falls_back(Some("  ..  "), PRODUCED)]
+        #[case::leading_dot_dropped(Some(".hidden"), "hidden.mp4")]
         fn for_name(#[case] name: Option<&str>, #[case] expected: &str) {
-            assert_eq!(output_template(name), expected);
+            assert_eq!(final_name(name, PRODUCED), expected);
+        }
+
+        #[test]
+        fn produced_file_without_extension_gives_the_bare_name() {
+            assert_eq!(final_name(Some("clip"), "noext"), "clip");
         }
 
         #[test]
