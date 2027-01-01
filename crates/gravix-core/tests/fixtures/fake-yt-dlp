@@ -2,13 +2,17 @@
 # Stand-in for yt-dlp in the integration tests. Behaviour is picked by the
 # URL's last path segment (https://fake.test/<scenario>) and it honours the
 # flags Gravix passes: -J, -f, -P home:/temp:, -o, --playlist-items, --proxy,
-# --no-check-certificates, and --config-locations - (a config on stdin, where
-# only a double-quoted --proxy line is read).
+# --no-check-certificates, and --config-locations - (a config on stdin, split
+# as yt-dlp does, where --proxy, --username and --password are read). Each
+# run appends `<url> TAB <username> TAB <password>` to page-logins beside
+# itself (`<none>` for one not given), and its arguments to argv.
 set -u
 
 if [ "${1:-}" = "--version" ]; then echo "2099.01.01"; exit 0; fi
 
+printf '%s\n' "$*" >> "$(dirname "$0")/argv"
 json=0 format="" home="" temp="" template="" items="1" url="" proxy="unset" certs=checked
+username="<none>" password="<none>"
 while [ $# -gt 0 ]; do
   case "$1" in
     -J) json=1 ;;
@@ -21,10 +25,17 @@ while [ $# -gt 0 ]; do
     --config-locations)
       if [ "$2" = "-" ]; then
         echo "Reading options from STDIN - EOF (Ctrl+D) to end:" >&2
-        while IFS= read -r line; do
-          case "$line" in
-            '--proxy "'*'"') v="${line#--proxy \"}"; proxy="${v%\"}" ;;
+        # Single quotes and comments split the same in bash and Python's shlex.
+        eval "stdin_args=($(cat))"
+        i=0
+        while [ $i -lt ${#stdin_args[@]} ]; do
+          v="${stdin_args[$((i + 1))]:-}"
+          case "${stdin_args[$i]}" in
+            --proxy) proxy="$v"; i=$((i + 1)) ;;
+            --username) username="$v"; i=$((i + 1)) ;;
+            --password) password="$v"; i=$((i + 1)) ;;
           esac
+          i=$((i + 1))
         done
       fi
       shift ;;
@@ -33,6 +44,7 @@ while [ $# -gt 0 ]; do
   shift
 done
 scenario="${url##*/}"
+printf '%s\t%s\t%s\n' "$url" "$username" "$password" >> "$(dirname "$0")/page-logins"
 
 # An https link outside fake.test stands for the test server's self-signed
 # certificate (tests/support/tls.rs): refused unless --no-check-certificates.
@@ -58,6 +70,7 @@ if [ "$json" = 1 ]; then
     playlist1) echo '{"_type":"playlist","id":"p1","title":"One","entries":[{"_type":"url","id":"ok","url":"https://fake.test/ok"}]}' ;;
     playlist2) echo '{"_type":"playlist","id":"p2","title":"Two","entries":[{"_type":"url","id":"a","url":"https://fake.test/ok"},{"_type":"url","id":"b","url":"https://fake.test/ok"}]}' ;;
     private) echo "ERROR: [fake] private: Private video. Sign in if you've been granted access" >&2; exit 1 ;;
+    login-refused) echo "ERROR: [fake] Unable to log in: Invalid username or password" >&2; exit 1 ;;
     *) echo "ERROR: Unsupported URL: $url" >&2; exit 1 ;;
   esac
   exit 0
@@ -126,6 +139,8 @@ case "$scenario" in
   bad-utf8)
     printf 'noise \377 here\n'; printf 'warn \377\n' >&2
     two_streams ;;
+  login-refused)
+    echo "ERROR: [fake] Unable to log in: Invalid username or password" >&2; exit 1 ;;
   private)
     echo "ERROR: [fake] private: Private video. Sign in if you've been granted access" >&2; exit 1 ;;
   fail-after-start)

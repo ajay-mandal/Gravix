@@ -398,7 +398,7 @@ Follow-ups (not in this phase):
     logins across sites is `unsupported_url` for now). Nothing reaches the database, events,
     logs or argv; a link's `user:pass@` becomes a session login. `save_credentials` / `remove_credentials`,
     `credentials_required` with `CoreError.origin`, CLI `login` / `logout`. yt-dlp never gets a
-    login: a page behind one fails with `unsupported_url`. Follow-ups: Digest auth (2.12), a
+    Basic login: a page behind one fails with `unsupported_url`. Follow-ups: Digest auth (2.12), a
     list of saved logins (6.9), and a segment refused mid-run after the re-check still says
     `login_required`.
   - manual HTTP/SOCKS proxy: done, the `proxy` setting (system, none, or an http, https,
@@ -413,6 +413,15 @@ Follow-ups (not in this phase):
     refusals (407 to CONNECT, SOCKS5) are recognised by hyper-util's error texts, whose types
     are private: a hyper-util update that changes them makes them `network` again, which the
     tests would catch. yt-dlp sends a non-ASCII proxy password as Latin-1, reqwest as UTF-8.
+  - page accounts for yt-dlp (4.3): done, `save_page_credentials` / `remove_page_credentials`,
+    kept in the Keychain under a third service ("Gravix page login", account = origin) or for
+    the session. Looked up by each page's origin, a single-entry playlist's entry by its own;
+    given as `--username` / `--password` in the same stdin config as the proxy, quoted for
+    yt-dlp's `shlex` parser (checked against yt-dlp's `parseOpts`). Both are always sent, since
+    a user name alone makes yt-dlp prompt. A refused account ("unable to log in", "wrong
+    password", …) is `login_required`. yt-dlp's `--username` is global to the run, so an
+    embedded player's extractor may see it too; a `--netrc-cmd` per extractor key would scope
+    it but needs the key before the run (a follow-up).
   - per-download speed limit: done, the `speedLimit` download option and `set_speed_limit`
   - "overwrite" duplicate action: done, the `overwriteExisting` setting (XDM's checkbox)
   - categories: done, `Download.category` from the file's extension (XDM's lists, compared

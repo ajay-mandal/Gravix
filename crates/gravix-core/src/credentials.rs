@@ -1,5 +1,6 @@
 //! Logins: a site's for HTTP Basic auth, each kept for the origin (scheme,
-//! host, port) that asked for it, and a manual proxy's, kept for its address.
+//! host, port) that asked for it; a page's account for yt-dlp, kept for its
+//! origin apart from the sites'; and a manual proxy's, kept for its address.
 //! Remembered in the Keychain (macOS), or for this session only. Nothing of
 //! them goes to the database, events, logs or argv.
 
@@ -16,6 +17,9 @@ const SITE_SERVICE: &str = "Gravix site login";
 /// The service for a proxy's login, apart from the sites', so a site at the
 /// proxy's address never gets it; its account is [`proxy_key`].
 const PROXY_SERVICE: &str = "Gravix proxy login";
+/// The service for a page's account, given to yt-dlp; apart from the sites',
+/// so a Basic login never reaches yt-dlp. Its account is the origin.
+const PAGE_SERVICE: &str = "Gravix page login";
 
 /// A user name and password. Neither `Serialize` nor a revealing `Debug`, so
 /// it can't reach the database, events or logs by accident.
@@ -73,6 +77,11 @@ impl Logins {
     /// Proxies' logins, by [`proxy_key`].
     pub(crate) fn for_proxies(store: Option<Arc<CredentialStore>>) -> Self {
         Self::with_service(store, PROXY_SERVICE)
+    }
+
+    /// Pages' accounts for yt-dlp, by origin.
+    pub(crate) fn for_pages(store: Option<Arc<CredentialStore>>) -> Self {
+        Self::with_service(store, PAGE_SERVICE)
     }
 
     fn with_service(store: Option<Arc<CredentialStore>>, service: &'static str) -> Self {

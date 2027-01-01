@@ -152,6 +152,28 @@ async fn remove_proxy_credentials(manager: State<'_, Manager>) -> CmdResult<()> 
     manager.remove_proxy_credentials().await
 }
 
+/// Save the account yt-dlp logs in with on a site's pages (`origin`: any
+/// link to the site); `remember` keeps it in the Keychain, otherwise it lasts
+/// for this session.
+#[tauri::command]
+async fn save_page_credentials(
+    manager: State<'_, Manager>,
+    origin: String,
+    username: String,
+    password: String,
+    remember: bool,
+) -> CmdResult<()> {
+    manager
+        .save_page_credentials(&origin, &username, &password, remember)
+        .await
+}
+
+/// Forget a site's account for its pages.
+#[tauri::command]
+async fn remove_page_credentials(manager: State<'_, Manager>, origin: String) -> CmdResult<()> {
+    manager.remove_page_credentials(&origin).await
+}
+
 /// Start the download queue: its paused and failed members run one at a time.
 #[tauri::command]
 async fn start_queue(manager: State<'_, Manager>) -> CmdResult<()> {
@@ -202,6 +224,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         remove_credentials,
         save_proxy_credentials,
         remove_proxy_credentials,
+        save_page_credentials,
+        remove_page_credentials,
         start_queue,
         stop_queue,
         queue_running,
@@ -754,6 +778,60 @@ mod tests {
                 error_code(invoke(&h, "fetch_metadata", json!({ "url": url })))
             ),
             (Ok(Value::Null), json!("proxy_login_required"))
+        );
+    }
+
+    fn save_page_login(h: &Harness) -> Result<Value, Value> {
+        let args = json!({ "origin": h.server.base, "username": "me", "password": "pw", "remember": true });
+        invoke(h, "save_page_credentials", args)
+    }
+
+    /// The account the fake yt-dlp got on its last run.
+    fn page_login_sent(h: &Harness) -> String {
+        let log = std::fs::read_to_string(h.dir.path().join("data/bin/page-logins")).unwrap();
+        let last = log.lines().last().unwrap();
+        last.split_once('\t').unwrap().1.to_string()
+    }
+
+    #[test]
+    fn save_page_credentials_gives_yt_dlp_the_login() {
+        let h = harness();
+
+        let saved = save_page_login(&h);
+        invoke(&h, "fetch_metadata", json!({ "url": h.server.url("/ok") })).unwrap();
+
+        assert_eq!(
+            (saved, page_login_sent(&h)),
+            (Ok(Value::Null), "me\tpw".to_string())
+        );
+    }
+
+    #[test]
+    fn remove_page_credentials_forgets_the_login() {
+        let h = harness();
+        save_page_login(&h).unwrap();
+
+        let removed = invoke(&h, "remove_page_credentials", json!({ "origin": h.server.base }));
+        invoke(&h, "fetch_metadata", json!({ "url": h.server.url("/ok") })).unwrap();
+
+        assert_eq!(
+            (removed, page_login_sent(&h)),
+            (Ok(Value::Null), "<none>\t<none>".to_string())
+        );
+    }
+
+    #[test]
+    fn refused_page_login_is_login_required() {
+        let h = harness();
+        save_page_login(&h).unwrap();
+
+        assert_eq!(
+            error_code(invoke(
+                &h,
+                "fetch_metadata",
+                json!({ "url": h.server.url("/login-refused") })
+            )),
+            json!("login_required")
         );
     }
 

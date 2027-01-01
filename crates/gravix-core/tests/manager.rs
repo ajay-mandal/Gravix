@@ -1080,6 +1080,276 @@ mod queue {
     }
 }
 
+/// A page's account for yt-dlp (`save_page_credentials`): given on stdin to
+/// the runs for its origin's pages only.
+mod page_logins {
+    use super::*;
+
+    pub(super) const USER: &str = "me";
+    /// Every character yt-dlp's config parser treats specially, and more.
+    pub(super) const PASSWORD: &str = "p'\"\\$`# -x é";
+
+    /// One run of the fake: its URL, and the account it got.
+    #[derive(Debug, PartialEq)]
+    pub(super) struct Run {
+        pub(super) url: String,
+        pub(super) login: Option<(String, String)>,
+    }
+
+    impl Env {
+        fn origin(&self) -> String {
+            self.server.base.clone()
+        }
+
+        pub(super) async fn save_page_login(&self, origin: &str, remember: bool) {
+            self.manager
+                .save_page_credentials(origin, USER, PASSWORD, remember)
+                .await
+                .unwrap();
+        }
+
+        /// Every yt-dlp run so far, in order.
+        pub(super) fn runs(&self) -> Vec<Run> {
+            let log = std::fs::read_to_string(self.data.join("bin/page-logins")).unwrap_or_default();
+            log.lines()
+                .map(|line| {
+                    let mut f = line.split('\t');
+                    let url = f.next().unwrap().to_string();
+                    let (user, password) = (f.next().unwrap(), f.next().unwrap());
+                    let login = (user != "<none>").then(|| (user.to_string(), password.to_string()));
+                    Run { url, login }
+                })
+                .collect()
+        }
+
+        async fn fetch(&self, scenario: &str) -> Result<gravix_core::MediaInfo, CoreError> {
+            self.manager.fetch_metadata(&self.url(scenario), false).await
+        }
+    }
+
+    fn login() -> Option<(String, String)> {
+        Some((USER.to_string(), PASSWORD.to_string()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_reaches_yt_dlp_when_fetching() {
+        let env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(
+            env.runs(),
+            [Run {
+                url: env.url("ok"),
+                login: login()
+            }]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_reaches_yt_dlp_when_downloading() {
+        let mut env = env().await;
+        env.save_page_login(&env.origin(), false).await;
+
+        let d = env.start("ok").await;
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(env.runs().last().unwrap().login, login());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_is_not_on_the_command_line() {
+        let mut env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        env.fetch("ok").await.unwrap();
+        let d = env.start("ok").await;
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        let argv = std::fs::read_to_string(env.data.join("bin/argv")).unwrap();
+
+        assert_eq!(
+            (
+                argv.contains(PASSWORD),
+                argv.contains("--password"),
+                argv.contains("--username")
+            ),
+            (false, false, false)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::another_site("https://other.test")]
+    #[case::another_port("http://127.0.0.1:1")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_of_another_origin_is_not_sent(#[case] origin: &str) {
+        let env = env().await;
+        env.save_page_login(origin, true).await;
+
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(env.runs()[0].login, None);
+    }
+
+    /// A single-entry playlist is fetched again at its entry's URL, on
+    /// another site (`https://fake.test`): that run gets that site's account,
+    /// never the page's.
+    #[rstest::rstest]
+    #[case::page_login_stays(false, None)]
+    #[case::entry_gets_its_own(true, login())]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playlist_entry_gets_its_own_site_login(
+        #[case] save_for_entry: bool,
+        #[case] expected: Option<(String, String)>,
+    ) {
+        let env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        if save_for_entry {
+            env.save_page_login("https://fake.test", true).await;
+        }
+
+        env.fetch("playlist-proxy").await.unwrap();
+
+        let runs = env.runs();
+        assert_eq!(
+            (
+                runs.len(),
+                runs[0].login.clone(),
+                runs[1].url.as_str(),
+                runs[1].login.clone()
+            ),
+            (2, login(), "https://fake.test/proxy", expected)
+        );
+    }
+
+    /// Basic logins (`save_credentials`) are kept apart: yt-dlp never gets one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn site_login_is_not_given_to_yt_dlp() {
+        let env = env().await;
+        env.manager
+            .save_credentials(&env.origin(), USER, PASSWORD, true)
+            .await
+            .unwrap();
+
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(env.runs()[0].login, None);
+    }
+
+    #[rstest::rstest]
+    #[case::remembered(true, login())]
+    #[case::session_only(false, None)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_after_a_restart(#[case] remember: bool, #[case] expected: Option<(String, String)>) {
+        let env = env().await;
+        env.save_page_login(&env.origin(), remember).await;
+
+        let env = env.reopen().await;
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(env.runs()[0].login, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removed_page_login_is_not_sent() {
+        let env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        env.manager.remove_page_credentials(&env.origin()).await.unwrap();
+
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(env.runs()[0].login, None);
+    }
+
+    /// The site refused the account: `login_required`, when fetching and
+    /// when downloading.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refused_page_login_is_login_required() {
+        let mut env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        let fetched = env.fetch("login-refused").await;
+
+        let d = env.start("login-refused").await;
+        let failed = env.wait_for(&d.id, DownloadState::Failed).await;
+
+        assert_eq!(
+            (code(fetched), failed.error.unwrap().code),
+            (ErrorCode::LoginRequired, ErrorCode::LoginRequired)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::not_a_link("nowhere", ErrorCode::InvalidUrl)]
+    #[case::colon_in_user_name("https://e.test", ErrorCode::InvalidSettings)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bad_page_login_is_refused(#[case] origin: &str, #[case] expected: ErrorCode) {
+        let env = env().await;
+        let user = if expected == ErrorCode::InvalidSettings {
+            "a:b"
+        } else {
+            USER
+        };
+
+        assert_eq!(
+            code(
+                env.manager
+                    .save_page_credentials(origin, user, PASSWORD, false)
+                    .await
+            ),
+            expected
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_is_refused_after_shutdown() {
+        let env = env().await;
+        env.manager.shutdown().await;
+
+        assert_eq!(
+            (
+                code(
+                    env.manager
+                        .save_page_credentials(&env.origin(), USER, PASSWORD, false)
+                        .await
+                ),
+                code(env.manager.remove_page_credentials(&env.origin()).await)
+            ),
+            (ErrorCode::InvalidState, ErrorCode::InvalidState)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_is_kept_nowhere() {
+        let mut env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        let mut seen = Vec::new();
+        let d = env.start("ok").await;
+        loop {
+            let event = tokio::time::timeout(WAIT, env.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            seen.push(serde_json::to_string(&event).unwrap());
+            if let CoreEvent::DownloadUpdated { download } = event
+                && download.id == d.id
+                && download.state == DownloadState::Completed
+            {
+                break;
+            }
+        }
+        env.manager.shutdown().await;
+
+        let mut kept = seen.join("\n").into_bytes();
+        for entry in std::fs::read_dir(&env.data).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                kept.extend(std::fs::read(path).unwrap());
+            }
+        }
+        assert!(!kept.windows(PASSWORD.len()).any(|w| w == PASSWORD.as_bytes()));
+    }
+}
+
 /// Keeping the Mac from idle sleep while downloads run (`preventSleep`).
 mod sleep {
     use super::*;
@@ -2903,6 +3173,32 @@ mod files {
             /// config on stdin, as Gravix passes a proxy with a login, when
             /// fetching a page, a playlist's entry again, and downloading.
             #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_and_page_login_reach_yt_dlp_together() {
+                let env = env().await;
+                env.set_proxy(manual("http://127.0.0.1:1080")).await;
+                env.save_proxy_login(false).await;
+                env.save_page_login(&env.server.base, false).await;
+
+                let title = env
+                    .manager
+                    .fetch_metadata(&env.url("proxy"), false)
+                    .await
+                    .unwrap()
+                    .title;
+
+                assert_eq!(
+                    (title, env.runs()[0].login.clone()),
+                    (
+                        Some(format!("proxy http://{USER}:{ENCODED}@127.0.0.1:1080/")),
+                        Some((
+                            crate::page_logins::USER.to_string(),
+                            crate::page_logins::PASSWORD.to_string()
+                        ))
+                    )
+                );
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
             async fn proxy_login_reaches_yt_dlp() {
                 let mut env = env().await;
                 // No proxy listens at 1080: the probe fails and leaves the page to yt-dlp.
@@ -3545,11 +3841,15 @@ mod files {
     mod logins {
         use std::any::Any;
         use std::collections::HashMap;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use keyring_core::api::CredentialStoreApi;
         use keyring_core::{CredentialStore, Entry};
         use server::Auth;
+
+        /// The Keychain services, pinned: renaming one loses every saved login.
+        const SITE_SERVICE: &str = "Gravix site login";
+        const PROXY_SERVICE: &str = "Gravix proxy login";
+        const PAGE_SERVICE: &str = "Gravix page login";
 
         use super::*;
 
@@ -3595,11 +3895,23 @@ mod files {
             }
         }
 
-        /// Counts the entries asked of a store: every read or write of a
-        /// login builds one.
+        /// Records the service of each entry asked of a store: every read or
+        /// write of a login builds one.
         struct Counting {
             inner: Arc<CredentialStore>,
-            builds: AtomicUsize,
+            services: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl Counting {
+            /// How many entries of `service` were asked for.
+            fn builds(&self, service: &str) -> usize {
+                self.services
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| *s == service)
+                    .count()
+            }
         }
 
         impl CredentialStoreApi for Counting {
@@ -3617,7 +3929,7 @@ mod files {
                 user: &str,
                 modifiers: Option<&HashMap<&str, &str>>,
             ) -> keyring_core::Result<Entry> {
-                self.builds.fetch_add(1, Ordering::SeqCst);
+                self.services.lock().unwrap().push(service.to_string());
                 self.inner.build(service, user, modifiers)
             }
 
@@ -3631,7 +3943,7 @@ mod files {
             let env = env().await;
             let counting = Arc::new(Counting {
                 inner: keyring_core::mock::Store::new().unwrap(),
-                builds: AtomicUsize::new(0),
+                services: std::sync::Mutex::default(),
             });
             let store: Arc<CredentialStore> = counting.clone();
             let env = Env { logins: store, ..env }.reopen().await;
@@ -4125,9 +4437,14 @@ mod files {
             );
         }
 
-        /// Downloads that no site asks a login for never read the store.
+        /// Downloads that no site asks a login for never read the site or
+        /// proxy logins. (yt-dlp runs look up their page's account, which
+        /// can't wait for a challenge: yt-dlp asks for none.)
+        #[rstest::rstest]
+        #[case::site_logins(SITE_SERVICE)]
+        #[case::proxy_logins(PROXY_SERVICE)]
         #[tokio::test(flavor = "multi_thread")]
-        async fn ordinary_downloads_never_read_the_logins() {
+        async fn ordinary_downloads_never_read_the_logins(#[case] service: &str) {
             let (mut env, counting) = counted().await;
             let file = env.server.file("/app.bin", Resource::new(MIB));
             let page = env.url("ok");
@@ -4136,7 +4453,19 @@ mod files {
             env.result_of(&page, DownloadOptions::default()).await.unwrap();
             env.manager.fetch_metadata(&file, false).await.unwrap();
 
-            assert_eq!(counting.builds.load(Ordering::SeqCst), 0);
+            assert_eq!(counting.builds(service), 0);
+        }
+
+        /// File downloads never read the pages' accounts either.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_downloads_never_read_the_page_accounts() {
+            let (mut env, counting) = counted().await;
+            let file = env.server.file("/app.bin", Resource::new(MIB));
+
+            env.result_of(&file, DownloadOptions::default()).await.unwrap();
+            env.manager.fetch_metadata(&file, false).await.unwrap();
+
+            assert_eq!(counting.builds(PAGE_SERVICE), 0);
         }
 
         /// The counter above sees a lookup: a site that asks is looked up.
@@ -4147,7 +4476,7 @@ mod files {
 
             let _ = env.result_of(&url, DownloadOptions::default()).await;
 
-            assert_eq!(counting.builds.load(Ordering::SeqCst), 1);
+            assert_eq!(counting.builds(SITE_SERVICE), 1);
         }
 
         #[rstest::rstest]

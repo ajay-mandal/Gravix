@@ -42,6 +42,8 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 | `remove_credentials` | `origin: string` | `null` | `invalid_url`, `storage` |
 | `save_proxy_credentials` | `username: string`, `password: string`, `remember: boolean` | `null` | `invalid_settings`, `storage` |
 | `remove_proxy_credentials` | none | `null` | `invalid_settings`, `storage` |
+| `save_page_credentials` | `origin: string`, `username: string`, `password: string`, `remember: boolean` | `null` | `invalid_url`, `invalid_settings`, `storage` |
+| `remove_page_credentials` | `origin: string` | `null` | `invalid_url`, `storage` |
 | `start_queue` | none | `null` | `invalid_state` (after shutdown) |
 | `stop_queue` | none | `null` | `invalid_state` (after shutdown), `storage` |
 | `queue_running` | none | `boolean` | none |
@@ -56,7 +58,7 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
   - A playlist that wraps a single video returns that video.
   - `isLive: true` means the link can't be downloaded yet.
   - `ignoreCertificateErrors: true` accepts any TLS certificate, as the download option does. Offer it after a `certificate` error.
-  - A link behind a site's login: see `save_credentials`. A media file behind one is described as a plain file, and a page behind one fails with `unsupported_url`, because yt-dlp never gets the login.
+  - A link behind a site's login: see `save_credentials`. A media file behind one is described as a plain file, and a page behind one fails with `unsupported_url`, because yt-dlp never gets that login. A page whose site wants an account (a sign-in form) gives `login_required`: see `save_page_credentials`.
 - **`start_download`** needs only the URL. `options` may set:
   - `format`, a `FormatChoice`:
     - `{ kind: "default" }`: H.264 + AAC MP4 that plays everywhere
@@ -155,6 +157,15 @@ States mean:
   - It applies at once, to file downloads (an HTTP proxy's `Proxy-Authorization`, through CONNECT for https links, or SOCKS5's user name and password) and to yt-dlp, which reads the proxy from its standard input rather than its command line.
   - A user name can't contain `:`.
 - **`remove_proxy_credentials`** forgets the manual proxy's login, in memory and in the Keychain.
+- **`save_page_credentials`** keeps the account yt-dlp signs in with on a site's pages (yt-dlp's `--username` and `--password`), for a page that gave `login_required`:
+  - `origin`: any http(s) link to the site; only its scheme, host and port count, so save it for the page's own site (`https://www.example.com`, not `https://example.com`).
+  - `remember: true` saves it in the macOS Keychain, apart from site and proxy logins; `false` keeps it in memory until the app quits. Nothing goes to the database.
+  - yt-dlp gets it on its standard input, never on its command line, when it reads or downloads a page of that site. A playlist entry on another site gets that site's account, if one is saved.
+  - Basic logins (`save_credentials`) are never given to yt-dlp, and this account is never sent by the engine.
+  - Then `retry_download` the download. An account the site refuses gives `login_required` again. Many sites (YouTube among them) don't take a password at all: for those use `cookiesFromBrowser`.
+  - yt-dlp offers the account to whichever of its site handlers reads the page, which can include a player embedded from another site.
+  - A user name can't contain `:`.
+- **`remove_page_credentials`** forgets a site's account for its pages, in memory and in the Keychain.
 
 A file with `resumable: false` (the server doesn't support ranges, or sends no length) uses one connection, and pausing or an interruption starts it over. Retry also asks again whether the URL is a file or media.
 
@@ -165,7 +176,7 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 | `invalid_url` | not an http(s) link |
 | `unsupported_url` | no extractor for this site (yt-dlp) |
 | `unavailable` | private, removed, region-blocked, or doesn't exist; for files also HTTP 404/410 and other 4xx, a link that now serves a web page, or answers that still don't match the file after one re-check during a download |
-| `login_required` | sign-in, age check or bot check; enabling `cookiesFromBrowser` in settings usually helps. For files: a 401 without a Basic challenge |
+| `login_required` | sign-in, age check or bot check; `save_page_credentials` for the page's site, or enabling `cookiesFromBrowser` in settings, usually helps. For files: a 401 without a Basic challenge |
 | `credentials_required` | the site (`CoreError.origin`) asks for a Basic login and none is saved, or it refused the saved one: `save_credentials`, then retry |
 | `proxy_login_required` | the manual proxy wants a user name and password and none is saved, or it refused the saved one (HTTP 407, a 407 to CONNECT, or a SOCKS5 handshake). Not retried: `save_proxy_credentials`, then retry |
 | `live_stream` | live or upcoming stream |

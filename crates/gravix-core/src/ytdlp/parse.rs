@@ -338,6 +338,15 @@ pub(crate) fn classify_error(stderr: &[String], exit_code: Option<i32>) -> CoreE
         "confirm your age",
         "members-only",
         "join this channel",
+        // A page account (`save_page_credentials`) the site refused.
+        "unable to log in",
+        "unable to login",
+        "login failed",
+        "wrong password",
+        "incorrect password",
+        "incorrect username",
+        "invalid username or password",
+        "bad username or password",
     ]) {
         ErrorCode::LoginRequired
     } else if has(&["is live", "premieres in", "live stream"]) {
@@ -797,6 +806,14 @@ mod tests {
         #[case("confirm your age", ErrorCode::LoginRequired)]
         #[case("members-only", ErrorCode::LoginRequired)]
         #[case("join this channel", ErrorCode::LoginRequired)]
+        #[case("unable to log in", ErrorCode::LoginRequired)]
+        #[case("unable to login: x", ErrorCode::LoginRequired)]
+        #[case("login failed", ErrorCode::LoginRequired)]
+        #[case("wrong password", ErrorCode::LoginRequired)]
+        #[case("incorrect password", ErrorCode::LoginRequired)]
+        #[case("incorrect username", ErrorCode::LoginRequired)]
+        #[case("invalid username or password", ErrorCode::LoginRequired)]
+        #[case("bad username or password", ErrorCode::LoginRequired)]
         #[case("is live", ErrorCode::LiveStream)]
         #[case("premieres in 2 days", ErrorCode::LiveStream)]
         #[case("live stream", ErrorCode::LiveStream)]

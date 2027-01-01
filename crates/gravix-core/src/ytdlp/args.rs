@@ -5,6 +5,7 @@ use std::path::Path;
 
 use reqwest::Url;
 
+use crate::credentials::Credentials;
 use crate::model::{AudioFormat, FormatChoice};
 use crate::tools::ToolPaths;
 
@@ -48,6 +49,7 @@ fn common(
     tools: &ToolPaths,
     cookies_from_browser: Option<&str>,
     proxy: Option<&str>,
+    login: Option<&Credentials>,
     ignore_certificate_errors: bool,
 ) -> Vec<String> {
     let mut a: Vec<String> = [
@@ -76,10 +78,11 @@ fn common(
         a.push("--cookies-from-browser".into());
         a.push(browser.to_string());
     }
-    match proxy {
-        Some(proxy) if has_login(proxy) => a.extend(["--config-locations", "-"].map(String::from)),
-        Some(proxy) => a.extend(["--proxy".to_string(), proxy.to_string()]),
-        None => {}
+    if stdin_config(proxy, login).is_some() {
+        a.extend(["--config-locations", "-"].map(String::from));
+    }
+    if let Some(proxy) = proxy.filter(|p| !has_login(p)) {
+        a.extend(["--proxy".to_string(), proxy.to_string()]);
     }
     if ignore_certificate_errors {
         a.push("--no-check-certificates".into());
@@ -87,13 +90,29 @@ fn common(
     a
 }
 
-/// The config yt-dlp reads from stdin (`--config-locations -`): the proxy,
-/// when it carries a login. Double quotes, as the config is split like a
-/// shell line; the login inside is percent-encoded, so it holds no quote.
-pub(crate) fn stdin_config(proxy: Option<&str>) -> Option<String> {
-    proxy
-        .filter(|p| has_login(p))
-        .map(|p| format!("--proxy \"{p}\"\n"))
+/// The config yt-dlp reads from stdin (`--config-locations -`), for what
+/// must stay off argv: the proxy when it carries a login, and the page's
+/// account (a password always goes with the user name, or yt-dlp would ask
+/// for one on the terminal).
+pub(crate) fn stdin_config(proxy: Option<&str>, login: Option<&Credentials>) -> Option<String> {
+    let mut config = String::new();
+    if let Some(proxy) = proxy.filter(|p| has_login(p)) {
+        config.push_str(&format!("--proxy {}\n", quoted(proxy)));
+    }
+    if let Some(login) = login {
+        config.push_str(&format!(
+            "--username {}\n--password {}\n",
+            quoted(&login.username),
+            quoted(&login.password)
+        ));
+    }
+    (!config.is_empty()).then_some(config)
+}
+
+/// One word for yt-dlp's config parser, Python's `shlex.split` (POSIX):
+/// `shlex.quote`'s rule, in single quotes with each `'` as `'"'"'`.
+fn quoted(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\"'\"'"))
 }
 
 fn has_login(proxy: &str) -> bool {
@@ -107,9 +126,16 @@ pub(crate) fn metadata_args(
     tools: &ToolPaths,
     cookies_from_browser: Option<&str>,
     proxy: Option<&str>,
+    login: Option<&Credentials>,
     ignore_certificate_errors: bool,
 ) -> Vec<String> {
-    let mut a = common(tools, cookies_from_browser, proxy, ignore_certificate_errors);
+    let mut a = common(
+        tools,
+        cookies_from_browser,
+        proxy,
+        login,
+        ignore_certificate_errors,
+    );
     a.extend(["-J", "--flat-playlist", "--no-playlist", "--", url].map(String::from));
     a
 }
@@ -127,6 +153,8 @@ pub(crate) struct DownloadSpec<'a> {
     pub cookies_from_browser: Option<&'a str>,
     /// `--proxy`'s value: absent for the system's proxy, empty for none.
     pub proxy: Option<&'a str>,
+    /// The page's account (read from stdin, never argv).
+    pub login: Option<&'a Credentials>,
     /// `--no-check-certificates`.
     pub ignore_certificate_errors: bool,
 }
@@ -137,6 +165,7 @@ pub(crate) fn download_args(spec: &DownloadSpec<'_>, tools: &ToolPaths) -> Vec<S
         tools,
         spec.cookies_from_browser,
         spec.proxy,
+        spec.login,
         spec.ignore_certificate_errors,
     );
     let sel = selector(spec.format);
@@ -317,28 +346,28 @@ mod tests {
 
         #[test]
         fn puts_url_last() {
-            let a = metadata_args("https://e.com/-v", &tools(), None, None, false);
+            let a = metadata_args("https://e.com/-v", &tools(), None, None, None, false);
 
             assert_eq!(a.last().map(String::as_str), Some("https://e.com/-v"));
         }
 
         #[test]
         fn puts_double_dash_before_url() {
-            let a = metadata_args("https://e.com/-v", &tools(), None, None, false);
+            let a = metadata_args("https://e.com/-v", &tools(), None, None, None, false);
 
             assert_eq!(a[a.len() - 2], "--");
         }
 
         #[test]
         fn ignores_user_config() {
-            let a = metadata_args("https://e.com", &tools(), None, None, false);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, false);
 
             assert!(has(&a, "--ignore-config"));
         }
 
         #[test]
         fn passes_deno_as_js_runtime() {
-            let a = metadata_args("https://e.com", &tools(), None, None, false);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, false);
 
             assert_eq!(
                 value_after(&a, "--js-runtimes"),
@@ -348,7 +377,7 @@ mod tests {
 
         #[test]
         fn passes_ffmpeg_location() {
-            let a = metadata_args("https://e.com", &tools(), None, None, false);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, false);
 
             assert_eq!(
                 value_after(&a, "--ffmpeg-location"),
@@ -365,14 +394,14 @@ mod tests {
                 ..Default::default()
             };
 
-            let a = metadata_args("https://e.com", &t, None, None, false);
+            let a = metadata_args("https://e.com", &t, None, None, None, false);
 
             assert!(!has(&a, flag));
         }
 
         #[test]
         fn passes_cookies_from_browser_trimmed() {
-            let a = metadata_args("https://e.com", &tools(), Some(" chrome "), None, false);
+            let a = metadata_args("https://e.com", &tools(), Some(" chrome "), None, None, false);
 
             assert_eq!(value_after(&a, "--cookies-from-browser"), Some("chrome"));
         }
@@ -381,7 +410,7 @@ mod tests {
         #[case(None)]
         #[case(Some("  "))]
         fn omits_cookies_when_unset_or_blank(#[case] browser: Option<&str>) {
-            let a = metadata_args("https://e.com", &tools(), browser, None, false);
+            let a = metadata_args("https://e.com", &tools(), browser, None, None, false);
 
             assert!(!has(&a, "--cookies-from-browser"));
         }
@@ -391,14 +420,14 @@ mod tests {
         #[case("socks5h://127.0.0.1:1080")]
         #[case("")]
         fn passes_proxy_as_given(#[case] proxy: &str) {
-            let a = metadata_args("https://e.com", &tools(), None, Some(proxy), false);
+            let a = metadata_args("https://e.com", &tools(), None, Some(proxy), None, false);
 
             assert_eq!(value_after(&a, "--proxy"), Some(proxy));
         }
 
         #[test]
         fn omits_proxy_when_unset() {
-            let a = metadata_args("https://e.com", &tools(), None, None, false);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, false);
 
             assert!(!has(&a, "--proxy"));
         }
@@ -410,16 +439,16 @@ mod tests {
         #[case::password_only("socks5h://:s3cret@127.0.0.1:1080")]
         #[case::user_only("socks5://s3cret@127.0.0.1:1080")]
         fn proxy_with_a_login_is_read_from_stdin(#[case] proxy: &str) {
-            let a = metadata_args("https://e.com", &tools(), None, Some(proxy), false);
+            let a = metadata_args("https://e.com", &tools(), None, Some(proxy), None, false);
 
             assert_eq!(
                 (
                     value_after(&a, "--config-locations"),
                     has(&a, "--proxy"),
                     a.iter().any(|x| x.contains("s3cret")),
-                    stdin_config(Some(proxy)),
+                    stdin_config(Some(proxy), None),
                 ),
-                (Some("-"), false, false, Some(format!("--proxy \"{proxy}\"\n")))
+                (Some("-"), false, false, Some(format!("--proxy '{proxy}'\n")))
             );
         }
 
@@ -428,11 +457,77 @@ mod tests {
         #[case::direct(Some(""))]
         #[case::no_login(Some("socks5h://127.0.0.1:1080"))]
         fn proxy_without_a_login_needs_no_stdin(#[case] proxy: Option<&str>) {
-            let a = metadata_args("https://e.com", &tools(), None, proxy, false);
+            let a = metadata_args("https://e.com", &tools(), None, proxy, None, false);
 
             assert_eq!(
-                (stdin_config(proxy), has(&a, "--config-locations")),
+                (stdin_config(proxy, None), has(&a, "--config-locations")),
                 (None, false)
+            );
+        }
+
+        fn login() -> Credentials {
+            Credentials {
+                username: "me".into(),
+                password: "s3cret".into(),
+            }
+        }
+
+        /// A page's account goes on stdin, user name and password both.
+        #[test]
+        fn login_is_read_from_stdin() {
+            let a = metadata_args("https://e.com", &tools(), None, None, Some(&login()), false);
+
+            assert_eq!(
+                (
+                    value_after(&a, "--config-locations"),
+                    a.iter()
+                        .any(|x| x.contains("s3cret") || x == "--username" || x == "--password"),
+                    stdin_config(None, Some(&login())),
+                ),
+                (
+                    Some("-"),
+                    false,
+                    Some("--username 'me'\n--password 's3cret'\n".to_string())
+                )
+            );
+        }
+
+        #[test]
+        fn proxy_login_and_page_login_share_the_stdin_config() {
+            let proxy = "http://p:w@127.0.0.1:8080/";
+            let a = metadata_args(
+                "https://e.com",
+                &tools(),
+                None,
+                Some(proxy),
+                Some(&login()),
+                false,
+            );
+
+            assert_eq!(
+                (
+                    a.iter().filter(|x| *x == "--config-locations").count(),
+                    stdin_config(Some(proxy), Some(&login())),
+                ),
+                (
+                    1,
+                    Some(format!(
+                        "--proxy '{proxy}'\n--username 'me'\n--password 's3cret'\n"
+                    ))
+                )
+            );
+        }
+
+        #[test]
+        fn empty_password_is_still_sent() {
+            let blank = Credentials {
+                username: "me".into(),
+                password: String::new(),
+            };
+
+            assert_eq!(
+                stdin_config(None, Some(&blank)),
+                Some("--username 'me'\n--password ''\n".to_string())
             );
         }
 
@@ -440,7 +535,7 @@ mod tests {
         #[case(true, true)]
         #[case(false, false)]
         fn skips_certificate_checks_only_when_asked(#[case] ignore: bool, #[case] expected: bool) {
-            let a = metadata_args("https://e.com", &tools(), None, None, ignore);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, ignore);
 
             assert_eq!(has(&a, "--no-check-certificates"), expected);
         }
@@ -458,6 +553,7 @@ mod tests {
                 work_dir: &work,
                 cookies_from_browser: None,
                 proxy: None,
+                login: None,
                 ignore_certificate_errors: false,
             };
             download_args(&spec, &tools())
@@ -580,6 +676,34 @@ mod tests {
         #[case::merged_id(FormatChoice::FormatId { id: "137+140".into() }, true)]
         fn per_choice(#[case] choice: FormatChoice, #[case] expected: bool) {
             assert_eq!(needs_ffmpeg(&choice), expected);
+        }
+    }
+
+    /// Words for yt-dlp's config parser come back unchanged when split the
+    /// POSIX way; bash's single quotes are Python `shlex`'s.
+    mod quoted {
+        use super::*;
+
+        #[rstest]
+        #[case::single_quote("it's")]
+        #[case::double_quote("say \"hi\"")]
+        #[case::both("'\"'\"")]
+        #[case::backslash("a\\b\\")]
+        #[case::dollar("$HOME $(id)")]
+        #[case::backtick("`id`")]
+        #[case::hash("# not a comment")]
+        #[case::space("two  words")]
+        #[case::leading_dash("-p")]
+        #[case::empty("")]
+        #[case::non_ascii("pässwörd é")]
+        #[case::newline("line\nbreak")]
+        fn round_trips(#[case] value: &str) {
+            let out = std::process::Command::new("bash")
+                .args(["-c", r#"eval "set -- $1"; printf %s "$1""#, "_", &quoted(value)])
+                .output()
+                .unwrap();
+
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), value);
         }
     }
 

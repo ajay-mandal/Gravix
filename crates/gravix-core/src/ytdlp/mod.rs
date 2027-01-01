@@ -6,8 +6,10 @@ pub(crate) mod parse;
 use std::path::Path;
 use std::time::Duration;
 
+use reqwest::Url;
 use serde_json::Value;
 
+use crate::credentials::{Credentials, Logins, origin_of};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::model::{MediaInfo, MediaKind};
 use crate::process;
@@ -46,15 +48,26 @@ pub(crate) fn spawn_error(tool: &str, e: &std::io::Error) -> CoreError {
 /// `ToolMissing`, `Timeout`, a classified yt-dlp error, or `UnsupportedUrl`
 /// for a plain file link that isn't audio or video.
 /// `proxy` is yt-dlp's `--proxy` value, with the proxy's login if it has one
-/// ([`crate::http::yt_dlp_proxy`]).
+/// ([`crate::http::yt_dlp_proxy`]). Each run gets the account saved in
+/// `page_logins` for its own URL's origin, if any.
 pub(crate) async fn fetch_metadata(
     url: &str,
     tools: &ToolPaths,
     cookies: Option<&str>,
     proxy: Option<&str>,
+    page_logins: &Logins,
     ignore_certificate_errors: bool,
 ) -> Result<MediaInfo> {
-    let json = run_json(url, tools, cookies, proxy, ignore_certificate_errors).await?;
+    let login = page_login(page_logins, url).await;
+    let json = run_json(
+        url,
+        tools,
+        cookies,
+        proxy,
+        login.as_ref(),
+        ignore_certificate_errors,
+    )
+    .await?;
     let info = parse::parse_media_info(&json)?;
     if info.kind != MediaKind::Playlist {
         return Ok(info);
@@ -63,13 +76,31 @@ pub(crate) async fn fetch_metadata(
         // Already extracted (common for embeds, whose URL is the same page).
         Some([entry]) if entry.get("formats").is_some() => parse::parse_media_info(entry),
         Some([_]) => match info.entries.first() {
-            Some(entry) => parse::parse_media_info(
-                &run_json(&entry.url, tools, cookies, proxy, ignore_certificate_errors).await?,
-            ),
+            // The entry may be on another site: it gets that site's account.
+            Some(entry) => {
+                let login = page_login(page_logins, &entry.url).await;
+                parse::parse_media_info(
+                    &run_json(
+                        &entry.url,
+                        tools,
+                        cookies,
+                        proxy,
+                        login.as_ref(),
+                        ignore_certificate_errors,
+                    )
+                    .await?,
+                )
+            }
             None => Ok(info),
         },
         _ => Ok(info),
     }
+}
+
+/// The account saved for `url`'s origin, if any.
+pub(crate) async fn page_login(page_logins: &Logins, url: &str) -> Option<Credentials> {
+    let origin = origin_of(&Url::parse(url).ok()?);
+    page_logins.get(&origin).await
 }
 
 async fn run_json(
@@ -77,12 +108,13 @@ async fn run_json(
     tools: &ToolPaths,
     cookies: Option<&str>,
     proxy: Option<&str>,
+    login: Option<&Credentials>,
     ignore_certificate_errors: bool,
 ) -> Result<Value> {
     let program = require_yt_dlp(tools)?;
-    let argv = args::metadata_args(url, tools, cookies, proxy, ignore_certificate_errors);
+    let argv = args::metadata_args(url, tools, cookies, proxy, login, ignore_certificate_errors);
     let cmd = process::command(program, &argv, &tools.child_path());
-    let mut child = process::spawn_with_input(cmd, args::stdin_config(proxy).as_deref())
+    let mut child = process::spawn_with_input(cmd, args::stdin_config(proxy, login).as_deref())
         .await
         .map_err(|e| spawn_error("yt-dlp", &e))?;
     let pgid = child.id().unwrap_or_default();

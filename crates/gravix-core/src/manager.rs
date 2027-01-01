@@ -84,6 +84,8 @@ struct Inner {
     logins: Arc<Logins>,
     /// Manual proxies' logins, by address.
     proxy_logins: Logins,
+    /// Pages' accounts for yt-dlp, by origin.
+    page_logins: Logins,
     /// The manual proxy's login, if one is saved: in `client`, and given to
     /// yt-dlp. Changed with `client`.
     proxy_login: std::sync::RwLock<Option<Credentials>>,
@@ -227,6 +229,7 @@ impl Manager {
             settings: RwLock::new(settings),
             tools: RwLock::new(tools),
             client: std::sync::RwLock::new(client),
+            page_logins: Logins::for_pages(logins.clone()),
             logins: Arc::new(Logins::new(logins)),
             proxy_logins,
             proxy_login: std::sync::RwLock::new(proxy_login),
@@ -302,6 +305,7 @@ impl Manager {
             &tools,
             cookies.as_deref(),
             proxy.as_deref(),
+            &self.inner.page_logins,
             ignore_certificate_errors,
         )
         .await
@@ -665,6 +669,40 @@ impl Manager {
             password: password.to_owned(),
         };
         self.inner.logins.save(&origin, login, remember).await
+    }
+
+    /// Save an account for a page's site (`origin`: any link to it), which
+    /// yt-dlp logs in with on that site's pages (its `--username` and
+    /// `--password`, given on stdin): with `remember`, in the Keychain;
+    /// otherwise for this session. Kept apart from [`Manager::save_credentials`]'s
+    /// Basic logins. yt-dlp may also give it to another site's extractor
+    /// that the page hands over to.
+    ///
+    /// # Errors
+    /// As [`Manager::save_credentials`].
+    pub async fn save_page_credentials(
+        &self,
+        origin: &str,
+        username: &str,
+        password: &str,
+        remember: bool,
+    ) -> Result<()> {
+        self.inner.ensure_open()?;
+        let origin = parse_origin(origin)?;
+        let login = Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+        self.inner.page_logins.save(&origin, login, remember).await
+    }
+
+    /// Forget a page's account, in this session and in the Keychain.
+    ///
+    /// # Errors
+    /// As [`Manager::remove_credentials`].
+    pub async fn remove_page_credentials(&self, origin: &str) -> Result<()> {
+        self.inner.ensure_open()?;
+        self.inner.page_logins.remove(&parse_origin(origin)?).await
     }
 
     /// Forget a site's user name and password, in this session and in the
@@ -1338,6 +1376,7 @@ impl Inner {
         if let Err(e) = tokio::fs::create_dir_all(work.join(FINAL_SUBDIR)).await {
             return Outcome::Failed(e.into());
         }
+        let login = ytdlp::page_login(&self.page_logins, &d.url).await;
         let argv = download_args(
             &DownloadSpec {
                 url: &d.url,
@@ -1346,16 +1385,19 @@ impl Inner {
                 work_dir: &work,
                 cookies_from_browser: cookies.as_deref(),
                 proxy: proxy.as_deref(),
+                login: login.as_ref(),
                 ignore_certificate_errors: d.ignore_certificate_errors,
             },
             &tools,
         );
         let cmd = process::command(program, &argv, &tools.child_path());
-        let mut child = match process::spawn_with_input(cmd, stdin_config(proxy.as_deref()).as_deref()).await
-        {
-            Ok(child) => child,
-            Err(e) => return Outcome::Failed(spawn_error("yt-dlp", &e)),
-        };
+        let mut child =
+            match process::spawn_with_input(cmd, stdin_config(proxy.as_deref(), login.as_ref()).as_deref())
+                .await
+            {
+                Ok(child) => child,
+                Err(e) => return Outcome::Failed(spawn_error("yt-dlp", &e)),
+            };
         let pgid = child.id().unwrap_or_default();
         if let Err(e) = self.store.set_pid(&d.id, Some(pgid)) {
             tracing::warn!(id = %d.id, error = %e, "could not record pid");
