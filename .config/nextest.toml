@@ -1,0 +1,8 @@
+# cargo-nextest settings (see CLAUDE.md, "Checking the tests").
+
+[profile.default]
+# A test that hangs fails after 2 minutes rather than running until killed:
+# the whole suite takes under a minute, and a mutant that makes a test wait
+# forever (a speed limiter that never refills) is then reported caught, not a
+# timeout that fails the mutants job.
+slow-timeout = { period = "30s", terminate-after = 4 }
