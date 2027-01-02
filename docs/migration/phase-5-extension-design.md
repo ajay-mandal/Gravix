@@ -5,8 +5,9 @@ What the browser extension looks like and how it behaves, for work packages 5.3 
 the protocol in §4.4 is missing for this design.
 
 The screens are in the Penpot file "New File 1", page **08 Browser extension** (designed
-2027-01-02). They are drawn for **Chrome and Firefox**, the two browsers to build first. The other
-Chromium browsers (Edge, Brave, Vivaldi, Opera) use the Chrome build and are not drawn separately.
+2027-01-02). They are drawn for **Chrome and Firefox**, the two browsers to build and release first (decided
+2027-01-02). Edge, Brave, Vivaldi and Opera come later, from the Chrome build (`MIGRATION_PLAN.md`
+D4 and §3).
 Sample data is neutral (videos.example.org, the Sintel trailer, an Ubuntu image).
 
 The extension uses the desktop app's design: the comet icon, the cobalt accent (#2F5BFF light,
@@ -145,7 +146,7 @@ The design needs these. Settle them before WP 5.3 and 5.4.
 
 ## 8. Not designed yet
 
-- Separate designs for Edge, Brave, Vivaldi and Opera
+- Edge, Brave, Vivaldi and Opera, which come after Chrome and Firefox
 - Windows browser frames and menus (the popup is the same)
 - "Download all links"
 - The store listings and their screenshots

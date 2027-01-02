@@ -16,7 +16,7 @@ a Rust core and a web frontend.
 Planned next:
 
 - the desktop interface
-- a browser extension (Chrome, Firefox, Edge and others) that hands downloads to Gravix
+- a browser extension for Chrome and Firefox (Edge and other Chromium browsers later) that hands downloads to Gravix
 - macOS conveniences: start at login, keep the Mac awake while downloading
 - a signed app with yt-dlp, ffmpeg and Deno bundled
 - Windows support

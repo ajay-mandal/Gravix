@@ -12,7 +12,7 @@ Date: 2027-01-01. Status: plan only, nothing implemented.
 | D1 | **Licence** | **Decided 2027-01-01: GPL-3.0-or-later** (`LICENSE`, README credit to XDM, a "Ported from XDM" header in each ported file). XDM's GPL has no version limit, so GPL-2.0 §9 allows version 3, which Apache-2.0 dependencies (Tauri's `tao`, rustls's `aws-lc-sys`) need; `cargo deny check licenses` (deny.toml) checks every dependency. Originally: keep it **GPL‑2.0** (the "or later" status is unclear: the LICENSE file is plain GPLv2 and only one source file carries an "or later" header). Publish the new app's source. | Porting XDM's algorithms and logic makes the new app a derivative work. If you want closed source, **this plan does not apply**: you would need a clean-room build that doesn't read XDM's code. |
 | D2 | **Name and branding** | New name and icons. Don't ship as "XDM" or "Xtreme Download Manager". | The XDM name, icons, store listings and Chrome extension IDs belong to the original author. |
 | D3 | **Distribution** | Developer ID–signed, notarized DMG plus a Homebrew cask. **Not the Mac App Store.** | The App Store sandbox blocks writing native-messaging manifests into other browsers' folders and running helper binaries (ffmpeg, yt-dlp). GPL also conflicts with App Store terms. |
-| D4 | **Browser extension** | Ship **your own MV3 extension** (Chrome, Edge, Brave, Vivaldi, Opera, Firefox from one codebase) and a new protocol. | Chrome finished removing MV2 extensions from its Web Store in August 2026, and you can't update the original extension IDs anyway. With that, there's no reason to keep the old wire protocol. |
+| D4 | **Browser extension** | Ship **your own MV3 extension** and a new protocol. **Chrome and Firefox first** (decided 2027-01-02); Edge, Brave, Vivaldi and Opera come later from the same Chromium build. | Chrome finished removing MV2 extensions from its Web Store in August 2026, and you can't update the original extension IDs anyway. With that, there's no reason to keep the old wire protocol. |
 | D5 | **Safari** | Out of scope for v1. | It needs a separate Xcode Safari Web Extension target and App Store distribution for the extension. |
 | D6 | **Video sites** | Hand every site-specific extraction to **yt-dlp**. Drop XDM's hand-written YouTube, Facebook, Vimeo and Instagram sniffers. | Those sniffers are from 2017–2020 and almost certainly broken. yt-dlp is maintained daily. |
 | D7 | **Frontend stack** | React + TypeScript + Vite, with TanStack Table/Virtual, Zustand, Radix/shadcn and i18next. | Largest ecosystem for data-table-heavy UI. Svelte or Solid would also work; the estimates barely change. |
@@ -151,7 +151,7 @@ Phase tags: M = Mac MVP, P = full Mac parity, W = Windows phase.
 | Media | ffmpeg / youtube-dl runtime installer | **Replace** | M | ffmpeg ships as a signed sidecar. yt-dlp is managed in Application Support with checksum verification. |
 | Browser | Chrome MV2 extension | **Replace** with MV3 | M | |
 | Browser | Firefox extension | Rebuild from the same source | M | |
-| Browser | Edge, Brave, Vivaldi, Opera | Via the Chromium build | M | Edge Add-ons listing in M; the others load from the Chrome Web Store. |
+| Browser | Edge, Brave, Vivaldi, Opera | Via the Chromium build | P | Chrome and Firefox come first (decided 2027-01-02). Later: native-host registration for each and an Edge Add-ons listing; Brave, Vivaldi and Opera load from the Chrome Web Store. Not estimated yet. |
 | Browser | Go native host | **Replace** with a Rust host binary | M | |
 | Browser | HTTP server on 9614 and settings-file polling | **Drop** | – | Native messaging plus a user-only local socket with push updates. |
 | Browser | "Download all links" | Port | P | |
@@ -319,16 +319,16 @@ Estimates are **person-days of one full-time developer already comfortable with 
 | WP | Work | Tag | Days |
 |---|---|---|---|
 | 5.1 | Rust native host: stdio framing, socket relay, app auto-launch, protocol versioning | M | 3–4 |
-| 5.2 | Host manifest registration on macOS (Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Firefox paths); status and "repair" button in Settings | M | 2–3 |
+| 5.2 | Host manifest registration on macOS (Chrome and Firefox paths; the other Chromium browsers come later, §3); status and "repair" button in Settings | M | 2–3 |
 | 5.3 | MV3 extension core: downloads takeover, filters, header capture, cookies, context menu ("Download with …"), on/off toggle, reconnect | M | 5–7 |
 | 5.4 | Media detection, popup list and the in-page video button in the extension (design: `phase-5-extension-design.md`; the days don't include the video button yet) | M | 3–4 |
 | 5.5 | Firefox build from the same source (manifest differences, `browser_specific_settings` id) | M | 2–3 |
 | 5.6 | App side: capture intake, detected media list, dedupe, tab title | M | 2–3 |
-| 5.7 | Store listings and reviews: Chrome Web Store, AMO, Edge Add-ons; privacy policy (cookies are sent to a local app) | M | 2–3 |
+| 5.7 | Store listings and reviews: Chrome Web Store and AMO; privacy policy (cookies are sent to a local app). Edge Add-ons comes later (§3) | M | 2–3 |
 | | **MVP subtotal** | | **19–27** |
 | 5.8 | "Download all links", feeding batch intake | P | 1–2 |
 
-**Exit (M):** in each of the 3 browsers, clicking a `.zip` link hands it to the app with the right cookies. An authenticated download (for example from a cloud drive link) succeeds. This works whether or not the app was already running.
+**Exit (M):** in Chrome and in Firefox, clicking a `.zip` link hands it to the app with the right cookies. An authenticated download (for example from a cloud drive link) succeeds. This works whether or not the app was already running.
 
 ### Phase 6: UI (React)
 | WP | Work | Tag | Days |
@@ -376,7 +376,7 @@ Estimates are **person-days of one full-time developer already comfortable with 
 ### Phase 10: QA and beta
 | WP | Work | Tag | Days |
 |---|---|---|---|
-| 10.1 | MVP test matrix (3 browsers × macOS 14/15/26 on Intel and Apple silicon, plus macOS 27 on Apple silicon), beta fixes | M | 6–9 |
+| 10.1 | MVP test matrix (Chrome and Firefox × macOS 14/15/26 on Intel and Apple silicon, plus macOS 27 on Apple silicon), beta fixes | M | 6–9 |
 | 10.2 | Parity regression against the 7.2.11 jar, beta cycle | P | 6–9 |
 
 ### Phase 11: Windows (W)
@@ -434,7 +434,7 @@ Raw package sums before contingency:
 - It shows early whether the engine and browser path are good enough before you build the rest.
 
 **What an MVP user gets:**
-- Browser takeover of downloads in Chrome, Edge and Firefox.
+- Browser takeover of downloads in Chrome and Firefox.
 - Fast, resumable segmented downloads, with a default queue ("Download later").
 - Video downloads, from detected media and from pasted page URLs, via yt-dlp.
 - Main window, progress window, essential settings, tray, auto-update, and a signed DMG.
@@ -537,7 +537,7 @@ Still to do, in this order:
 | 16 | Browser integration, UI, platform layer, packaging | 5–9 | M | app |
 
 Needs the user before it can ship: Apple Developer ID (signing, notarization), store accounts
-(Chrome Web Store, AMO, Edge Add-ons).
+(Chrome Web Store, AMO; Edge Add-ons later).
 
 ---
 
