@@ -138,6 +138,26 @@ impl Env {
         .await
         .expect("fake never recorded its pids")
     }
+
+    /// The events sent since the last read.
+    fn seen_events(&mut self) -> Vec<CoreEvent> {
+        let mut seen = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            seen.push(event);
+        }
+        seen
+    }
+
+    /// The ids of the download-removed events sent since the last read.
+    fn removed_events(&mut self) -> Vec<String> {
+        self.seen_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                CoreEvent::DownloadRemoved { id } => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 fn alive(pid: libc::pid_t) -> bool {
@@ -532,6 +552,19 @@ mod control {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn removing_completed_downloads_tells_subscribers_of_those_only() {
+        let mut env = env().await;
+        let done = env.start("ok").await;
+        env.wait_for(&done.id, DownloadState::Completed).await;
+        let failed = env.start("private").await;
+        env.wait_for(&failed.id, DownloadState::Failed).await;
+
+        env.manager.remove_completed().await.unwrap();
+
+        assert_eq!(env.removed_events(), [done.id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn removing_completed_downloads_keeps_their_files() {
         let mut env = env().await;
         let d = env.start("ok").await;
@@ -666,6 +699,16 @@ mod control {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn remove_tells_subscribers() {
+        let mut env = env().await;
+        let d = env.start("hang").await;
+
+        env.manager.remove(&d.id, false).await.unwrap();
+
+        assert_eq!(env.removed_events(), [d.id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn remove_with_delete_file_deletes_the_finished_file() {
         let mut env = env().await;
         let d = env.start("ok").await;
@@ -757,13 +800,13 @@ mod queue {
 
         /// The queue-changed events seen so far.
         fn queue_events(&mut self) -> Vec<bool> {
-            let mut seen = Vec::new();
-            while let Ok(event) = self.events.try_recv() {
-                if let CoreEvent::QueueChanged { running } = event {
-                    seen.push(running);
-                }
-            }
-            seen
+            self.seen_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    CoreEvent::QueueChanged { running } => Some(running),
+                    _ => None,
+                })
+                .collect()
         }
     }
 
@@ -1062,6 +1105,42 @@ mod queue {
         assert_eq!(
             (env.state_of(&member), env.manager.queue_running()),
             (DownloadState::Paused, false)
+        );
+    }
+
+    /// A member paused or removed while stopping the queue waits for a
+    /// running one is skipped: it no longer needs stopping.
+    #[rstest::rstest]
+    #[case::paused("pause")]
+    #[case::removed("remove")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_the_queue_skips_a_member_stopped_meanwhile(#[case] action: &str) {
+        let mut env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        // The list is newest first: the running member is stopped first.
+        let older = env.later("hang").await;
+        let newer = env.later("hang").await;
+        env.manager.resume(&newer.id).await.unwrap();
+        env.wait_for(&newer.id, DownloadState::Downloading).await;
+        // Waits as `queued`: the only slot is taken.
+        env.manager.resume(&older.id).await.unwrap();
+
+        // `stop_queue` goes first: it reads the list, then waits for the
+        // running member's job to end while the other call runs.
+        let (stopped, acted) = tokio::join!(biased; env.manager.stop_queue(), async {
+            match action {
+                "pause" => env.manager.pause(&older.id).await.map(|_| ()),
+                _ => env.manager.remove(&older.id, false).await,
+            }
+        });
+        acted.unwrap();
+
+        assert_eq!(
+            (stopped.map_err(|e| e.code), env.state_of(&newer)),
+            (Ok(()), DownloadState::Paused)
         );
     }
 

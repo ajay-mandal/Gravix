@@ -1,5 +1,7 @@
 //! The engine against the fault-injecting server (MIGRATION_PLAN §8).
 
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -1604,6 +1606,96 @@ async fn resume_with_an_unopenable_part_file_fails_instead_of_starting_over() {
 
     std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(failed(out).code, ErrorCode::Io);
+}
+
+/// Only a move across volumes falls back to a copy: a refused rename fails,
+/// deleting the reserved target and keeping the source.
+#[cfg(unix)]
+#[test]
+fn refused_move_keeps_the_source_and_deletes_the_target() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // The source can be read (and copied) but not moved out of its folder.
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let src = locked.join("a.zip.part");
+    std::fs::write(&src, b"data").unwrap();
+    let target = dir.path().join("a.zip");
+    std::fs::write(&target, b"").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let moved = move_onto(&src, &target);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        (
+            moved.map_err(|e| e.code),
+            target.exists(),
+            std::fs::read(&src).unwrap()
+        ),
+        (Err(ErrorCode::Io), false, b"data".to_vec())
+    );
+}
+
+/// A disk image mounted for one test, detached when dropped (before the
+/// folder holding it is deleted).
+#[cfg(target_os = "macos")]
+struct Volume {
+    mount: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Volume {
+    fn attach(dir: &Path) -> Self {
+        let image = dir.join("volume.dmg");
+        let mount = dir.join("volume");
+        let run = |command: &mut Command| {
+            let status = command.status().unwrap();
+            assert!(status.success(), "{command:?} failed");
+        };
+        run(Command::new("hdiutil")
+            .args(["create", "-quiet", "-size", "1m", "-fs", "HFS+"])
+            .arg(&image));
+        run(Command::new("hdiutil")
+            .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+            .arg(&mount)
+            .arg(&image));
+        Self { mount }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&self.mount)
+            .status();
+    }
+}
+
+/// A rename can't cross volumes: the part file is copied instead, and the
+/// copy's source deleted.
+#[cfg(target_os = "macos")]
+#[test]
+fn move_across_volumes_copies_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let volume = Volume::attach(dir.path());
+    let src = dir.path().join("a.zip.part");
+    std::fs::write(&src, b"data").unwrap();
+    let target = volume.mount.join("a.zip");
+    std::fs::write(&target, b"").unwrap();
+
+    let moved = move_onto(&src, &target);
+
+    assert_eq!(
+        (
+            moved.map_err(|e| e.code),
+            std::fs::read(&target).ok(),
+            src.exists()
+        ),
+        (Ok(()), Some(b"data".to_vec()), false)
+    );
 }
 
 #[test]
