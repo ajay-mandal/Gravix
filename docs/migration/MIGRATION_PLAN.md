@@ -395,7 +395,7 @@ Estimates are **person-days of one full-time developer already comfortable with 
 |---|---|---|
 | **ffmpeg** | Bundled as a Tauri `externalBin` sidecar per target triple, signed and notarized with the app. Use an LGPL or GPL build (GPL is fine for a GPL app). | Stable, rarely needs updating, needed for every mux. |
 | **yt-dlp** | **Not bundled.** Download on first use into `~/Library/Application Support/<app>/bin/`, verify against the release's `SHA2-256SUMS`, and update through the app. Done (2027-01-02): the one-folder build `yt-dlp_macos.zip`, since the one-file build unpacks itself on every run (about 5 s each). | It changes weekly. Updating a file inside a signed `.app` breaks the signature. Files the app downloads itself don't get the quarantine flag, so Gatekeeper doesn't block them. |
-| **JS runtime for yt-dlp (Deno)** | Same managed download as yt-dlp, passed via `--js-runtimes deno:<path>`. Done (2027-01-02): `install_yt_dlp` installs the latest Deno alongside yt-dlp, at the same time, unless settings name a `denoPath`; checked against the `.sha256sum` beside the build. The ~40 MB is accepted (the user, 2027-01-02: YouTube at full support). | yt-dlp now needs an external JS runtime for full YouTube support. |
+| **JS runtime for yt-dlp (Deno)** | Same managed download as yt-dlp, passed via `--js-runtimes deno:<path>`. Done (2027-01-02): `install_yt_dlp` installs the latest Deno alongside yt-dlp, at the same time, unless settings name a `denoPath`; checked against the `.sha256sum` beside the build. The user chose the managed Deno download on 2027-01-02; it is about 40 MB. | yt-dlp now needs an external JS runtime for full YouTube support. |
 
 ---
 

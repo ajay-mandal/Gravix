@@ -286,7 +286,8 @@ impl Manager {
     /// PATH. Nothing changes when it is the latest already, or on a failure.
     /// The latest Deno, yt-dlp's JavaScript runtime for YouTube, is installed
     /// the same way at the same time, unless settings name a Deno path; a
-    /// failed Deno install is logged, and the Deno in use stays.
+    /// failed Deno install is logged, and the Deno in use stays. The new
+    /// yt-dlp is used as soon as it is in; the call returns when both are.
     ///
     /// # Errors
     /// `InvalidState` after shutdown; `InvalidSettings` while settings name a
@@ -319,13 +320,21 @@ impl Manager {
             .is_some_and(|p| !p.trim().is_empty());
         let _installing = inner.installing.lock().await;
         let client = inner.client(false).await?;
-        let (yt_dlp, deno) = tokio::join!(inner.install_latest(&client, &install::YT_DLP), async {
-            if own_deno {
-                Ok(())
-            } else {
-                inner.install_latest(&client, &install::DENO).await
+        let (yt_dlp, deno) = tokio::join!(
+            async {
+                inner.install_latest(&client, &install::YT_DLP).await?;
+                // In use at once, not after Deno's download.
+                self.refresh_tools().await;
+                Ok::<(), CoreError>(())
+            },
+            async {
+                if own_deno {
+                    Ok(())
+                } else {
+                    inner.install_latest(&client, &install::DENO).await
+                }
             }
-        });
+        );
         if let Err(e) = deno {
             tracing::warn!(code = ?e.code, "could not install Deno: {}", e.message);
         }

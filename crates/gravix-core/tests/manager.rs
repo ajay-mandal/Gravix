@@ -5034,6 +5034,40 @@ mod yt_dlp_install {
         );
     }
 
+    /// yt-dlp doesn't wait for Deno's download: here Deno's build stalls.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn new_yt_dlp_is_used_before_deno_is_in() {
+        let env = env().await;
+        std::fs::remove_file(env.bin().join("yt-dlp")).unwrap();
+        env.manager.refresh_tools().await;
+        env.good_release("2099.01.01");
+        env.good_deno();
+        env.server
+            .update(&format!("/deno/download/{DENO_TAG}/{DENO_ZIP}"), |r| {
+                r.body = Arc::new(vec![0; 64 * 1024]);
+                r.delay = Duration::from_secs(60);
+            });
+        let used = async {
+            while env
+                .manager
+                .tools_status()
+                .await
+                .yt_dlp
+                .map(|t| PathBuf::from(t.path))
+                != Some(env.bin().join("yt-dlp"))
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+
+        let first = tokio::select! {
+            installed = env.manager.install_yt_dlp() => Err(installed.map(|_| ())),
+            done = tokio::time::timeout(WAIT, used) => Ok(done.is_ok()),
+        };
+
+        assert_eq!(first, Ok(true));
+    }
+
     /// The tools are searched again after a failed yt-dlp install too.
     #[tokio::test(flavor = "multi_thread")]
     async fn deno_is_used_though_yt_dlp_fails() {
