@@ -1,8 +1,11 @@
 [package]
 name = "gravix-cli"
-version.workspace = true
+# Released on its own (the CLI pre-release); the core and the app stay at the workspace version.
+version = "1.0.0"
+description = "Gravix download manager, command line"
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "gravix"

@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+# Not in the CLI release; the app is packaged later (phase 9).
+[package.metadata.dist]
+dist = false
+
 [lib]
 name = "gravix_app_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
