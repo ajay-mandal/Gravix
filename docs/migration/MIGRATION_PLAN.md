@@ -1,6 +1,6 @@
 # XDM → Tauri migration plan (macOS first, Windows second)
 
-Source analysed: `~/Desktop/projects/open-source/xdm` (Xtreme Download Manager 7.2.11, Java 11 + Swing, commit `29153d1`).
+Source analysed: https://github.com/subhra74/xdm (Xtreme Download Manager 7.2.11, Java 11 + Swing, commit `29153d1`).
 Date: 2027-01-01. Status: plan only, nothing implemented.
 
 ---

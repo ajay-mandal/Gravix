@@ -2,7 +2,7 @@
 
 Desktop download manager for macOS (Windows later), built with Tauri 2 (Rust backend, web frontend).
 It began as a planned rewrite of Xtreme Download Manager (XDM, Java/Swing). XDM's source is at
-`~/Desktop/projects/open-source/xdm` for reference only.
+https://github.com/subhra74/xdm, for reference only; use a local checkout of it if there is one.
 
 ## Where things are decided
 - `docs/migration/MIGRATION_PLAN.md`: the overall plan, feature decisions (§3), phases, open decisions D1–D9.
