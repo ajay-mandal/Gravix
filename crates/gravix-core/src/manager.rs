@@ -2003,15 +2003,16 @@ mod tests {
             let work = dir.path().join("work");
             std::fs::create_dir_all(&work).unwrap();
             std::fs::create_dir_all(&data).unwrap();
+            // A copy: the fake logs its runs beside itself.
+            let fake = dir.path().join("yt-dlp");
+            std::fs::copy(FAKE, &fake).unwrap();
             let argv = [
                 "-P".to_string(),
                 format!("temp:{}", work.display()),
                 "--".into(),
                 "https://fake.test/hang".into(),
             ];
-            let child = process::command(Path::new(FAKE), &argv, "/usr/bin:/bin")
-                .spawn()
-                .unwrap();
+            let child = process::command(&fake, &argv, "/usr/bin:/bin").spawn().unwrap();
             let pids_file = work.join("pids");
             let pids = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
