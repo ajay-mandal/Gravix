@@ -52,7 +52,7 @@ pub(crate) async fn latest_version(client: &Client, releases: &str) -> Result<St
         .and_then(Iterator::last)
         .unwrap_or_default();
     // Only digits and dots: the version also names a folder.
-    if tag.len() <= 32 && parts(tag).is_some() {
+    if parts(tag).is_some() {
         Ok(tag.to_owned())
     } else {
         Err(CoreError::new(
@@ -326,6 +326,22 @@ mod tests {
             found.map_err(|e| e.code),
             expected.map(str::to_owned).ok_or(ErrorCode::Unavailable)
         );
+    }
+
+    #[tokio::test]
+    async fn removing_a_missing_folder_is_no_error() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(remove_dir(&dir.path().join("none")).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn removing_a_folder_that_is_a_file_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"").unwrap();
+
+        assert_eq!(remove_dir(&file).await.map_err(|e| e.code), Err(ErrorCode::Io));
     }
 
     /// Only a link to a release folder's program is the installed yt-dlp.

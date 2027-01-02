@@ -27,7 +27,7 @@ pub(crate) fn require_yt_dlp(tools: &ToolPaths) -> Result<&Path> {
     tools.yt_dlp.as_deref().ok_or_else(|| {
         CoreError::new(
             ErrorCode::ToolMissing,
-            "yt-dlp was not found; install it (brew install yt-dlp) or set its path",
+            "yt-dlp was not found; let Gravix install it, or set its path",
         )
     })
 }

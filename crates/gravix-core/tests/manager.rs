@@ -4784,6 +4784,26 @@ mod yt_dlp_install {
         );
     }
 
+    /// One install at a time: the second finds the release installed.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installs_at_once_download_the_release_once() {
+        let env = env().await;
+        env.good_release("2099.01.01");
+
+        let (first, second) = tokio::join!(env.manager.install_yt_dlp(), env.manager.install_yt_dlp());
+
+        assert_eq!(
+            (
+                first.is_ok(),
+                second.is_ok(),
+                env.server
+                    .requests("/releases/download/2099.01.01/yt-dlp_macos.zip")
+                    .len()
+            ),
+            (true, true, 1)
+        );
+    }
+
     /// A deleted program is installed again, though its release is current.
     #[tokio::test(flavor = "multi_thread")]
     async fn installed_release_without_its_program_is_installed_again() {
