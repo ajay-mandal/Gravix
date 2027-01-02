@@ -27,7 +27,7 @@ use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
     Category, CategoryFolders, CoreEvent, DEFAULT_QUEUE, Download, DownloadKind, DownloadOptions,
     DownloadState, FileInfo, FormatChoice, MediaInfo, MediaKind, ProgressUpdate, ProxySetting,
-    SegmentProgress, Settings, ToolsStatus,
+    SegmentProgress, Settings, ToolsStatus, YtDlpUpdate,
 };
 use crate::process;
 use crate::progress::ProgressTracker;
@@ -36,11 +36,11 @@ use crate::tools::ToolPaths;
 use crate::url::normalize_link;
 use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, final_name, needs_ffmpeg, stdin_config};
 use crate::ytdlp::parse::{Line, classify_error, parse_line};
-use crate::ytdlp::{self, require_yt_dlp, spawn_error};
+use crate::ytdlp::{self, install, require_yt_dlp, spawn_error};
 
 const DB_FILE: &str = "gravix.db";
 const LOCK_FILE: &str = "gravix.lock";
-/// App-managed tools folder, searched before PATH (empty in phase 1).
+/// App-managed tools folder, searched before PATH: the yt-dlp Gravix installs.
 const BIN_DIR: &str = "bin";
 /// Per-download work folders.
 const TMP_DIR: &str = "tmp";
@@ -106,6 +106,10 @@ struct Inner {
     pending: StdMutex<BTreeMap<String, ProgressUpdate>>,
     kick: Arc<Notify>,
     closed: AtomicBool,
+    /// Where yt-dlp's releases are fetched from ([`install::RELEASES`]).
+    releases: StdMutex<String>,
+    /// Held while yt-dlp is installed, which one at a time.
+    installing: Mutex<()>,
     /// Held for the manager's lifetime: one owner per data folder.
     _lock: File,
 }
@@ -243,6 +247,8 @@ impl Manager {
             pending: StdMutex::new(BTreeMap::new()),
             kick: Arc::clone(&kick),
             closed: AtomicBool::new(false),
+            releases: StdMutex::new(install::RELEASES.to_owned()),
+            installing: Mutex::new(()),
             _lock: lock,
         });
         tokio::spawn(scheduler(Arc::downgrade(&inner), kick));
@@ -271,6 +277,74 @@ impl Manager {
         };
         *self.inner.tools.write().await = resolved.clone();
         resolved.status().await
+    }
+
+    /// Install the latest yt-dlp in the data folder, checked against the
+    /// release's SHA-256 sums, and use it from now on: it is searched before
+    /// PATH. Nothing changes when it is the latest already, or on a failure.
+    ///
+    /// # Errors
+    /// `InvalidState` after shutdown; `InvalidSettings` while settings name a
+    /// yt-dlp path, which would still win; `Network`, `Timeout` and the
+    /// other download errors from GitHub; `Unavailable` when the release
+    /// lacks the macOS build or its checksum; `Network` when the download
+    /// doesn't match it; `Io`.
+    pub async fn install_yt_dlp(&self) -> Result<ToolsStatus> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let overridden = inner
+            .settings
+            .read()
+            .await
+            .yt_dlp_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if overridden {
+            return Err(CoreError::new(
+                ErrorCode::InvalidSettings,
+                "a yt-dlp path is set in settings; clear it to use the yt-dlp Gravix installs",
+            ));
+        }
+        let _installing = inner.installing.lock().await;
+        let client = inner.client(false).await?;
+        let releases = inner.releases();
+        let version = install::latest_version(&client, &releases).await?;
+        install::install(&client, &releases, &inner.data_dir.join(BIN_DIR), &version).await?;
+        Ok(self.refresh_tools().await)
+    }
+
+    /// The latest yt-dlp release, and whether it is newer than the yt-dlp in use.
+    ///
+    /// # Errors
+    /// `InvalidState` after shutdown; `Network`, `Timeout` and the other
+    /// download errors from GitHub.
+    pub async fn check_yt_dlp_update(&self) -> Result<YtDlpUpdate> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let client = inner.client(false).await?;
+        let latest = install::latest_version(&client, &inner.releases()).await?;
+        let tools = inner.tools.read().await.clone();
+        let bin = inner.data_dir.join(BIN_DIR);
+        let managed =
+            tools.yt_dlp.as_deref() == Some(bin.join(install::LINK).as_path()) && install::is_installed(&bin);
+        let installed = tools.status().await.yt_dlp.and_then(|t| t.version);
+        Ok(YtDlpUpdate {
+            update_available: installed.as_deref().is_none_or(|v| install::is_newer(&latest, v)),
+            latest,
+            installed,
+            managed,
+        })
+    }
+
+    /// Fetch yt-dlp's releases from `url` instead of GitHub. For tests, which
+    /// must never reach a real host.
+    #[doc(hidden)]
+    pub fn use_yt_dlp_releases(&self, url: &str) {
+        *self
+            .inner
+            .releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = url.to_owned();
     }
 
     /// Title, formats and (for playlists) entries of a page; name, size and
@@ -941,6 +1015,13 @@ impl Inner {
         let s = self.settings.read().await;
         let proxy = http::yt_dlp_proxy(&s.proxy, self.proxy_login().as_ref());
         (s.cookies_from_browser.clone(), proxy)
+    }
+
+    fn releases(&self) -> String {
+        self.releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn ensure_open(&self) -> Result<()> {

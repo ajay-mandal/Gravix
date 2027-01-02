@@ -488,6 +488,22 @@ pub struct ToolsStatus {
     pub ready: bool,
 }
 
+/// Whether a newer yt-dlp is out (`check_yt_dlp_update`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct YtDlpUpdate {
+    /// The latest release's version, e.g. "2026.12.12".
+    pub latest: String,
+    /// The version of the yt-dlp in use, if one was found and answered.
+    pub installed: Option<String>,
+    /// True when the yt-dlp in use is the one Gravix installed.
+    pub managed: bool,
+    /// True when `latest` is newer than `installed`, or none was found:
+    /// `install_yt_dlp` would change something.
+    pub update_available: bool,
+}
+
 /// What a URL points at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]

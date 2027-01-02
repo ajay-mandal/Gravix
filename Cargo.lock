@@ -1542,6 +1542,7 @@ name = "gravix-core"
 version = "0.1.0"
 dependencies = [
  "apple-native-keyring-store",
+ "aws-lc-rs",
  "bytes",
  "dirs",
  "http",

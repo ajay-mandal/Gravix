@@ -3,7 +3,8 @@
 //! `gravix-core`; see `docs/api/api.md` for the contract.
 
 use gravix_core::{
-    CoreError, CoreEvent, Download, DownloadOptions, Manager, MediaInfo, Settings, ToolsStatus, events,
+    CoreError, CoreEvent, Download, DownloadOptions, Manager, MediaInfo, Settings, ToolsStatus, YtDlpUpdate,
+    events,
 };
 use tauri::{AppHandle, Emitter, Manager as _, RunEvent, Runtime, State};
 use tokio::sync::broadcast::error::RecvError;
@@ -202,6 +203,19 @@ async fn tools_status(manager: State<'_, Manager>, refresh: Option<bool>) -> Cmd
     })
 }
 
+/// Install the latest yt-dlp in the app's data folder (checked against the
+/// release's SHA-256 sums) and use it; then where the tools were found.
+#[tauri::command]
+async fn install_yt_dlp(manager: State<'_, Manager>) -> CmdResult<ToolsStatus> {
+    manager.install_yt_dlp().await
+}
+
+/// The latest yt-dlp release, and whether it is newer than the one in use.
+#[tauri::command]
+async fn check_yt_dlp_update(manager: State<'_, Manager>) -> CmdResult<YtDlpUpdate> {
+    manager.check_yt_dlp_update().await
+}
+
 /// Register every command. Shared by the app and the IPC tests, so a command
 /// missing here fails its test.
 fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
@@ -230,6 +244,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         stop_queue,
         queue_running,
         tools_status,
+        install_yt_dlp,
+        check_yt_dlp_update,
     ])
 }
 
@@ -974,6 +990,44 @@ mod tests {
         let result = invoke(&h, "remove_download", json!({ "id": "x", "deleteFile": true }));
 
         assert_eq!(error_code(result), json!("not_found"));
+    }
+
+    /// Point the manager's yt-dlp releases at the test server.
+    fn releases(h: &Harness, latest: server::Route) {
+        h.server.route("/releases/latest", latest);
+        h.app
+            .state::<Manager>()
+            .use_yt_dlp_releases(&h.server.url("/releases"));
+    }
+
+    #[test]
+    fn install_yt_dlp_reports_a_failed_download() {
+        let h = harness();
+        releases(&h, server::Route::Status(503));
+
+        assert_eq!(
+            error_code(invoke(&h, "install_yt_dlp", json!({}))),
+            json!("network")
+        );
+    }
+
+    #[test]
+    fn check_yt_dlp_update_answers_in_camel_case() {
+        let h = harness();
+        releases(
+            &h,
+            server::Route::Redirect(vec!["/releases/tag/2099.02.01".into()]),
+        );
+
+        assert_eq!(
+            invoke(&h, "check_yt_dlp_update", json!({})).unwrap(),
+            json!({
+                "latest": "2099.02.01",
+                "installed": "2099.01.01",
+                "managed": false,
+                "updateAvailable": true
+            })
+        );
     }
 
     #[test]

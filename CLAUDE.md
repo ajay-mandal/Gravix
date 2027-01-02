@@ -51,7 +51,7 @@ Tests run with shortened timers (`cfg!(test)`: backoff a tenth, offline limit 6 
 - External tools run as an argv array with `--ignore-config`, with the URL after `--`. Never build shell strings.
 - Stop child processes by process group (SIGTERM, then SIGKILL after 3 s), never just the parent pid.
 - Never store expiring media URLs; store the page URL and the resolved format IDs. The engine's redirected URL lives in memory for one run only.
-- yt-dlp, ffmpeg and Deno come from the developer's machine for now (Homebrew). Bundling them is a later phase.
+- ffmpeg and Deno come from the developer's machine for now (Homebrew); bundling them is a later phase. yt-dlp too, unless `install_yt_dlp` (CLI `update-yt-dlp`) put one in the data folder's `bin`, which wins over PATH.
 - Keep each change to its task; note wider ideas in the plan docs instead of implementing them.
 - Work on `development`. One task, one commit: when a task is done and checked ("Checking the tests"), commit it before starting the next, so each diff stays small. Push only when asked.
 - Licence: GPL-3.0-or-later, as a derivative of XDM, whose GPL has no version limit; version 3 is the one compatible with the Apache-2.0 dependencies (migration plan D1, `LICENSE`, README "Origin and licence"). `cargo deny check licenses` (`deny.toml`) must pass for every new dependency. Files ported from XDM start with an SPDX line and a "Ported from XDM" header naming the XDM files; keep them, and add one to any file newly ported from XDM.

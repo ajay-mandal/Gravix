@@ -46,7 +46,7 @@ pub use manager::{Manager, read_downloads};
 pub use model::{
     AudioFormat, Category, CategoryFolders, CoreEvent, DEFAULT_QUEUE, Download, DownloadKind,
     DownloadOptions, DownloadState, FileInfo, FormatChoice, MediaFormat, MediaInfo, MediaKind, PlaylistEntry,
-    ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolInfo, ToolsStatus,
+    ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolInfo, ToolsStatus, YtDlpUpdate,
 };
 
 /// Event names the desktop app emits to the frontend, one per [`CoreEvent`] variant.

@@ -1,6 +1,7 @@
 //! yt-dlp: argument building, output parsing, and metadata fetching.
 
 pub(crate) mod args;
+pub(crate) mod install;
 pub(crate) mod parse;
 
 use std::path::Path;

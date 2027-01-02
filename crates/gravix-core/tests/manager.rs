@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use gravix_core::{
     CoreError, CoreEvent, Download, DownloadOptions, DownloadState, ErrorCode, Manager, MediaKind, Settings,
+    YtDlpUpdate,
 };
 use keyring_core::CredentialStore;
 use tokio::sync::broadcast::Receiver;
@@ -4625,5 +4626,361 @@ mod files {
 
             assert_eq!(code(started), ErrorCode::InvalidSettings);
         }
+    }
+}
+
+/// `install_yt_dlp` and `check_yt_dlp_update` against a release served by the
+/// test server: the fake yt-dlp, zipped as the macOS one-folder build.
+#[cfg(target_os = "macos")]
+mod yt_dlp_install {
+    use super::*;
+    use server::{Resource, Route};
+
+    /// What the fake answers to `--version`.
+    const FAKE_VERSION: &str = "2099.01.01";
+
+    /// The release zip: `yt-dlp_macos` (the fake) and `_internal`, zipped
+    /// with the system's zip.
+    fn release(dir: &Path, program: bool) -> Vec<u8> {
+        let src = dir.join(format!("release-{program}"));
+        std::fs::create_dir_all(src.join("_internal")).unwrap();
+        std::fs::write(src.join("_internal/base_library.zip"), b"lib").unwrap();
+        if program {
+            install(&src, "yt-dlp_macos", Some(FAKE));
+        }
+        let zip = dir.join(format!("release-{program}.zip"));
+        let status = std::process::Command::new("/usr/bin/zip")
+            .args(["-q", "-r"])
+            .arg(&zip)
+            .arg(".")
+            .current_dir(&src)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        std::fs::read(zip).unwrap()
+    }
+
+    fn sha256(bytes: &[u8]) -> String {
+        aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, bytes)
+            .as_ref()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn served(body: Vec<u8>) -> Resource {
+        Resource {
+            body: Arc::new(body),
+            ..Resource::new(0)
+        }
+    }
+
+    impl Env {
+        fn bin(&self) -> PathBuf {
+            self.data.join("bin")
+        }
+
+        /// Make `version` the latest release, its zip `zip` listed in its
+        /// sums as `sums`, and fetch releases from the test server.
+        fn release(&self, version: &str, zip: Vec<u8>, sums: &str) {
+            self.server.route(
+                "/releases/latest",
+                Route::Redirect(vec![format!("/releases/tag/{version}")]),
+            );
+            let download = format!("/releases/download/{version}");
+            self.server.file(
+                &format!("{download}/SHA2-256SUMS"),
+                served(sums.as_bytes().to_vec()),
+            );
+            self.server
+                .file(&format!("{download}/yt-dlp_macos.zip"), served(zip));
+            self.manager.use_yt_dlp_releases(&self.server.url("/releases"));
+        }
+
+        /// A good release `version`.
+        fn good_release(&self, version: &str) {
+            let zip = release(&self.data, true);
+            let sums = format!("{}  yt-dlp_macos.zip\n", sha256(&zip));
+            self.release(version, zip, &sums);
+        }
+
+        /// What `bin` holds, sorted.
+        fn bin_names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(self.bin())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+
+        /// Where `bin/yt-dlp` links to.
+        fn link(&self) -> PathBuf {
+            std::fs::read_link(self.bin().join("yt-dlp")).unwrap()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn latest_release_is_installed_and_used() {
+        let env = env().await;
+        env.good_release("2099.01.01");
+
+        let status = env.manager.install_yt_dlp().await.unwrap();
+
+        let tool = status.yt_dlp.unwrap();
+        assert_eq!(
+            (
+                PathBuf::from(tool.path),
+                tool.version.as_deref(),
+                env.link(),
+                env.bin_names()
+            ),
+            (
+                env.bin().join("yt-dlp"),
+                Some(FAKE_VERSION),
+                PathBuf::from("yt-dlp-2099.01.01/yt-dlp_macos"),
+                vec!["ffmpeg".into(), "yt-dlp".into(), "yt-dlp-2099.01.01".into()]
+            )
+        );
+    }
+
+    /// The previous release's folder stays for downloads still running it;
+    /// the one before is deleted.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn newer_release_replaces_the_installed_one() {
+        let env = env().await;
+        for version in ["2099.01.01", "2099.02.01", "2099.03.01"] {
+            env.good_release(version);
+            env.manager.install_yt_dlp().await.unwrap();
+        }
+
+        assert_eq!(
+            (env.link(), env.bin_names()),
+            (
+                PathBuf::from("yt-dlp-2099.03.01/yt-dlp_macos"),
+                vec![
+                    "ffmpeg".into(),
+                    "yt-dlp".into(),
+                    "yt-dlp-2099.02.01".into(),
+                    "yt-dlp-2099.03.01".into()
+                ]
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installed_release_is_not_downloaded_again() {
+        let env = env().await;
+        env.good_release("2099.01.01");
+        env.manager.install_yt_dlp().await.unwrap();
+
+        env.manager.install_yt_dlp().await.unwrap();
+
+        assert_eq!(
+            env.server
+                .requests("/releases/download/2099.01.01/yt-dlp_macos.zip")
+                .len(),
+            1
+        );
+    }
+
+    /// A deleted program is installed again, though its release is current.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn installed_release_without_its_program_is_installed_again() {
+        let env = env().await;
+        env.good_release("2099.01.01");
+        env.manager.install_yt_dlp().await.unwrap();
+        std::fs::remove_file(env.bin().join("yt-dlp-2099.01.01/yt-dlp_macos")).unwrap();
+
+        let status = env.manager.install_yt_dlp().await.unwrap();
+
+        assert_eq!(status.yt_dlp.unwrap().version.as_deref(), Some(FAKE_VERSION));
+    }
+
+    /// Whatever goes wrong, `bin` keeps its yt-dlp (here the fake, a plain
+    /// file) and no work files.
+    #[rstest::rstest]
+    #[case::wrong_checksum("wrong", ErrorCode::Network)]
+    #[case::no_checksum("missing", ErrorCode::Unavailable)]
+    #[case::checksum_of_a_similar_name("similar", ErrorCode::Unavailable)]
+    #[case::no_sums_file("no-sums", ErrorCode::Unavailable)]
+    #[case::no_zip("no-zip", ErrorCode::Unavailable)]
+    #[case::cut_off("cut-off", ErrorCode::Network)]
+    #[case::sums_cut_off("sums-cut-off", ErrorCode::Network)]
+    #[case::not_a_zip("not-a-zip", ErrorCode::Io)]
+    #[case::no_program("no-program", ErrorCode::Unavailable)]
+    #[case::no_version("no-version", ErrorCode::Unavailable)]
+    #[case::no_answer("no-answer", ErrorCode::Network)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_install_leaves_yt_dlp_as_it_was(#[case] fault: &str, #[case] expected: ErrorCode) {
+        let env = env().await;
+        let version = "2099.01.01";
+        let download = format!("/releases/download/{version}");
+        let zip = release(&env.data, fault != "no-program");
+        let good = sha256(&zip);
+        let (zip, sums) = match fault {
+            "wrong" => (zip, format!("{}  yt-dlp_macos.zip\n", sha256(b"other"))),
+            "missing" => (zip, String::new()),
+            "similar" => (
+                zip,
+                format!("{good}  yt-dlp_macos.zip.sig\n{good}  yt-dlp_macos\n"),
+            ),
+            "not-a-zip" => (
+                b"not a zip".to_vec(),
+                format!("{}  yt-dlp_macos.zip\n", sha256(b"not a zip")),
+            ),
+            _ => (zip, format!("{good}  yt-dlp_macos.zip\n")),
+        };
+        env.release(version, zip, &sums);
+        match fault {
+            "no-sums" => env
+                .server
+                .route(&format!("{download}/SHA2-256SUMS"), Route::Status(404)),
+            "no-zip" => env
+                .server
+                .route(&format!("{download}/yt-dlp_macos.zip"), Route::Status(404)),
+            "cut-off" => env.server.update(&format!("{download}/yt-dlp_macos.zip"), |r| {
+                r.drop_after = Some((100, usize::MAX));
+            }),
+            "sums-cut-off" => env.server.update(&format!("{download}/SHA2-256SUMS"), |r| {
+                r.drop_after = Some((10, usize::MAX));
+            }),
+            "no-version" => env.server.route(
+                "/releases/latest",
+                Route::Redirect(vec!["/releases/tag/latest".into()]),
+            ),
+            "no-answer" => env.server.route("/releases/latest", Route::Status(503)),
+            _ => {}
+        }
+        let before = std::fs::read(env.bin().join("yt-dlp")).unwrap();
+
+        let installed = env.manager.install_yt_dlp().await;
+
+        assert_eq!(
+            (
+                code(installed),
+                std::fs::read(env.bin().join("yt-dlp")).unwrap() == before,
+                env.bin_names()
+            ),
+            (expected, true, vec!["ffmpeg".to_string(), "yt-dlp".into()])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_update_keeps_the_installed_release() {
+        let env = env().await;
+        env.good_release("2099.01.01");
+        env.manager.install_yt_dlp().await.unwrap();
+        let zip = release(&env.data, true);
+        env.release(
+            "2099.02.01",
+            zip,
+            &format!("{}  yt-dlp_macos.zip\n", sha256(b"other")),
+        );
+
+        let updated = env.manager.install_yt_dlp().await;
+
+        assert_eq!(
+            (code(updated), env.link(), env.bin_names()),
+            (
+                ErrorCode::Network,
+                PathBuf::from("yt-dlp-2099.01.01/yt-dlp_macos"),
+                vec!["ffmpeg".into(), "yt-dlp".into(), "yt-dlp-2099.01.01".into()]
+            )
+        );
+    }
+
+    /// A path in settings wins over the installed yt-dlp, so installing is refused.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn install_is_refused_while_settings_name_a_yt_dlp() {
+        let env = env().await;
+        let fake = env.bin().join("yt-dlp").to_string_lossy().into_owned();
+        let settings = Settings {
+            yt_dlp_path: Some(fake),
+            ..env.manager.settings().await
+        };
+        env.manager.update_settings(settings).await.unwrap();
+        env.good_release("2099.01.01");
+
+        assert_eq!(
+            code(env.manager.install_yt_dlp().await),
+            ErrorCode::InvalidSettings
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn install_and_update_check_are_refused_after_shutdown() {
+        let env = env().await;
+        env.good_release("2099.01.01");
+        env.manager.shutdown().await;
+
+        assert_eq!(
+            (
+                code(env.manager.install_yt_dlp().await),
+                code(env.manager.check_yt_dlp_update().await)
+            ),
+            (ErrorCode::InvalidState, ErrorCode::InvalidState)
+        );
+    }
+
+    /// The fake in `bin` is a plain file: found first, but not installed by Gravix.
+    #[rstest::rstest]
+    #[case::same_version(FAKE_VERSION, false)]
+    #[case::newer_version("2099.02.01", true)]
+    #[case::older_version("2098.12.31", false)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_check_compares_the_latest_with_the_yt_dlp_in_use(
+        #[case] latest: &str,
+        #[case] available: bool,
+    ) {
+        let env = env().await;
+        env.good_release(latest);
+
+        let update = env.manager.check_yt_dlp_update().await.unwrap();
+
+        assert_eq!(
+            update,
+            YtDlpUpdate {
+                latest: latest.into(),
+                installed: Some(FAKE_VERSION.into()),
+                managed: false,
+                update_available: available,
+            }
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_check_knows_the_installed_yt_dlp() {
+        let env = env().await;
+        env.good_release(FAKE_VERSION);
+        env.manager.install_yt_dlp().await.unwrap();
+
+        let update = env.manager.check_yt_dlp_update().await.unwrap();
+
+        assert_eq!((update.managed, update.update_available), (true, false));
+    }
+
+    #[rstest::rstest]
+    #[case::no_version("no-version", ErrorCode::Unavailable)]
+    #[case::no_answer("no-answer", ErrorCode::Network)]
+    #[case::unreachable("unreachable", ErrorCode::Network)]
+    #[case::bad_address("bad-address", ErrorCode::InvalidUrl)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn update_check_without_a_latest_version_fails(#[case] fault: &str, #[case] expected: ErrorCode) {
+        let env = env().await;
+        let releases = match fault {
+            // Port 1 on loopback: nothing listens there.
+            "unreachable" => "http://127.0.0.1:1/releases".to_owned(),
+            "bad-address" => "not a link".to_owned(),
+            _ => env.server.url("/releases"),
+        };
+        env.manager.use_yt_dlp_releases(&releases);
+        let latest = match fault {
+            "no-version" => Route::Redirect(vec!["/releases/tag/".into()]),
+            _ => Route::Status(503),
+        };
+        env.server.route("/releases/latest", latest);
+
+        assert_eq!(code(env.manager.check_yt_dlp_update().await), expected);
     }
 }

@@ -10,7 +10,7 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use gravix_core::{
     AudioFormat, CoreEvent, Download, DownloadOptions, DownloadState, FormatChoice, Manager, MediaInfo,
-    ProgressUpdate,
+    ProgressUpdate, ToolsStatus,
 };
 use tokio::sync::broadcast::error::RecvError;
 
@@ -74,6 +74,13 @@ enum Command {
     List,
     /// Show where yt-dlp, ffmpeg and deno were found.
     Tools,
+    /// Install the latest yt-dlp in the data folder, checked against the
+    /// release's SHA-256 sums; it is used before any other yt-dlp.
+    UpdateYtDlp {
+        /// Only show the latest version and whether it is newer.
+        #[arg(long)]
+        check: bool,
+    },
     /// Save a site's user name and password in the Keychain, for sites that
     /// ask for a Basic login. The password is the first line of standard
     /// input (`printf %s "$PW" | gravix login …`), never an argument.
@@ -167,27 +174,28 @@ async fn run(manager: &Manager, data_dir: &Path, command: Command, json: bool) -
         }
         Command::Cancel { id } => print_download(&manager.cancel(&id).await?, json)?,
         Command::Remove { id, delete_file } => manager.remove(&id, delete_file).await?,
-        Command::Tools => {
-            let status = manager.tools_status().await;
+        Command::Tools => print_tools(&manager.tools_status().await, json)?,
+        Command::UpdateYtDlp { check: true } => {
+            let update = manager.check_yt_dlp_update().await?;
             if json {
-                println!("{}", serde_json::to_string_pretty(&status)?);
+                println!("{}", serde_json::to_string_pretty(&update)?);
             } else {
-                for (name, tool) in [
-                    ("yt-dlp", &status.yt_dlp),
-                    ("ffmpeg", &status.ffmpeg),
-                    ("deno", &status.deno),
-                ] {
-                    match tool {
-                        Some(t) => println!(
-                            "{name:7} {} ({})",
-                            t.path,
-                            t.version.as_deref().unwrap_or("version unknown")
-                        ),
-                        None => println!("{name:7} not found"),
+                println!(
+                    "latest {}, in use {}{}",
+                    update.latest,
+                    update.installed.as_deref().unwrap_or("none"),
+                    if update.managed {
+                        " (installed by gravix)"
+                    } else {
+                        ""
                     }
+                );
+                if update.update_available {
+                    println!("run `gravix update-yt-dlp` to install it");
                 }
             }
         }
+        Command::UpdateYtDlp { check: false } => print_tools(&manager.install_yt_dlp().await?, json)?,
         Command::List => list(data_dir, json)?,
         Command::Login { site, username } => {
             let password = read_password(std::io::stdin().lock())?;
@@ -319,6 +327,28 @@ fn print_progress(p: &ProgressUpdate, json: bool) -> Result<()> {
         bytes(p.downloaded_bytes)
     );
     std::io::stderr().flush()?;
+    Ok(())
+}
+
+fn print_tools(status: &ToolsStatus, json: bool) -> Result<()> {
+    if json {
+        println!("{}", serde_json::to_string_pretty(status)?);
+        return Ok(());
+    }
+    for (name, tool) in [
+        ("yt-dlp", &status.yt_dlp),
+        ("ffmpeg", &status.ffmpeg),
+        ("deno", &status.deno),
+    ] {
+        match tool {
+            Some(t) => println!(
+                "{name:7} {} ({})",
+                t.path,
+                t.version.as_deref().unwrap_or("version unknown")
+            ),
+            None => println!("{name:7} not found"),
+        }
+    }
     Ok(())
 }
 

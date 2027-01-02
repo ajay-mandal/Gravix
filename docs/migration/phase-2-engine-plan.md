@@ -441,6 +441,22 @@ Follow-ups (not in this phase):
     saved. Not ported: XDM's pass wraps to the start on the next event, so a failing member
     is retried forever; here each member runs once per start. Follow-ups (with 2.10):
     adding an existing download to the queue or taking one out, and reordering.
+  - yt-dlp manager (4.2): done, `install_yt_dlp` / `check_yt_dlp_update` (CLI
+    `update-yt-dlp [--check]`). The latest version is the tag `releases/latest` redirects to
+    (no GitHub API, no rate limit); the sums and the build are then read from that tag, so two
+    releases can't mix. The build is `yt-dlp_macos.zip`, the one-folder build: the one-file
+    `yt-dlp_macos` unpacks itself on every run (measured about 5 s per run, once 14 s), the
+    folder build starts in 0.15 s after its first run (4.7 s, macOS checking it). It is
+    checked against `SHA2-256SUMS` (exact file name: the names are prefixes of one another),
+    unpacked with the system's bsdtar into `bin/yt-dlp-<version>/`, and `bin/yt-dlp` becomes
+    a link to its program, replaced atomically. The previous version's folder stays for
+    downloads still running it; older ones are deleted. Any failure leaves the yt-dlp in use
+    as it was. Refused while settings name a `ytDlpPath`. Installed by the app's own client,
+    so it carries no quarantine flag. Follow-ups: progress events for the 55 MB download, a
+    periodic update check (UI or scheduler), the release's GPG signature (`SHA2-256SUMS.sig`;
+    the sums come over HTTPS from the same place as the build, so they catch a damaged
+    download, not a replaced release), Windows (`yt-dlp_win.zip`, no symlink), and Deno's
+    managed download (MIGRATION_PLAN §6: decide whether the ~40 MB is acceptable).
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
 - **Live `maxSegments` changes.** Done: running downloads read it on every planning pass, kept
