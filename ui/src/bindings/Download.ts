@@ -78,6 +78,11 @@ category: Category | null,
  */
 folderPending: boolean, 
 /**
+ * The queue it was added to (`"default"`, the only one), or `null`. A
+ * started queue runs its paused and failed members one at a time.
+ */
+queue: string | null, 
+/**
  * Final file, set when completed.
  */
 filePath: string | null, 

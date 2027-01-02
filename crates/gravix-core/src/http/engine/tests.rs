@@ -1,5 +1,7 @@
 //! The engine against the fault-injecting server (MIGRATION_PLAN §8).
 
+#[cfg(target_os = "macos")]
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::time::Duration;
@@ -44,7 +46,7 @@ impl Env {
             out: dir.path().join("out"),
             _dir: dir,
             store,
-            client: super::super::client(&crate::model::ProxySetting::System, false).unwrap(),
+            client: super::super::client(&crate::model::Settings::default(), None, false).unwrap(),
             logins: Arc::new(Logins::new(None)),
             limiter: Arc::new(Limiter::new(0)),
             own_limiter: Arc::new(Limiter::new(0)),
@@ -774,6 +776,34 @@ async fn shrunken_file_mid_download_starts_over() {
 
     let (part, _) = completed(out);
     assert!(contents(&part) == body(64 * KIB));
+}
+
+/// A segment's connection that a proxy refuses at the handshake fails at
+/// once, as a refusing status does, instead of being waited out as an outage.
+#[rstest::rstest]
+#[case::refused(Some("me:wrong"), true)]
+#[case::down(None, false)]
+#[tokio::test]
+async fn segment_refused_by_the_proxy_fails_at_once(#[case] login: Option<&str>, #[case] at_once: bool) {
+    let server = TestServer::start().await;
+    server.require_proxy_login("me", "pw");
+    // A refused login, or no proxy at all: nothing listens on port 9.
+    let proxy = match login {
+        Some(login) => format!("socks5h://{login}@{}", server.base.trim_start_matches("http://")),
+        None => "socks5h://127.0.0.1:9".to_owned(),
+    };
+    let client = reqwest::Client::builder()
+        .proxy(reqwest::Proxy::all(&proxy).unwrap())
+        .build()
+        .unwrap();
+    let e = client.get("http://files.invalid/x").send().await.unwrap_err();
+
+    let failure = no_answer(&e);
+
+    assert_eq!(
+        matches!(failure, Failure::Status { retryable: false, .. }),
+        at_once
+    );
 }
 
 #[tokio::test]
@@ -1576,6 +1606,96 @@ async fn resume_with_an_unopenable_part_file_fails_instead_of_starting_over() {
 
     std::fs::set_permissions(&part, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert_eq!(failed(out).code, ErrorCode::Io);
+}
+
+/// Only a move across volumes falls back to a copy: a refused rename fails,
+/// deleting the reserved target and keeping the source.
+#[cfg(unix)]
+#[test]
+fn refused_move_keeps_the_source_and_deletes_the_target() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    // The source can be read (and copied) but not moved out of its folder.
+    let locked = dir.path().join("locked");
+    std::fs::create_dir(&locked).unwrap();
+    let src = locked.join("a.zip.part");
+    std::fs::write(&src, b"data").unwrap();
+    let target = dir.path().join("a.zip");
+    std::fs::write(&target, b"").unwrap();
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o555)).unwrap();
+
+    let moved = move_onto(&src, &target);
+
+    std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(
+        (
+            moved.map_err(|e| e.code),
+            target.exists(),
+            std::fs::read(&src).unwrap()
+        ),
+        (Err(ErrorCode::Io), false, b"data".to_vec())
+    );
+}
+
+/// A disk image mounted for one test, detached when dropped (before the
+/// folder holding it is deleted).
+#[cfg(target_os = "macos")]
+struct Volume {
+    mount: PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl Volume {
+    fn attach(dir: &Path) -> Self {
+        let image = dir.join("volume.dmg");
+        let mount = dir.join("volume");
+        let run = |command: &mut Command| {
+            let status = command.status().unwrap();
+            assert!(status.success(), "{command:?} failed");
+        };
+        run(Command::new("hdiutil")
+            .args(["create", "-quiet", "-size", "1m", "-fs", "HFS+"])
+            .arg(&image));
+        run(Command::new("hdiutil")
+            .args(["attach", "-quiet", "-nobrowse", "-mountpoint"])
+            .arg(&mount)
+            .arg(&image));
+        Self { mount }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for Volume {
+    fn drop(&mut self) {
+        let _ = Command::new("hdiutil")
+            .args(["detach", "-quiet", "-force"])
+            .arg(&self.mount)
+            .status();
+    }
+}
+
+/// A rename can't cross volumes: the part file is copied instead, and the
+/// copy's source deleted.
+#[cfg(target_os = "macos")]
+#[test]
+fn move_across_volumes_copies_the_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let volume = Volume::attach(dir.path());
+    let src = dir.path().join("a.zip.part");
+    std::fs::write(&src, b"data").unwrap();
+    let target = volume.mount.join("a.zip");
+    std::fs::write(&target, b"").unwrap();
+
+    let moved = move_onto(&src, &target);
+
+    assert_eq!(
+        (
+            moved.map_err(|e| e.code),
+            std::fs::read(&target).ok(),
+            src.exists()
+        ),
+        (Ok(()), Some(b"data".to_vec()), false)
+    );
 }
 
 #[test]

@@ -50,7 +50,7 @@ async fn cancel_download(manager: State<'_, Manager>, id: String) -> CmdResult<D
     manager.cancel(&id).await
 }
 
-/// Start a failed or canceled download from scratch.
+/// Start a download again from scratch: failed, canceled, paused or completed.
 #[tauri::command]
 async fn retry_download(manager: State<'_, Manager>, id: String) -> CmdResult<Download> {
     manager.retry(&id).await
@@ -67,6 +67,24 @@ async fn set_speed_limit(manager: State<'_, Manager>, id: String, speed_limit: u
 #[tauri::command]
 async fn remove_download(manager: State<'_, Manager>, id: String, delete_file: bool) -> CmdResult<()> {
     manager.remove(&id, delete_file).await
+}
+
+/// Change the folder and/or name (without extension) of a download that
+/// isn't completed; a running one carries on.
+#[tauri::command]
+async fn set_output(
+    manager: State<'_, Manager>,
+    id: String,
+    output_dir: Option<String>,
+    filename: Option<String>,
+) -> CmdResult<Download> {
+    manager.set_output(&id, output_dir, filename).await
+}
+
+/// Remove every completed download from the list; their files stay.
+#[tauri::command]
+async fn remove_completed(manager: State<'_, Manager>) -> CmdResult<()> {
+    manager.remove_completed().await
 }
 
 /// Every download, newest first.
@@ -114,6 +132,66 @@ async fn remove_credentials(manager: State<'_, Manager>, origin: String) -> CmdR
     manager.remove_credentials(&origin).await
 }
 
+/// Save the manual proxy's user name and password; `remember` keeps them in
+/// the Keychain, otherwise they last for this session.
+#[tauri::command]
+async fn save_proxy_credentials(
+    manager: State<'_, Manager>,
+    username: String,
+    password: String,
+    remember: bool,
+) -> CmdResult<()> {
+    manager
+        .save_proxy_credentials(&username, &password, remember)
+        .await
+}
+
+/// Forget the manual proxy's user name and password.
+#[tauri::command]
+async fn remove_proxy_credentials(manager: State<'_, Manager>) -> CmdResult<()> {
+    manager.remove_proxy_credentials().await
+}
+
+/// Save the account yt-dlp logs in with on a site's pages (`origin`: any
+/// link to the site); `remember` keeps it in the Keychain, otherwise it lasts
+/// for this session.
+#[tauri::command]
+async fn save_page_credentials(
+    manager: State<'_, Manager>,
+    origin: String,
+    username: String,
+    password: String,
+    remember: bool,
+) -> CmdResult<()> {
+    manager
+        .save_page_credentials(&origin, &username, &password, remember)
+        .await
+}
+
+/// Forget a site's account for its pages.
+#[tauri::command]
+async fn remove_page_credentials(manager: State<'_, Manager>, origin: String) -> CmdResult<()> {
+    manager.remove_page_credentials(&origin).await
+}
+
+/// Start the download queue: its paused and failed members run one at a time.
+#[tauri::command]
+async fn start_queue(manager: State<'_, Manager>) -> CmdResult<()> {
+    manager.start_queue().await
+}
+
+/// Stop the download queue and pause its queued and running members.
+#[tauri::command]
+async fn stop_queue(manager: State<'_, Manager>) -> CmdResult<()> {
+    manager.stop_queue().await
+}
+
+/// Whether the download queue is started.
+#[tauri::command]
+async fn queue_running(manager: State<'_, Manager>) -> CmdResult<bool> {
+    Ok(manager.queue_running())
+}
+
 /// Where yt-dlp, ffmpeg and Deno were found; `refresh` searches again first.
 #[tauri::command]
 async fn tools_status(manager: State<'_, Manager>, refresh: Option<bool>) -> CmdResult<ToolsStatus> {
@@ -135,6 +213,8 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         cancel_download,
         retry_download,
         remove_download,
+        remove_completed,
+        set_output,
         set_speed_limit,
         list_downloads,
         get_download,
@@ -142,6 +222,13 @@ fn with_commands<R: Runtime>(builder: tauri::Builder<R>) -> tauri::Builder<R> {
         update_settings,
         save_credentials,
         remove_credentials,
+        save_proxy_credentials,
+        remove_proxy_credentials,
+        save_page_credentials,
+        remove_page_credentials,
+        start_queue,
+        stop_queue,
+        queue_running,
         tools_status,
     ])
 }
@@ -159,8 +246,15 @@ fn spawn_event_bridge<R: Runtime>(app: AppHandle<R>, manager: Manager) {
                     app.emit(events::DOWNLOAD_REMOVED, serde_json::json!({ "id": id }))
                 }
                 Ok(CoreEvent::Progress { updates }) => app.emit(events::PROGRESS, &updates),
+                Ok(CoreEvent::QueueChanged { running }) => {
+                    app.emit(events::QUEUE_CHANGED, serde_json::json!({ "running": running }))
+                }
                 Err(RecvError::Lagged(skipped)) => {
                     tracing::warn!(skipped, "event bridge lagged; resending all downloads");
+                    let running = serde_json::json!({ "running": manager.queue_running() });
+                    if let Err(e) = app.emit(events::QUEUE_CHANGED, running) {
+                        tracing::warn!(error = %e, "could not emit event");
+                    }
                     match manager.list().await {
                         Ok(all) => all.iter().try_for_each(|d| app.emit(events::DOWNLOAD_UPDATED, d)),
                         Err(e) => {
@@ -366,6 +460,74 @@ mod tests {
         wait_until(&seen, |(_, p)| *p == json!({ "id": id }));
     }
 
+    #[test]
+    fn set_output_of_unknown_id_is_not_found() {
+        let h = harness();
+
+        assert_eq!(
+            error_code(invoke(&h, "set_output", json!({ "id": "x", "filename": "y" }))),
+            json!("not_found")
+        );
+    }
+
+    #[test]
+    fn set_output_renames_a_held_download() {
+        let h = harness();
+        let out = h.dir.path().join("out").to_string_lossy().into_owned();
+        let args = json!({ "url": h.server.url("/ok"), "options": { "outputDir": out, "later": true } });
+        let id = invoke(&h, "start_download", args).unwrap()["id"].clone();
+
+        let moved = invoke(&h, "set_output", json!({ "id": id, "filename": "clip" })).unwrap();
+
+        assert_eq!(moved["filename"], "clip");
+    }
+
+    #[test]
+    fn remove_completed_removes_a_finished_download() {
+        let h = harness();
+        let seen = record(&h, &[events::DOWNLOAD_UPDATED]);
+        let id = start_slow(&h);
+        wait_until(&seen, |(_, d)| {
+            d["id"] == id.as_str() && d["state"] == "completed"
+        });
+
+        invoke(&h, "remove_completed", json!({})).unwrap();
+
+        assert_eq!(invoke(&h, "list_downloads", json!({})), Ok(json!([])));
+    }
+
+    #[test]
+    fn start_queue_runs_a_download_added_for_later() {
+        let h = harness();
+        let seen = record(&h, &[events::DOWNLOAD_UPDATED]);
+        let out = h.dir.path().join("out").to_string_lossy().into_owned();
+        let args = json!({ "url": h.server.url("/ok"), "options": { "outputDir": out, "later": true } });
+        let id = invoke(&h, "start_download", args).unwrap()["id"].clone();
+
+        invoke(&h, "start_queue", json!({})).unwrap();
+
+        wait_until(&seen, |(_, d)| d["id"] == id && d["state"] == "completed");
+    }
+
+    #[test]
+    fn bridge_emits_the_queue_starting_and_stopping() {
+        let h = harness();
+        let seen = record(&h, &[events::QUEUE_CHANGED]);
+
+        invoke(&h, "start_queue", json!({})).unwrap();
+        invoke(&h, "stop_queue", json!({})).unwrap();
+
+        wait_until(&seen, |(_, p)| *p == json!({ "running": false }));
+    }
+
+    #[test]
+    fn queue_running_reports_a_started_queue() {
+        let h = harness();
+        invoke(&h, "start_queue", json!({})).unwrap();
+
+        assert_eq!(invoke(&h, "queue_running", json!({})), Ok(json!(true)));
+    }
+
     fn invoke(h: &Harness, cmd: &str, args: Value) -> Result<Value, Value> {
         get_ipc_response(
             &h.webview,
@@ -556,6 +718,120 @@ mod tests {
                 error_code(invoke(&h, "fetch_metadata", json!({ "url": url })))
             ),
             (Ok(Value::Null), json!("credentials_required"))
+        );
+    }
+
+    /// The test server as a manual proxy that wants the login me:pw; returns
+    /// a link only it serves.
+    fn locked_proxy(h: &Harness) -> String {
+        h.server.file("/app.bin", server::Resource::new(1024));
+        h.server.require_proxy_login("me", "pw");
+        let mut settings = invoke(h, "get_settings", json!({})).unwrap();
+        settings["proxy"] = json!({ "mode": "manual", "url": h.server.base });
+        invoke(h, "update_settings", json!({ "settings": settings })).unwrap();
+        "http://files.invalid/app.bin".into()
+    }
+
+    fn save_proxy_login(h: &Harness) -> Result<Value, Value> {
+        let args = json!({ "username": "me", "password": "pw", "remember": true });
+        invoke(h, "save_proxy_credentials", args)
+    }
+
+    #[test]
+    fn proxy_without_a_login_asks_for_one() {
+        let h = harness();
+        let url = locked_proxy(&h);
+
+        assert_eq!(
+            error_code(invoke(&h, "fetch_metadata", json!({ "url": url }))),
+            json!("proxy_login_required")
+        );
+    }
+
+    #[test]
+    fn save_proxy_credentials_logs_in_to_the_proxy() {
+        let h = harness();
+        let url = locked_proxy(&h);
+
+        let saved = save_proxy_login(&h);
+
+        assert_eq!(
+            (
+                saved,
+                invoke(&h, "fetch_metadata", json!({ "url": url })).unwrap()["kind"].clone()
+            ),
+            (Ok(Value::Null), json!("file"))
+        );
+    }
+
+    #[test]
+    fn remove_proxy_credentials_forgets_the_login() {
+        let h = harness();
+        let url = locked_proxy(&h);
+        save_proxy_login(&h).unwrap();
+
+        let removed = invoke(&h, "remove_proxy_credentials", json!({}));
+
+        assert_eq!(
+            (
+                removed,
+                error_code(invoke(&h, "fetch_metadata", json!({ "url": url })))
+            ),
+            (Ok(Value::Null), json!("proxy_login_required"))
+        );
+    }
+
+    fn save_page_login(h: &Harness) -> Result<Value, Value> {
+        let args = json!({ "origin": h.server.base, "username": "me", "password": "pw", "remember": true });
+        invoke(h, "save_page_credentials", args)
+    }
+
+    /// The account the fake yt-dlp got on its last run.
+    fn page_login_sent(h: &Harness) -> String {
+        let log = std::fs::read_to_string(h.dir.path().join("data/bin/page-logins")).unwrap();
+        let last = log.lines().last().unwrap();
+        last.split_once('\t').unwrap().1.to_string()
+    }
+
+    #[test]
+    fn save_page_credentials_gives_yt_dlp_the_login() {
+        let h = harness();
+
+        let saved = save_page_login(&h);
+        invoke(&h, "fetch_metadata", json!({ "url": h.server.url("/ok") })).unwrap();
+
+        assert_eq!(
+            (saved, page_login_sent(&h)),
+            (Ok(Value::Null), "me\tpw".to_string())
+        );
+    }
+
+    #[test]
+    fn remove_page_credentials_forgets_the_login() {
+        let h = harness();
+        save_page_login(&h).unwrap();
+
+        let removed = invoke(&h, "remove_page_credentials", json!({ "origin": h.server.base }));
+        invoke(&h, "fetch_metadata", json!({ "url": h.server.url("/ok") })).unwrap();
+
+        assert_eq!(
+            (removed, page_login_sent(&h)),
+            (Ok(Value::Null), "<none>\t<none>".to_string())
+        );
+    }
+
+    #[test]
+    fn refused_page_login_is_login_required() {
+        let h = harness();
+        save_page_login(&h).unwrap();
+
+        assert_eq!(
+            error_code(invoke(
+                &h,
+                "fetch_metadata",
+                json!({ "url": h.server.url("/login-refused") })
+            )),
+            json!("login_required")
         );
     }
 

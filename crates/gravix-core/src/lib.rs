@@ -44,9 +44,9 @@ mod test_tls;
 pub use error::{CoreError, ErrorCode, Result};
 pub use manager::{Manager, read_downloads};
 pub use model::{
-    AudioFormat, Category, CategoryFolders, CoreEvent, Download, DownloadKind, DownloadOptions,
-    DownloadState, FileInfo, FormatChoice, MediaFormat, MediaInfo, MediaKind, PlaylistEntry, ProgressUpdate,
-    ProxySetting, SegmentProgress, Settings, ToolInfo, ToolsStatus,
+    AudioFormat, Category, CategoryFolders, CoreEvent, DEFAULT_QUEUE, Download, DownloadKind,
+    DownloadOptions, DownloadState, FileInfo, FormatChoice, MediaFormat, MediaInfo, MediaKind, PlaylistEntry,
+    ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolInfo, ToolsStatus,
 };
 
 /// Event names the desktop app emits to the frontend, one per [`CoreEvent`] variant.
@@ -57,4 +57,6 @@ pub mod events {
     pub const DOWNLOAD_REMOVED: &str = "gravix://download-removed";
     /// Payload: [`crate::ProgressUpdate`]`[]`, at most every 250 ms.
     pub const PROGRESS: &str = "gravix://progress";
+    /// Payload: `{ running }`. The download queue was started or stopped.
+    pub const QUEUE_CHANGED: &str = "gravix://queue-changed";
 }

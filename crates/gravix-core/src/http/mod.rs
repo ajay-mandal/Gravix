@@ -18,43 +18,51 @@ pub(crate) mod segments;
 
 use std::time::Duration;
 
+use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use reqwest::header::{ACCEPT_ENCODING, HeaderMap, HeaderValue};
 use reqwest::{StatusCode, Url};
 
 pub(crate) use limiter::Limiter;
 pub(crate) use probe::{Probe, Target, probe};
 
+use crate::credentials::Credentials;
 use crate::error::{CoreError, ErrorCode, Result};
-use crate::model::ProxySetting;
+use crate::model::{ProxySetting, Settings};
 
 const USER_AGENT: &str = concat!("Gravix/", env!("CARGO_PKG_VERSION"));
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
-/// XDM's `networkTimeout`: a connection silent this long is dropped and retried.
-const READ_TIMEOUT: Duration = Duration::from_secs(60);
 const MAX_REDIRECTS: usize = 10;
 
-/// An HTTP client through `proxy`: the one shared by every download of a
-/// manager, or, with `ignore_certificate_errors`, one for a single download
-/// run, so that no verified download reuses its connections.
+/// An HTTP client through the settings' proxy, with `proxy_login` for a
+/// manual one, dropping connections silent for `networkTimeout`: the
+/// one shared by every download of a manager, or, with
+/// `ignore_certificate_errors`, one for a single download run, so that no
+/// verified download reuses its connections.
 ///
 /// # Errors
 /// `InvalidSettings` for a proxy [`check_proxy`] refuses; `Unknown` when the
 /// TLS backend can't start.
-pub(crate) fn client(proxy: &ProxySetting, ignore_certificate_errors: bool) -> Result<reqwest::Client> {
+pub(crate) fn client(
+    settings: &Settings,
+    proxy_login: Option<&Credentials>,
+    ignore_certificate_errors: bool,
+) -> Result<reqwest::Client> {
     let mut headers = HeaderMap::new();
     headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("identity"));
     let mut builder = reqwest::Client::builder()
         .user_agent(USER_AGENT)
         .default_headers(headers)
         .connect_timeout(CONNECT_TIMEOUT)
-        .read_timeout(READ_TIMEOUT)
         .redirect(reqwest::redirect::Policy::limited(MAX_REDIRECTS))
         .tls_danger_accept_invalid_certs(ignore_certificate_errors);
-    builder = match proxy {
+    if let Some(timeout) = read_timeout(settings.network_timeout) {
+        builder = builder.read_timeout(timeout);
+    }
+    builder = match &settings.proxy {
         ProxySetting::System => builder,
         ProxySetting::None => builder.no_proxy(),
         ProxySetting::Manual { url } => {
-            let url = check_proxy(url)?;
+            let url = with_proxy_login(check_proxy(url)?, proxy_login);
             // reqwest's message may quote the URL.
             let proxy = reqwest::Proxy::all(url.as_str())
                 .map_err(|_| CoreError::new(ErrorCode::InvalidSettings, "the proxy is unusable"))?;
@@ -69,9 +77,14 @@ pub(crate) fn client(proxy: &ProxySetting, ignore_certificate_errors: bool) -> R
     })
 }
 
+/// XDM's `networkTimeout`: how long a connection may stay silent; 0 = forever.
+fn read_timeout(seconds: u32) -> Option<Duration> {
+    (seconds > 0).then(|| Duration::from_secs(seconds.into()))
+}
+
 /// A manual proxy's URL: http, https, socks5 or socks5h, with a host and a
 /// port, and without a user name or password (they would be stored in the
-/// database and passed to yt-dlp on its command line).
+/// database; a proxy's login is kept apart, in the Keychain).
 ///
 /// # Errors
 /// `InvalidSettings`, saying what is wrong. The message leaves out the URL,
@@ -90,15 +103,44 @@ pub(crate) fn check_proxy(url: &str) -> Result<Url> {
         return Err(invalid("needs a host and a port"));
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(invalid("can't include a user name or password yet"));
+        return Err(invalid(
+            "can't include a user name or password: save them as the proxy's login",
+        ));
     }
     Ok(parsed)
 }
 
-/// A failure below HTTP: DNS, connect, TLS, reset, timeout.
+/// `proxy` with `login` as its user name and password, for the HTTP client
+/// and yt-dlp, which both percent-decode them. Every other byte is encoded:
+/// the URL parser leaves `%` as it is, so `p%40w` would arrive as `p@w`.
+pub(crate) fn with_proxy_login(mut proxy: Url, login: Option<&Credentials>) -> Url {
+    if let Some(l) = login {
+        let encode = |s: &str| utf8_percent_encode(s, NON_ALPHANUMERIC).to_string();
+        // Can't fail: `check_proxy` made sure the URL has a host.
+        let _ = proxy.set_username(&encode(&l.username));
+        let _ = proxy.set_password(Some(&encode(&l.password)));
+    }
+    proxy
+}
+
+/// yt-dlp's `--proxy` value ([`ProxySetting::yt_dlp_value`]), with a manual
+/// proxy's login when it has one.
+pub(crate) fn yt_dlp_proxy(proxy: &ProxySetting, login: Option<&Credentials>) -> Option<String> {
+    if let (ProxySetting::Manual { url }, Some(_)) = (proxy, login)
+        && let Ok(parsed) = check_proxy(url)
+    {
+        return Some(with_proxy_login(parsed, login).into());
+    }
+    proxy.yt_dlp_value().map(str::to_owned)
+}
+
+/// A failure below HTTP: DNS, connect, TLS, reset, timeout, or a proxy that
+/// refused at the handshake.
 pub(crate) fn transport_error(e: &reqwest::Error) -> CoreError {
     let code = if e.is_timeout() {
         ErrorCode::Timeout
+    } else if refused_by_proxy(e) {
+        return proxy_login_required();
     } else if refused_certificate(e) {
         return CoreError::new(
             ErrorCode::Certificate,
@@ -111,11 +153,47 @@ pub(crate) fn transport_error(e: &reqwest::Error) -> CoreError {
 }
 
 /// Whether rustls refused the server's certificate somewhere in `e`'s causes.
-/// An `io::Error`'s `source()` skips the error it wraps, so look inside it.
 fn refused_certificate(e: &(dyn std::error::Error + 'static)) -> bool {
+    any_cause(e, |err| {
+        matches!(err.downcast_ref(), Some(rustls::Error::InvalidCertificate(_)))
+    })
+}
+
+/// hyper-util's texts for a proxy that wants a login or refused it: an HTTP
+/// proxy's 407 to CONNECT, a SOCKS5 proxy that accepts no method we offer,
+/// and one that refused the user name and password. Their types are private,
+/// so the texts are all there is.
+const PROXY_REFUSALS: [&str; 3] = [
+    "proxy authorization required",
+    "server does not support user/pass authentication",
+    "credentials not accepted",
+];
+
+fn refused_by_proxy(e: &(dyn std::error::Error + 'static)) -> bool {
+    any_cause(e, |err| {
+        let text = err.to_string();
+        PROXY_REFUSALS.iter().any(|r| text.contains(r))
+    })
+}
+
+/// The error for a proxy that wants a login or refused it. It leaves the
+/// proxy's URL out, which may hold the login.
+pub(crate) fn proxy_login_required() -> CoreError {
+    CoreError::new(
+        ErrorCode::ProxyLoginRequired,
+        "the proxy wants a user name and password, or refused the saved ones",
+    )
+}
+
+/// Whether `found` holds for `e` or one of its causes. An `io::Error`'s
+/// `source()` skips the error it wraps, so look inside it.
+fn any_cause(
+    e: &(dyn std::error::Error + 'static),
+    found: impl Fn(&(dyn std::error::Error + 'static)) -> bool,
+) -> bool {
     let mut next = Some(e);
     while let Some(err) = next {
-        if matches!(err.downcast_ref(), Some(rustls::Error::InvalidCertificate(_))) {
+        if found(err) {
             return true;
         }
         next = match err.downcast_ref::<std::io::Error>() {
@@ -144,7 +222,8 @@ fn error_chain(e: &dyn std::error::Error) -> String {
 /// An HTTP status that means the server won't serve the file.
 pub(crate) fn status_error(status: StatusCode) -> CoreError {
     let code = match status.as_u16() {
-        401 | 407 => ErrorCode::LoginRequired,
+        401 => ErrorCode::LoginRequired,
+        407 => return proxy_login_required(),
         403 => ErrorCode::Forbidden,
         500..=599 | 408 | 429 => ErrorCode::Network,
         _ => ErrorCode::Unavailable,
@@ -177,6 +256,76 @@ mod tests {
 
     use super::*;
 
+    fn creds(username: &str, password: &str) -> Credentials {
+        Credentials {
+            username: username.into(),
+            password: password.into(),
+        }
+    }
+
+    fn decoded(s: &str) -> String {
+        String::from_utf8(naming::percent_decode(s)).unwrap()
+    }
+
+    /// What goes in comes back out of the URL's percent-decoding, as the
+    /// HTTP client and yt-dlp read it.
+    #[rstest]
+    #[case::plain("me", "pw")]
+    #[case::percent("me", "p%40w")]
+    #[case::space("me", "p w")]
+    #[case::quotes("me", "p'w\"")]
+    #[case::delimiters("me@home", "p/w#x?y:z@")]
+    #[case::non_ascii("mé", "pé")]
+    fn proxy_login_round_trips(#[case] username: &str, #[case] password: &str) {
+        let url = Url::parse("socks5h://127.0.0.1:1080").unwrap();
+
+        let url = with_proxy_login(url, Some(&creds(username, password)));
+
+        assert_eq!(
+            (
+                decoded(url.username()),
+                decoded(url.password().unwrap()),
+                url.host_str()
+            ),
+            (username.to_owned(), password.to_owned(), Some("127.0.0.1"))
+        );
+    }
+
+    #[test]
+    fn proxy_without_a_login_is_unchanged() {
+        let url = Url::parse("http://127.0.0.1:8080").unwrap();
+
+        assert_eq!(with_proxy_login(url.clone(), None), url);
+    }
+
+    #[rstest]
+    #[case::system(ProxySetting::System, Some(creds("me", "pw")), None)]
+    #[case::none(ProxySetting::None, Some(creds("me", "pw")), Some(""))]
+    #[case::manual(manual(" http://127.0.0.1:8080 "), None, Some("http://127.0.0.1:8080"))]
+    #[case::manual_login(
+        manual("http://127.0.0.1:8080"),
+        Some(creds("me", "p w")),
+        Some("http://me:p%20w@127.0.0.1:8080/")
+    )]
+    fn yt_dlp_gets_the_proxy_with_its_login(
+        #[case] proxy: ProxySetting,
+        #[case] login: Option<Credentials>,
+        #[case] expected: Option<&str>,
+    ) {
+        assert_eq!(yt_dlp_proxy(&proxy, login.as_ref()).as_deref(), expected);
+    }
+
+    fn manual(url: &str) -> ProxySetting {
+        ProxySetting::Manual { url: url.into() }
+    }
+
+    #[test]
+    fn proxy_url_with_a_login_points_to_the_proxy_login() {
+        let e = check_proxy("http://me:pw@127.0.0.1:8080").unwrap_err();
+
+        assert!(e.message.contains("proxy's login"), "{}", e.message);
+    }
+
     #[rstest]
     #[case("bytes 0-99/1000", Some((0, 100, Some(1000))))]
     #[case("bytes 100-999/1000", Some((100, 1000, Some(1000))))]
@@ -208,11 +357,53 @@ mod tests {
         assert_eq!(transport_error(&e).code, ErrorCode::Timeout);
     }
 
+    #[rstest]
+    #[case::never(0, None)]
+    #[case::one_second(1, Some(Duration::from_secs(1)))]
+    #[case::xdm_default(60, Some(Duration::from_secs(60)))]
+    #[case::an_hour(3600, Some(Duration::from_secs(3600)))]
+    fn network_timeout_is_the_read_timeout(#[case] seconds: u32, #[case] expected: Option<Duration>) {
+        assert_eq!(read_timeout(seconds), expected);
+    }
+
+    /// The server pauses 3 s between 16 KiB chunks; a 1 s `networkTimeout`
+    /// drops the connection at the pause.
+    #[tokio::test]
+    async fn silent_connection_is_dropped_after_the_network_timeout() {
+        let server = crate::test_server::TestServer::start().await;
+        let mut r = crate::test_server::Resource::new(64 * 1024);
+        r.delay = Duration::from_secs(3);
+        let url = server.file("/stall", r);
+        let settings = Settings {
+            network_timeout: 1,
+            ..Settings::default()
+        };
+        let started = std::time::Instant::now();
+
+        let e = client(&settings, None, false)
+            .unwrap()
+            .get(url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            (
+                transport_error(&e).code,
+                started.elapsed() < Duration::from_secs(3)
+            ),
+            (ErrorCode::Timeout, true)
+        );
+    }
+
     #[tokio::test]
     async fn self_signed_site_is_a_certificate_error() {
         let server = crate::test_server::TestServer::start().await;
         let tls = crate::test_tls::TlsFront::start(&server.base).await;
-        let e = client(&ProxySetting::System, false)
+        let e = client(&Settings::default(), None, false)
             .unwrap()
             .get(tls.url("/"))
             .send()
@@ -228,7 +419,7 @@ mod tests {
         let tls = crate::test_tls::TlsFront::start(&server.base).await;
         server.file("/f", crate::test_server::Resource::new(10));
 
-        let r = client(&ProxySetting::System, true)
+        let r = client(&Settings::default(), None, true)
             .unwrap()
             .get(tls.url("/f"))
             .send()
@@ -275,7 +466,7 @@ mod tests {
 
     #[tokio::test]
     async fn refused_connection_is_a_network_error() {
-        let e = client(&ProxySetting::System, false)
+        let e = client(&Settings::default(), None, false)
             .unwrap()
             .get("http://127.0.0.1:9/")
             .send()
@@ -287,7 +478,7 @@ mod tests {
 
     #[rstest]
     #[case(401, ErrorCode::LoginRequired)]
-    #[case(407, ErrorCode::LoginRequired)]
+    #[case(407, ErrorCode::ProxyLoginRequired)]
     #[case(403, ErrorCode::Forbidden)]
     #[case(404, ErrorCode::Unavailable)]
     #[case(410, ErrorCode::Unavailable)]

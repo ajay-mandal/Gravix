@@ -138,6 +138,26 @@ impl Env {
         .await
         .expect("fake never recorded its pids")
     }
+
+    /// The events sent since the last read.
+    fn seen_events(&mut self) -> Vec<CoreEvent> {
+        let mut seen = Vec::new();
+        while let Ok(event) = self.events.try_recv() {
+            seen.push(event);
+        }
+        seen
+    }
+
+    /// The ids of the download-removed events sent since the last read.
+    fn removed_events(&mut self) -> Vec<String> {
+        self.seen_events()
+            .into_iter()
+            .filter_map(|event| match event {
+                CoreEvent::DownloadRemoved { id } => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
 }
 
 fn alive(pid: libc::pid_t) -> bool {
@@ -471,6 +491,139 @@ mod control {
         assert_eq!(formats.lines().nth(1), Some("137+140"));
     }
 
+    /// XDM's restart: a paused page starts over, choosing the format again
+    /// (a resume reuses the chosen one).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_paused_page_chooses_the_format_again() {
+        let env = env().await;
+        let d = env.start("resumable").await;
+        env.wait_for_pids(&d.id).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.retry(&d.id).await.unwrap();
+        env.wait_for_pids(&d.id).await;
+
+        let formats =
+            std::fs::read_to_string(env.data.join("tmp").join(format!("{}.formats", d.id))).unwrap();
+        let runs: Vec<&str> = formats.lines().collect();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[1], runs[0]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_completed_page_is_downloaded_again() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+        let first = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        env.manager.retry(&d.id).await.unwrap();
+        let second = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_ne!(first.file_path, second.file_path);
+        assert!(Path::new(&first.file_path.unwrap()).exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_completed_downloads_keeps_the_others() {
+        let mut env = env().await;
+        // One after another: waiting skips other downloads' events.
+        let done = env.start("ok").await;
+        env.wait_for(&done.id, DownloadState::Completed).await;
+        let failed = env.start("private").await;
+        env.wait_for(&failed.id, DownloadState::Failed).await;
+        let paused = env.start("hang").await;
+        env.wait_for(&paused.id, DownloadState::Downloading).await;
+        env.manager.pause(&paused.id).await.unwrap();
+
+        env.manager.remove_completed().await.unwrap();
+
+        let mut left: Vec<String> = env
+            .manager
+            .list()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|d| d.id)
+            .collect();
+        left.sort();
+        let mut expected = vec![failed.id, paused.id];
+        expected.sort();
+        assert_eq!(left, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_completed_downloads_tells_subscribers_of_those_only() {
+        let mut env = env().await;
+        let done = env.start("ok").await;
+        env.wait_for(&done.id, DownloadState::Completed).await;
+        let failed = env.start("private").await;
+        env.wait_for(&failed.id, DownloadState::Failed).await;
+
+        env.manager.remove_completed().await.unwrap();
+
+        assert_eq!(env.removed_events(), [done.id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_completed_downloads_keeps_their_files() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        env.manager.remove_completed().await.unwrap();
+
+        assert!(Path::new(&done.file_path.unwrap()).exists());
+    }
+
+    /// XDM's "save as" on a paused page: yt-dlp resumes its partial files
+    /// (the same template every run), and the finished file gets the new
+    /// name in the new folder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_saved_elsewhere_resumes_under_its_new_name() {
+        let mut env = env().await;
+        let d = env.start("resumable").await;
+        env.wait_for_pids(&d.id).await;
+        env.manager.pause(&d.id).await.unwrap();
+        let to = env.out.with_file_name("elsewhere");
+        env.manager
+            .set_output(
+                &d.id,
+                Some(to.to_string_lossy().into_owned()),
+                Some("clip".into()),
+            )
+            .await
+            .unwrap();
+
+        env.manager.resume(&d.id).await.unwrap();
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        let formats =
+            std::fs::read_to_string(env.data.join("tmp").join(format!("{}.formats", d.id))).unwrap();
+        assert_eq!(
+            (formats.lines().nth(1), done.file_path),
+            (
+                Some("137+140"),
+                Some(to.join("clip.mp4").to_string_lossy().into_owned())
+            )
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_page_saved_elsewhere_carries_on() {
+        let mut env = env().await;
+        let d = env.start("resumable").await;
+        env.wait_for_pids(&d.id).await;
+        let to = env.out.with_file_name("elsewhere");
+
+        env.manager
+            .set_output(&d.id, Some(to.to_string_lossy().into_owned()), None)
+            .await
+            .unwrap();
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(done.output_dir, to.to_string_lossy());
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn resume_during_second_stream_reaches_full_size() {
         let mut env = env().await;
@@ -546,6 +699,16 @@ mod control {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn remove_tells_subscribers() {
+        let mut env = env().await;
+        let d = env.start("hang").await;
+
+        env.manager.remove(&d.id, false).await.unwrap();
+
+        assert_eq!(env.removed_events(), [d.id]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn remove_with_delete_file_deletes_the_finished_file() {
         let mut env = env().await;
         let d = env.start("ok").await;
@@ -608,6 +771,807 @@ mod control {
     }
 }
 
+/// The download queue ("Download later").
+mod queue {
+    use gravix_core::DEFAULT_QUEUE;
+
+    use super::*;
+
+    impl Env {
+        /// A download added to the queue instead of started.
+        async fn later(&self, scenario: &str) -> Download {
+            let options = DownloadOptions {
+                later: Some(true),
+                ..DownloadOptions::default()
+            };
+            self.manager
+                .start_download(&self.url(scenario), options)
+                .await
+                .unwrap()
+        }
+
+        fn state_of(&self, d: &Download) -> DownloadState {
+            tokio::task::block_in_place(|| {
+                tokio::runtime::Handle::current().block_on(self.manager.get(&d.id))
+            })
+            .unwrap()
+            .state
+        }
+
+        /// The queue-changed events seen so far.
+        fn queue_events(&mut self) -> Vec<bool> {
+            self.seen_events()
+                .into_iter()
+                .filter_map(|event| match event {
+                    CoreEvent::QueueChanged { running } => Some(running),
+                    _ => None,
+                })
+                .collect()
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn later_download_is_held_in_the_queue() {
+        let env = env().await;
+
+        let d = env.later("ok").await;
+
+        assert_eq!(
+            (d.state, d.queue.as_deref()),
+            (DownloadState::Paused, Some(DEFAULT_QUEUE))
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn download_started_now_is_in_no_queue() {
+        let env = env().await;
+
+        let d = env.start("ok").await;
+
+        assert_eq!((d.state, d.queue), (DownloadState::Queued, None));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_download_waits_while_others_run() {
+        let mut env = env().await;
+        let held = env.later("ok").await;
+        let now = env.start("ok").await;
+
+        env.wait_for(&now.id, DownloadState::Completed).await;
+
+        assert_eq!(env.state_of(&held), DownloadState::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn started_queue_runs_its_members_oldest_first() {
+        let mut env = env().await;
+        let first = env.later("hang").await;
+        let second = env.later("ok").await;
+
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&first.id, DownloadState::Downloading).await;
+
+        assert_eq!(env.state_of(&second), DownloadState::Paused);
+    }
+
+    /// One member at a time, whatever `maxConcurrent` allows (3 here): the
+    /// next starts once the current one is paused, and the paused one isn't
+    /// started again in this run.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_moves_on_when_its_member_is_paused() {
+        let mut env = env().await;
+        let first = env.later("hang").await;
+        let second = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&first.id, DownloadState::Downloading).await;
+
+        env.manager.pause(&first.id).await.unwrap();
+        env.wait_for(&second.id, DownloadState::Completed).await;
+
+        assert_eq!(env.state_of(&first), DownloadState::Paused);
+    }
+
+    /// A failed member is skipped for the rest of the run: a member added
+    /// later runs before it, though it is older.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_member_is_not_started_again_in_the_run() {
+        let mut env = env().await;
+        let failing = env.later("private").await;
+        let next = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&failing.id, DownloadState::Failed).await;
+        env.wait_for(&next.id, DownloadState::Completed).await;
+
+        let added = env.later("ok").await;
+        env.wait_for(&added.id, DownloadState::Completed).await;
+
+        assert_eq!(env.state_of(&failing), DownloadState::Failed);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_retries_a_member_that_failed_before_it_started() {
+        let mut env = env().await;
+        let member = env.later("private").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Failed).await;
+        env.manager.stop_queue().await.unwrap();
+
+        env.manager.start_queue().await.unwrap();
+
+        env.wait_for(&member.id, DownloadState::Starting).await;
+    }
+
+    /// A member the user resumed and then paused (or that failed) while the
+    /// queue ran counts as started in this run: a newer member runs instead.
+    #[rstest::rstest]
+    #[case::paused("hang")]
+    #[case::failed("private")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn member_started_by_hand_is_not_started_again_in_the_run(#[case] scenario: &str) {
+        let mut env = env().await;
+        let current = env.later("hang").await;
+        let by_hand = env.later(scenario).await;
+        let newer = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&current.id, DownloadState::Downloading).await;
+        env.manager.resume(&by_hand.id).await.unwrap();
+        let settled = if scenario == "hang" {
+            env.wait_for(&by_hand.id, DownloadState::Downloading).await;
+            env.manager.pause(&by_hand.id).await.unwrap()
+        } else {
+            env.wait_for(&by_hand.id, DownloadState::Failed).await
+        };
+
+        env.manager.pause(&current.id).await.unwrap();
+        env.wait_for(&newer.id, DownloadState::Completed).await;
+
+        // A run in between would have changed its state or its time.
+        let now = env.manager.get(&by_hand.id).await.unwrap();
+        assert_eq!((now.state, now.updated_at), (settled.state, settled.updated_at));
+    }
+
+    /// With the only slot taken, the member waits as `queued`; stopping it
+    /// ends no job, and the queue still moves on to the next member.
+    #[rstest::rstest]
+    #[case::paused("pause")]
+    #[case::canceled("cancel")]
+    #[case::removed("remove")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_moves_on_from_a_waiting_member(#[case] action: &str) {
+        let mut env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        let busy = env.start("hang").await;
+        env.wait_for(&busy.id, DownloadState::Downloading).await;
+        let first = env.later("ok").await;
+        let second = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&first.id, DownloadState::Queued).await;
+
+        match action {
+            "pause" => env.manager.pause(&first.id).await.map(|_| ()),
+            "cancel" => env.manager.cancel(&first.id).await.map(|_| ()),
+            _ => env.manager.remove(&first.id, false).await,
+        }
+        .unwrap();
+
+        env.wait_for(&second.id, DownloadState::Queued).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopped_queue_pauses_its_running_member() {
+        let mut env = env().await;
+        let member = env.later("hang").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!(env.state_of(&member), DownloadState::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopped_queue_leaves_other_downloads_running() {
+        let mut env = env().await;
+        // One after another: waiting skips other downloads' events.
+        let other = env.start("hang").await;
+        env.wait_for(&other.id, DownloadState::Downloading).await;
+        let member = env.later("hang").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!(env.state_of(&other), DownloadState::Downloading);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopped_queue_pauses_a_waiting_member() {
+        let mut env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        let busy = env.start("hang").await;
+        env.wait_for(&busy.id, DownloadState::Downloading).await;
+        let member = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Queued).await;
+
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!(env.state_of(&member), DownloadState::Paused);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopped_queue_starts_nothing_more() {
+        let mut env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        let busy = env.start("hang").await;
+        env.wait_for(&busy.id, DownloadState::Downloading).await;
+        let member = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.manager.stop_queue().await.unwrap();
+
+        env.manager.pause(&busy.id).await.unwrap();
+        let after = env.start("ok").await;
+        env.wait_for(&after.id, DownloadState::Completed).await;
+
+        assert_eq!(env.state_of(&member), DownloadState::Paused);
+    }
+
+    /// Starting it again starts a new run: its paused member runs again.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_queue_resumes_its_paused_member() {
+        let mut env = env().await;
+        let member = env.later("hang").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+        env.manager.stop_queue().await.unwrap();
+
+        env.manager.start_queue().await.unwrap();
+
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_running_follows_start_and_stop() {
+        let env = env().await;
+        env.manager.start_queue().await.unwrap();
+        let started = env.manager.queue_running();
+
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!((started, env.manager.queue_running()), (true, false));
+    }
+
+    /// One event per change: starting a started queue or stopping a stopped
+    /// one sends none.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_changes_are_announced_once() {
+        let mut env = env().await;
+
+        env.manager.stop_queue().await.unwrap();
+        env.manager.start_queue().await.unwrap();
+        env.manager.start_queue().await.unwrap();
+        env.manager.stop_queue().await.unwrap();
+        env.manager.stop_queue().await.unwrap();
+
+        assert_eq!(env.queue_events(), [true, false]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_download_runs_when_resumed() {
+        let mut env = env().await;
+        let held = env.later("ok").await;
+
+        env.manager.resume(&held.id).await.unwrap();
+
+        env.wait_for(&held.id, DownloadState::Completed).await;
+    }
+
+    /// A held download stays in the queue, and the queue is stopped, after
+    /// a restart (as in XDM, whose running flag isn't saved).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn held_download_is_still_held_after_a_restart() {
+        let env = env().await;
+        let held = env.later("ok").await;
+        env.manager.start_queue().await.unwrap();
+        env.manager.stop_queue().await.unwrap();
+
+        let env = env.reopen().await;
+        let after = env.manager.get(&held.id).await.unwrap();
+
+        assert_eq!(
+            (after.state, after.queue.as_deref(), env.manager.queue_running()),
+            (DownloadState::Paused, Some(DEFAULT_QUEUE), false)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_queue_is_stopped_after_a_restart() {
+        let mut env = env().await;
+        let member = env.later("hang").await;
+        env.manager.start_queue().await.unwrap();
+        env.wait_for(&member.id, DownloadState::Downloading).await;
+
+        let env = env.reopen().await;
+
+        assert_eq!(
+            (env.state_of(&member), env.manager.queue_running()),
+            (DownloadState::Paused, false)
+        );
+    }
+
+    /// A member paused or removed while stopping the queue waits for a
+    /// running one is skipped: it no longer needs stopping.
+    #[rstest::rstest]
+    #[case::paused("pause")]
+    #[case::removed("remove")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn stopping_the_queue_skips_a_member_stopped_meanwhile(#[case] action: &str) {
+        let mut env = env_with(|s| Settings {
+            max_concurrent: 1,
+            ..s
+        })
+        .await;
+        // The list is newest first: the running member is stopped first.
+        let older = env.later("hang").await;
+        let newer = env.later("hang").await;
+        env.manager.resume(&newer.id).await.unwrap();
+        env.wait_for(&newer.id, DownloadState::Downloading).await;
+        // Waits as `queued`: the only slot is taken.
+        env.manager.resume(&older.id).await.unwrap();
+
+        // `stop_queue` goes first: it reads the list, then waits for the
+        // running member's job to end while the other call runs.
+        let (stopped, acted) = tokio::join!(biased; env.manager.stop_queue(), async {
+            match action {
+                "pause" => env.manager.pause(&older.id).await.map(|_| ()),
+                _ => env.manager.remove(&older.id, false).await,
+            }
+        });
+        acted.unwrap();
+
+        assert_eq!(
+            (stopped.map_err(|e| e.code), env.state_of(&newer)),
+            (Ok(()), DownloadState::Paused)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn queue_is_refused_after_shutdown() {
+        let env = env().await;
+        env.manager.shutdown().await;
+
+        assert_eq!(
+            (
+                code(env.manager.start_queue().await),
+                code(env.manager.stop_queue().await)
+            ),
+            (ErrorCode::InvalidState, ErrorCode::InvalidState)
+        );
+    }
+}
+
+/// A page's account for yt-dlp (`save_page_credentials`): given on stdin to
+/// the runs for its origin's pages only.
+mod page_logins {
+    use super::*;
+
+    pub(super) const USER: &str = "me";
+    /// Every character yt-dlp's config parser treats specially, and more.
+    pub(super) const PASSWORD: &str = "p'\"\\$`# -x é";
+
+    /// One run of the fake: its URL, and the account it got.
+    #[derive(Debug, PartialEq)]
+    pub(super) struct Run {
+        pub(super) url: String,
+        pub(super) login: Option<(String, String)>,
+    }
+
+    impl Env {
+        fn origin(&self) -> String {
+            self.server.base.clone()
+        }
+
+        pub(super) async fn save_page_login(&self, origin: &str, remember: bool) {
+            self.manager
+                .save_page_credentials(origin, USER, PASSWORD, remember)
+                .await
+                .unwrap();
+        }
+
+        /// Every yt-dlp run so far, in order.
+        pub(super) fn runs(&self) -> Vec<Run> {
+            let log = std::fs::read_to_string(self.data.join("bin/page-logins")).unwrap_or_default();
+            log.lines()
+                .map(|line| {
+                    let mut f = line.split('\t');
+                    let url = f.next().unwrap().to_string();
+                    let (user, password) = (f.next().unwrap(), f.next().unwrap());
+                    let login = (user != "<none>").then(|| (user.to_string(), password.to_string()));
+                    Run { url, login }
+                })
+                .collect()
+        }
+
+        async fn fetch(&self, scenario: &str) -> Result<gravix_core::MediaInfo, CoreError> {
+            self.manager.fetch_metadata(&self.url(scenario), false).await
+        }
+    }
+
+    fn login() -> Option<(String, String)> {
+        Some((USER.to_string(), PASSWORD.to_string()))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_reaches_yt_dlp_when_fetching() {
+        let env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(
+            env.runs(),
+            [Run {
+                url: env.url("ok"),
+                login: login()
+            }]
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_reaches_yt_dlp_when_downloading() {
+        let mut env = env().await;
+        env.save_page_login(&env.origin(), false).await;
+
+        let d = env.start("ok").await;
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(env.runs().last().unwrap().login, login());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_is_not_on_the_command_line() {
+        let mut env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        env.fetch("ok").await.unwrap();
+        let d = env.start("ok").await;
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        let argv = std::fs::read_to_string(env.data.join("bin/argv")).unwrap();
+
+        assert_eq!(
+            (
+                argv.contains(PASSWORD),
+                argv.contains("--password"),
+                argv.contains("--username")
+            ),
+            (false, false, false)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::another_site("https://other.test")]
+    #[case::another_port("http://127.0.0.1:1")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_of_another_origin_is_not_sent(#[case] origin: &str) {
+        let env = env().await;
+        env.save_page_login(origin, true).await;
+
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(env.runs()[0].login, None);
+    }
+
+    /// A single-entry playlist is fetched again at its entry's URL, on
+    /// another site (`https://fake.test`): that run gets that site's account,
+    /// never the page's.
+    #[rstest::rstest]
+    #[case::page_login_stays(false, None)]
+    #[case::entry_gets_its_own(true, login())]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn playlist_entry_gets_its_own_site_login(
+        #[case] save_for_entry: bool,
+        #[case] expected: Option<(String, String)>,
+    ) {
+        let env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        if save_for_entry {
+            env.save_page_login("https://fake.test", true).await;
+        }
+
+        env.fetch("playlist-proxy").await.unwrap();
+
+        let runs = env.runs();
+        assert_eq!(
+            (
+                runs.len(),
+                runs[0].login.clone(),
+                runs[1].url.as_str(),
+                runs[1].login.clone()
+            ),
+            (2, login(), "https://fake.test/proxy", expected)
+        );
+    }
+
+    /// Basic logins (`save_credentials`) are kept apart: yt-dlp never gets one.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn site_login_is_not_given_to_yt_dlp() {
+        let env = env().await;
+        env.manager
+            .save_credentials(&env.origin(), USER, PASSWORD, true)
+            .await
+            .unwrap();
+
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(env.runs()[0].login, None);
+    }
+
+    #[rstest::rstest]
+    #[case::remembered(true, login())]
+    #[case::session_only(false, None)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_after_a_restart(#[case] remember: bool, #[case] expected: Option<(String, String)>) {
+        let env = env().await;
+        env.save_page_login(&env.origin(), remember).await;
+
+        let env = env.reopen().await;
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(env.runs()[0].login, expected);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removed_page_login_is_not_sent() {
+        let env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        env.manager.remove_page_credentials(&env.origin()).await.unwrap();
+
+        env.fetch("ok").await.unwrap();
+
+        assert_eq!(env.runs()[0].login, None);
+    }
+
+    /// The site refused the account: `login_required`, when fetching and
+    /// when downloading.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn refused_page_login_is_login_required() {
+        let mut env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        let fetched = env.fetch("login-refused").await;
+
+        let d = env.start("login-refused").await;
+        let failed = env.wait_for(&d.id, DownloadState::Failed).await;
+
+        assert_eq!(
+            (code(fetched), failed.error.unwrap().code),
+            (ErrorCode::LoginRequired, ErrorCode::LoginRequired)
+        );
+    }
+
+    #[rstest::rstest]
+    #[case::not_a_link("nowhere", ErrorCode::InvalidUrl)]
+    #[case::colon_in_user_name("https://e.test", ErrorCode::InvalidSettings)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn bad_page_login_is_refused(#[case] origin: &str, #[case] expected: ErrorCode) {
+        let env = env().await;
+        let user = if expected == ErrorCode::InvalidSettings {
+            "a:b"
+        } else {
+            USER
+        };
+
+        assert_eq!(
+            code(
+                env.manager
+                    .save_page_credentials(origin, user, PASSWORD, false)
+                    .await
+            ),
+            expected
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_is_refused_after_shutdown() {
+        let env = env().await;
+        env.manager.shutdown().await;
+
+        assert_eq!(
+            (
+                code(
+                    env.manager
+                        .save_page_credentials(&env.origin(), USER, PASSWORD, false)
+                        .await
+                ),
+                code(env.manager.remove_page_credentials(&env.origin()).await)
+            ),
+            (ErrorCode::InvalidState, ErrorCode::InvalidState)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn page_login_is_kept_nowhere() {
+        let mut env = env().await;
+        env.save_page_login(&env.origin(), true).await;
+        let mut seen = Vec::new();
+        let d = env.start("ok").await;
+        loop {
+            let event = tokio::time::timeout(WAIT, env.events.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            seen.push(serde_json::to_string(&event).unwrap());
+            if let CoreEvent::DownloadUpdated { download } = event
+                && download.id == d.id
+                && download.state == DownloadState::Completed
+            {
+                break;
+            }
+        }
+        env.manager.shutdown().await;
+
+        let mut kept = seen.join("\n").into_bytes();
+        for entry in std::fs::read_dir(&env.data).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                kept.extend(std::fs::read(path).unwrap());
+            }
+        }
+        assert!(!kept.windows(PASSWORD.len()).any(|w| w == PASSWORD.as_bytes()));
+    }
+}
+
+/// Keeping the Mac from idle sleep while downloads run (`preventSleep`).
+mod sleep {
+    use super::*;
+
+    impl Env {
+        /// Wait until the assertion is held (`true`) or released.
+        async fn awake_becomes(&self, held: bool) -> bool {
+            tokio::time::timeout(WAIT, async {
+                while self.manager.keeps_awake() != held {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .is_ok()
+        }
+
+        /// A running download: a page through yt-dlp, or a slow file.
+        async fn running(&mut self, kind: &str) -> Download {
+            let d = if kind == "page" {
+                self.start("hang").await
+            } else {
+                let mut r = Resource::new(64 * 1024 * 1024);
+                r.delay = Duration::from_millis(20);
+                let url = self.server.file("/big.bin", r);
+                self.manager
+                    .start_download(&url, DownloadOptions::default())
+                    .await
+                    .unwrap()
+            };
+            self.wait_for(&d.id, DownloadState::Downloading).await;
+            d
+        }
+
+        async fn set_prevent_sleep(&self, on: bool) {
+            let s = self.manager.settings().await;
+            self.manager
+                .update_settings(Settings {
+                    prevent_sleep: on,
+                    ..s
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn idle_manager_lets_the_mac_sleep() {
+        let env = env().await;
+
+        assert!(!env.manager.keeps_awake());
+    }
+
+    #[rstest::rstest]
+    #[case::page("page")]
+    #[case::file("file")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_download_keeps_the_mac_awake(#[case] kind: &str) {
+        let mut env = env().await;
+
+        env.running(kind).await;
+
+        assert!(env.manager.keeps_awake());
+    }
+
+    #[rstest::rstest]
+    #[case::page("page")]
+    #[case::file("file")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn paused_download_lets_the_mac_sleep(#[case] kind: &str) {
+        let mut env = env().await;
+        let d = env.running(kind).await;
+
+        env.manager.pause(&d.id).await.unwrap();
+
+        assert!(env.awake_becomes(false).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn finished_download_lets_the_mac_sleep() {
+        let mut env = env().await;
+        let d = env.start("ok").await;
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert!(env.awake_becomes(false).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn mac_stays_awake_while_one_download_still_runs() {
+        let mut env = env().await;
+        let done = env.start("ok").await;
+        env.wait_for(&done.id, DownloadState::Completed).await;
+        env.running("page").await;
+        let other = env.start("ok").await;
+
+        env.wait_for(&other.id, DownloadState::Completed).await;
+        // The scheduler reacts to the end after the event: give it time.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        assert!(env.manager.keeps_awake());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn running_download_may_let_the_mac_sleep_when_set() {
+        let mut env = env().await;
+        env.set_prevent_sleep(false).await;
+
+        env.running("page").await;
+
+        assert!(!env.manager.keeps_awake());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_it_off_mid_download_lets_the_mac_sleep() {
+        let mut env = env().await;
+        env.running("page").await;
+
+        env.set_prevent_sleep(false).await;
+
+        assert!(env.awake_becomes(false).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn turning_it_on_mid_download_keeps_the_mac_awake() {
+        let mut env = env().await;
+        env.set_prevent_sleep(false).await;
+        env.running("page").await;
+
+        env.set_prevent_sleep(true).await;
+
+        assert!(env.awake_becomes(true).await);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn shutdown_lets_the_mac_sleep() {
+        let mut env = env().await;
+        env.running("page").await;
+
+        env.manager.shutdown().await;
+
+        assert!(!env.manager.keeps_awake());
+    }
+}
+
 mod data_folder {
     use super::*;
 
@@ -630,6 +1594,21 @@ mod data_folder {
             .collect();
 
         assert_eq!(ids, [d.id]);
+    }
+
+    #[rstest::rstest]
+    #[case::never(0, true)]
+    #[case::an_hour(3600, true)]
+    #[case::over_an_hour(3601, false)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn network_timeout_is_an_hour_at_most(#[case] seconds: u32, #[case] accepted: bool) {
+        let env = env().await;
+        let s = Settings {
+            network_timeout: seconds,
+            ..env.manager.settings().await
+        };
+
+        assert_eq!(env.manager.update_settings(s).await.is_ok(), accepted);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -746,7 +1725,7 @@ mod files {
     impl Env {
         /// Shut the manager down and open the same data folder again. The
         /// background tasks may hold the folder for up to one more tick.
-        async fn reopen(self) -> Env {
+        pub(super) async fn reopen(self) -> Env {
             let Env {
                 _dir,
                 data,
@@ -1324,6 +2303,369 @@ mod files {
         );
     }
 
+    /// XDM's restart: the paused file is downloaded again from its first
+    /// byte, not resumed from the 4 MiB it had.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_paused_file_starts_from_zero() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, 4 * MIB as u64).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.retry(&d.id).await.unwrap();
+        let first = env.wait_for_progress(&d.id, |_| true).await;
+
+        assert!(
+            first.downloaded_bytes < 4 * MIB as u64,
+            "{}",
+            first.downloaded_bytes
+        );
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_paused_file_completes_the_same_bytes() {
+        let mut env = env().await;
+        let url = env.server.file("/big.bin", paced(8 * MIB));
+        let d = env.start_url(&url).await;
+        env.wait_for_bytes(&d.id, MIB as u64).await;
+        env.manager.pause(&d.id).await.unwrap();
+
+        env.manager.retry(&d.id).await.unwrap();
+        env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert!(std::fs::read(env.out.join("big.bin")).unwrap() == body(8 * MIB));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn restarted_completed_file_is_downloaded_again_beside_it() {
+        let mut env = env().await;
+        let url = env.server.file("/small.bin", Resource::new(1000));
+        let d = env.start_url(&url).await;
+        let first = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        env.manager.retry(&d.id).await.unwrap();
+        let second = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(
+            (
+                std::fs::read(first.file_path.unwrap()).unwrap() == body(1000),
+                std::fs::read(second.file_path.unwrap()).unwrap() == body(1000),
+            ),
+            (true, true)
+        );
+    }
+
+    /// XDM's "save as": a download that isn't completed can be given another
+    /// folder and name; its part file moves with it.
+    mod save_as {
+        use super::*;
+
+        fn elsewhere(env: &Env) -> PathBuf {
+            env.out.with_file_name("elsewhere")
+        }
+
+        fn dir_of(path: &Path) -> String {
+            path.to_string_lossy().into_owned()
+        }
+
+        /// A paused 8 MiB file, at least 4 MiB in: more than a restart
+        /// fetches before its first progress report.
+        async fn paused(env: &mut Env) -> Download {
+            let url = env.server.file("/big.bin", paced(8 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, 4 * MIB as u64).await;
+            env.manager.pause(&d.id).await.unwrap()
+        }
+
+        async fn move_it(env: &Env, d: &Download, dir: Option<&Path>, name: Option<&str>) -> Download {
+            env.manager
+                .set_output(&d.id, dir.map(dir_of), name.map(String::from))
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn part_file_moves_with_the_download() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let to = elsewhere(&env);
+
+            move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            assert_eq!(
+                (part_files(&env.out).len(), part_files(&to)),
+                (0, vec![to.join("renamed.bin.part")])
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn moved_download_resumes_where_it_stopped() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let to = elsewhere(&env);
+            move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            env.manager.resume(&d.id).await.unwrap();
+            let first = env.wait_for_progress(&d.id, |_| true).await;
+
+            assert!(
+                first.downloaded_bytes >= d.downloaded_bytes,
+                "{} < {}",
+                first.downloaded_bytes,
+                d.downloaded_bytes
+            );
+            env.manager.cancel(&d.id).await.unwrap();
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn moved_download_completes_in_its_new_place() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let to = elsewhere(&env);
+            let moved = move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                (moved.title.as_deref(), done.file_path),
+                (Some("renamed.bin"), Some(dir_of(&to.join("renamed.bin"))))
+            );
+            assert!(std::fs::read(to.join("renamed.bin")).unwrap() == body(8 * MIB));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn running_download_carries_on_in_its_new_place() {
+            let mut env = env().await;
+            let url = env.server.file("/big.bin", paced(8 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, MIB as u64).await;
+            let to = elsewhere(&env);
+
+            let moved = move_it(&env, &d, Some(&to), None).await;
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                (moved.state, done.file_path),
+                (DownloadState::Queued, Some(dir_of(&to.join("big.bin"))))
+            );
+            assert!(std::fs::read(to.join("big.bin")).unwrap() == body(8 * MIB));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn download_not_started_yet_starts_in_its_new_place() {
+            let mut env = env().await;
+            let url = env.server.file("/small.bin", Resource::new(1000));
+            let options = DownloadOptions {
+                later: Some(true),
+                ..DownloadOptions::default()
+            };
+            let d = env.manager.start_download(&url, options).await.unwrap();
+            let to = elsewhere(&env);
+            move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(done.file_path, Some(dir_of(&to.join("renamed.bin"))));
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn new_name_alone_keeps_the_folder() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+
+            move_it(&env, &d, None, Some("renamed")).await;
+
+            assert_eq!(part_files(&env.out), vec![env.out.join("renamed.bin.part")]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn taken_name_gets_a_number() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let to = elsewhere(&env);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::write(to.join("renamed.bin"), "mine").unwrap();
+
+            move_it(&env, &d, Some(&to), Some("renamed")).await;
+
+            assert_eq!(part_files(&to), vec![to.join("renamed (1).bin.part")]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn same_place_and_name_change_nothing() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+
+            move_it(&env, &d, Some(&env.out.clone()), None).await;
+
+            assert_eq!(part_files(&env.out), vec![env.out.join("big.bin.part")]);
+        }
+
+        /// The part file was deleted meanwhile: the next run starts over, in
+        /// the new place.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn lost_part_file_starts_over_in_the_new_place() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            std::fs::remove_file(env.out.join("big.bin.part")).unwrap();
+            let to = elsewhere(&env);
+            move_it(&env, &d, Some(&to), None).await;
+
+            env.manager.resume(&d.id).await.unwrap();
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(done.file_path, Some(dir_of(&to.join("big.bin"))));
+        }
+
+        /// The new folder can't be written: nothing moves, and the running
+        /// download carries on where it was.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn failed_move_of_a_running_download_changes_nothing() {
+            let mut env = env().await;
+            let url = env.server.file("/big.bin", paced(8 * MIB));
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, MIB as u64).await;
+            let to = elsewhere(&env);
+            std::fs::create_dir_all(&to).unwrap();
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+            let refused = env.manager.set_output(&d.id, Some(dir_of(&to)), None).await;
+            let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+            std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(
+                (code(refused), done.file_path),
+                (ErrorCode::Io, Some(dir_of(&env.out.join("big.bin"))))
+            );
+        }
+
+        /// A folder that can't be written, or can't be made (the path goes
+        /// through a file): the paused download stays as it was.
+        #[rstest::rstest]
+        #[case::read_only("read-only")]
+        #[case::through_a_file("through-a-file")]
+        #[tokio::test(flavor = "multi_thread")]
+        async fn failed_move_of_a_paused_download_changes_nothing(#[case] blocked: &str) {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            let base = elsewhere(&env);
+            let to = if blocked == "read-only" {
+                std::fs::create_dir_all(&base).unwrap();
+                std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o500)).unwrap();
+                base.clone()
+            } else {
+                std::fs::write(&base, "a file").unwrap();
+                base.join("sub")
+            };
+
+            let refused = env
+                .manager
+                .set_output(&d.id, Some(dir_of(&to)), Some("renamed".into()))
+                .await;
+
+            if blocked == "read-only" {
+                std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            let after = env.manager.get(&d.id).await.unwrap();
+            assert_eq!(
+                (code(refused), after.state, after.filename, part_files(&env.out)),
+                (
+                    ErrorCode::Io,
+                    DownloadState::Paused,
+                    None,
+                    vec![env.out.join("big.bin.part")]
+                )
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_without_extension_takes_the_bare_name() {
+            let mut env = env().await;
+            let mut r = paced(8 * MIB);
+            r.content_type = "application/x-unknown".into();
+            let url = env.server.file("/README", r);
+            let d = env.start_url(&url).await;
+            env.wait_for_bytes(&d.id, MIB as u64).await;
+            env.manager.pause(&d.id).await.unwrap();
+
+            move_it(&env, &d, None, Some("notes")).await;
+
+            assert_eq!(part_files(&env.out), vec![env.out.join("notes.part")]);
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn save_as_is_refused_after_shutdown() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+            env.manager.shutdown().await;
+
+            assert_eq!(
+                code(env.manager.set_output(&d.id, None, Some("x".into())).await),
+                ErrorCode::InvalidState
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn completed_download_is_refused() {
+            let mut env = env().await;
+            let url = env.server.file("/small.bin", Resource::new(1000));
+            let d = env.start_url(&url).await;
+            env.wait_for(&d.id, DownloadState::Completed).await;
+
+            assert_eq!(
+                code(env.manager.set_output(&d.id, None, Some("x".into())).await),
+                ErrorCode::InvalidState
+            );
+        }
+
+        #[tokio::test(flavor = "multi_thread")]
+        async fn relative_folder_is_refused() {
+            let mut env = env().await;
+            let d = paused(&mut env).await;
+
+            assert_eq!(
+                code(env.manager.set_output(&d.id, Some("rel/dir".into()), None).await),
+                ErrorCode::InvalidSettings
+            );
+        }
+    }
+
+    /// A lowered `networkTimeout` applies to the next download: its connection,
+    /// silent for 3 s before each 16 KiB, is dropped after 1 s and opened
+    /// again. The file is below one segment: one probe, then one connection
+    /// at a time, so a third request is a reconnection (the default minute
+    /// would allow none within the wait).
+    #[tokio::test(flavor = "multi_thread")]
+    async fn network_timeout_drops_a_silent_connection() {
+        let env = env().await;
+        let s = env.manager.settings().await;
+        env.manager
+            .update_settings(Settings {
+                network_timeout: 1,
+                ..s
+            })
+            .await
+            .unwrap();
+        let mut r = Resource::new(64 * 1024);
+        r.delay = Duration::from_secs(3);
+        let url = env.server.file("/stall.bin", r);
+        let d = env.start_url(&url).await;
+
+        let reconnected = tokio::time::timeout(WAIT, async {
+            while env.server.requests("/stall.bin").len() < 3 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await;
+
+        assert!(reconnected.is_ok(), "{:?}", env.server.requests("/stall.bin"));
+        env.manager.cancel(&d.id).await.unwrap();
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn cancel_deletes_the_part_file() {
         let mut env = env().await;
@@ -1665,6 +3007,364 @@ mod files {
                 code(env.manager.update_settings(s).await),
                 ErrorCode::InvalidSettings
             );
+        }
+
+        mod logins {
+            use std::time::Instant;
+
+            use super::super::super::tls::TlsFront;
+            use super::*;
+
+            const USER: &str = "me";
+            /// Every kind of byte a login can trip on: `%`, a space, quotes,
+            /// URL delimiters and a non-ASCII letter.
+            const PASSWORD: &str = "p%40 w'\"#/:@é";
+            /// `PASSWORD` percent-encoded, as yt-dlp's proxy URL carries it.
+            const ENCODED: &str = "p%2540%20w%27%22%23%2F%3A%40%C3%A9";
+
+            fn login() -> Option<String> {
+                Some(format!("{USER}:{PASSWORD}"))
+            }
+
+            impl Env {
+                async fn save_proxy_login(&self, remember: bool) {
+                    self.manager
+                        .save_proxy_credentials(USER, PASSWORD, remember)
+                        .await
+                        .unwrap();
+                }
+
+                /// The proxy login each request for `path` came with.
+                fn proxy_logins_of(server: &TestServer, path: &str) -> Vec<Option<String>> {
+                    server.requests(path).into_iter().map(|l| l.proxy_login).collect()
+                }
+
+                /// Download `url` through the test server (served as `/app.bin`).
+                async fn fetch_app(&mut self, url: &str) -> Result<Vec<u8>, CoreError> {
+                    self.server.file("/app.bin", Resource::new(4 * MIB));
+                    self.result_of(url, DownloadOptions::default()).await
+                }
+            }
+
+            #[rstest::rstest]
+            #[case::http("http://{addr}", "http://files.invalid/app.bin")]
+            #[case::socks5h("socks5h://{addr}", "http://files.invalid/app.bin")]
+            #[case::socks5("socks5://{addr}", "http://127.0.0.1:9/app.bin")]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_reaches_the_proxy(#[case] proxy: &str, #[case] url: &str) {
+                let mut env = env().await;
+                env.server.require_proxy_login(USER, PASSWORD);
+                env.set_proxy(manual(&proxy.replace("{addr}", env.server_addr())))
+                    .await;
+                env.save_proxy_login(false).await;
+
+                let got = env.fetch_app(url).await;
+
+                let sent = Env::proxy_logins_of(&env.server, "/app.bin");
+                assert_eq!(
+                    (
+                        got.unwrap() == body(4 * MIB),
+                        sent.len() > 1,
+                        sent.iter().all(|l| *l == login())
+                    ),
+                    (true, true, true)
+                );
+            }
+
+            /// An https link goes through CONNECT, with the login; the client
+            /// of a download that skips certificate checks has it too.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_opens_a_tunnel_for_https() {
+                let mut env = env().await;
+                let front = TlsFront::start(&env.server.base).await;
+                env.server.require_proxy_login(USER, PASSWORD);
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(false).await;
+                env.server.file("/app.bin", Resource::new(MIB));
+                let options = DownloadOptions {
+                    ignore_certificate_errors: Some(true),
+                    ..Default::default()
+                };
+
+                let got = env.result_of(&format!("{}/app.bin", front.base), options).await;
+
+                let tunnels = Env::proxy_logins_of(&env.server, "CONNECT");
+                assert_eq!(
+                    (
+                        got.unwrap() == body(MIB),
+                        !tunnels.is_empty(),
+                        tunnels.iter().all(|l| *l == login())
+                    ),
+                    (true, true, true)
+                );
+            }
+
+            /// A proxy that wants a login, or refuses the saved one, fails the
+            /// download at once instead of being waited out as an outage: a
+            /// 407 answer, a 407 to CONNECT, or a SOCKS5 handshake.
+            #[rstest::rstest]
+            #[case::http_none("http://{addr}", "http://files.invalid/app.bin", None)]
+            #[case::http_wrong("http://{addr}", "http://files.invalid/app.bin", Some("wrong"))]
+            #[case::tunnel_none("http://{addr}", "https://127.0.0.1:9/app.bin", None)]
+            #[case::tunnel_wrong("http://{addr}", "https://127.0.0.1:9/app.bin", Some("wrong"))]
+            #[case::socks5_none("socks5://{addr}", "http://127.0.0.1:9/app.bin", None)]
+            #[case::socks5_wrong("socks5://{addr}", "http://127.0.0.1:9/app.bin", Some("wrong"))]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_asking_for_a_login_fails_at_once(
+                #[case] proxy: &str,
+                #[case] url: &str,
+                #[case] saved: Option<&str>,
+            ) {
+                let mut env = env().await;
+                env.server.require_proxy_login(USER, PASSWORD);
+                env.set_proxy(manual(&proxy.replace("{addr}", env.server_addr())))
+                    .await;
+                if let Some(password) = saved {
+                    env.manager
+                        .save_proxy_credentials(USER, password, false)
+                        .await
+                        .unwrap();
+                }
+                let started = Instant::now();
+
+                let e = env.fetch_app(url).await.unwrap_err();
+
+                // The test offline limit is 6 s.
+                assert_eq!(
+                    (e.code, started.elapsed() < Duration::from_secs(3)),
+                    (ErrorCode::ProxyLoginRequired, true)
+                );
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_stays_with_its_proxy() {
+                let mut env = env().await;
+                let other = TestServer::start().await;
+                other.file("/app.bin", Resource::new(MIB));
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(false).await;
+                env.set_proxy(manual(&other.base)).await;
+
+                let got = env
+                    .result_of("http://files.invalid/app.bin", DownloadOptions::default())
+                    .await;
+
+                let mut sent = Env::proxy_logins_of(&other, "/app.bin");
+                sent.dedup();
+                assert_eq!((got.is_ok(), sent), (true, vec![None]));
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_returns_with_its_proxy() {
+                let mut env = env().await;
+                let other = TestServer::start().await;
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(false).await;
+                env.set_proxy(manual(&other.base)).await;
+                env.set_proxy(manual(&env.server.base)).await;
+
+                env.fetch_app("http://files.invalid/app.bin").await.unwrap();
+
+                let mut sent = Env::proxy_logins_of(&env.server, "/app.bin");
+                sent.dedup();
+                assert_eq!(sent, [login()]);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn removed_proxy_login_is_not_sent() {
+                let mut env = env().await;
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(true).await;
+                env.manager.remove_proxy_credentials().await.unwrap();
+
+                env.fetch_app("http://files.invalid/app.bin").await.unwrap();
+
+                let mut sent = Env::proxy_logins_of(&env.server, "/app.bin");
+                sent.dedup();
+                assert_eq!(sent, [None]);
+            }
+
+            #[rstest::rstest]
+            #[case::remembered(true, login())]
+            #[case::session_only(false, None)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_after_a_restart(#[case] remember: bool, #[case] expected: Option<String>) {
+                let env = env().await;
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(remember).await;
+                let mut env = env.reopen().await;
+
+                env.fetch_app("http://files.invalid/app.bin").await.unwrap();
+
+                let mut sent = Env::proxy_logins_of(&env.server, "/app.bin");
+                sent.dedup();
+                assert_eq!(sent, [expected]);
+            }
+
+            #[rstest::rstest]
+            #[case::system(ProxySetting::System, false)]
+            #[case::none(ProxySetting::None, false)]
+            #[case::system_remove(ProxySetting::System, true)]
+            #[case::none_remove(ProxySetting::None, true)]
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_needs_a_manual_proxy(#[case] proxy: ProxySetting, #[case] remove: bool) {
+                let env = env().await;
+                env.set_proxy(proxy).await;
+
+                let got = if remove {
+                    env.manager.remove_proxy_credentials().await
+                } else {
+                    env.manager.save_proxy_credentials(USER, PASSWORD, false).await
+                };
+
+                assert_eq!(code(got), ErrorCode::InvalidSettings);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_user_name_with_a_colon_is_refused() {
+                let env = env().await;
+                env.set_proxy(manual(&env.server.base)).await;
+
+                let got = env
+                    .manager
+                    .save_proxy_credentials("me:you", PASSWORD, false)
+                    .await;
+
+                assert_eq!(code(got), ErrorCode::InvalidSettings);
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_after_shutdown_is_refused() {
+                let env = env().await;
+                env.set_proxy(manual(&env.server.base)).await;
+                env.manager.shutdown().await;
+
+                let saved = env.manager.save_proxy_credentials(USER, PASSWORD, false).await;
+                let removed = env.manager.remove_proxy_credentials().await;
+
+                assert_eq!(
+                    (code(saved), code(removed)),
+                    (ErrorCode::InvalidState, ErrorCode::InvalidState)
+                );
+            }
+
+            /// The fake yt-dlp names the proxy it got in the title: from a
+            /// config on stdin, as Gravix passes a proxy with a login, when
+            /// fetching a page, a playlist's entry again, and downloading.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_and_page_login_reach_yt_dlp_together() {
+                let env = env().await;
+                env.set_proxy(manual("http://127.0.0.1:1080")).await;
+                env.save_proxy_login(false).await;
+                env.save_page_login(&env.server.base, false).await;
+
+                let title = env
+                    .manager
+                    .fetch_metadata(&env.url("proxy"), false)
+                    .await
+                    .unwrap()
+                    .title;
+
+                assert_eq!(
+                    (title, env.runs()[0].login.clone()),
+                    (
+                        Some(format!("proxy http://{USER}:{ENCODED}@127.0.0.1:1080/")),
+                        Some((
+                            crate::page_logins::USER.to_string(),
+                            crate::page_logins::PASSWORD.to_string()
+                        ))
+                    )
+                );
+            }
+
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_reaches_yt_dlp() {
+                let mut env = env().await;
+                // No proxy listens at 1080: the probe fails and leaves the page to yt-dlp.
+                env.set_proxy(manual("http://127.0.0.1:1080")).await;
+                env.save_proxy_login(false).await;
+
+                let page = env
+                    .manager
+                    .fetch_metadata(&env.url("proxy"), false)
+                    .await
+                    .unwrap()
+                    .title;
+                let entry = env
+                    .manager
+                    .fetch_metadata(&env.url("playlist-proxy"), false)
+                    .await
+                    .unwrap()
+                    .title;
+                let d = env.start("proxy").await;
+                let done = env.wait_for(&d.id, DownloadState::Completed).await.title;
+
+                let title = Some(format!("proxy http://{USER}:{ENCODED}@127.0.0.1:1080/"));
+                assert_eq!((page, entry, done), (title.clone(), title.clone(), title));
+            }
+
+            /// yt-dlp's "Reading options from STDIN" line, printed first, never
+            /// stands in for its error.
+            #[tokio::test(flavor = "multi_thread")]
+            async fn failing_page_through_a_proxy_login_keeps_its_error() {
+                let env = env().await;
+                env.set_proxy(manual("http://127.0.0.1:1080")).await;
+                env.save_proxy_login(false).await;
+
+                let e = env
+                    .manager
+                    .fetch_metadata(&env.url("private"), false)
+                    .await
+                    .unwrap_err();
+
+                assert_eq!(
+                    (e.code, e.message.contains("STDIN")),
+                    (ErrorCode::Unavailable, false)
+                );
+            }
+
+            /// The proxy's login reaches neither the database nor events, for
+            /// a file download or a page (whose title doesn't echo the proxy).
+            #[tokio::test(flavor = "multi_thread")]
+            async fn proxy_login_is_kept_nowhere() {
+                let mut env = env().await;
+                env.server.require_proxy_login(USER, PASSWORD);
+                env.set_proxy(manual(&env.server.base)).await;
+                env.save_proxy_login(true).await;
+                env.server.file("/app.bin", Resource::new(MIB));
+                let mut seen = Vec::new();
+
+                for url in ["http://files.invalid/app.bin", env.url("ok").as_str()] {
+                    let d = env.start_url(url).await;
+                    loop {
+                        let event = tokio::time::timeout(WAIT, env.events.recv())
+                            .await
+                            .unwrap()
+                            .unwrap();
+                        seen.push(serde_json::to_string(&event).unwrap());
+                        if let CoreEvent::DownloadUpdated { download } = event
+                            && download.id == d.id
+                            && download.state == DownloadState::Completed
+                        {
+                            break;
+                        }
+                    }
+                }
+                env.manager.shutdown().await;
+
+                let mut kept = seen.join("\n").into_bytes();
+                for entry in std::fs::read_dir(&env.data).unwrap() {
+                    let path = entry.unwrap().path();
+                    if path.is_file() {
+                        kept.extend(std::fs::read(path).unwrap());
+                    }
+                }
+                let found: Vec<&str> = [PASSWORD, ENCODED, "p%40"]
+                    .into_iter()
+                    .filter(|needle| kept.windows(needle.len()).any(|w| w == needle.as_bytes()))
+                    .collect();
+                assert_eq!(found, Vec::<&str>::new());
+            }
         }
 
         /// A refused proxy's password stays out of the error, which is shown
@@ -2220,11 +3920,15 @@ mod files {
     mod logins {
         use std::any::Any;
         use std::collections::HashMap;
-        use std::sync::atomic::{AtomicUsize, Ordering};
 
         use keyring_core::api::CredentialStoreApi;
         use keyring_core::{CredentialStore, Entry};
         use server::Auth;
+
+        /// The Keychain services, pinned: renaming one loses every saved login.
+        const SITE_SERVICE: &str = "Gravix site login";
+        const PROXY_SERVICE: &str = "Gravix proxy login";
+        const PAGE_SERVICE: &str = "Gravix page login";
 
         use super::*;
 
@@ -2247,7 +3951,11 @@ mod files {
 
             /// Start `url` and return how it ended: `Ok` with the file's
             /// bytes, or the download's error.
-            async fn result_of(&mut self, url: &str, options: DownloadOptions) -> Result<Vec<u8>, CoreError> {
+            pub(super) async fn result_of(
+                &mut self,
+                url: &str,
+                options: DownloadOptions,
+            ) -> Result<Vec<u8>, CoreError> {
                 let d = self.manager.start_download(url, options).await.unwrap();
                 let done = self.finish(&d.id).await;
                 match done.state {
@@ -2266,11 +3974,23 @@ mod files {
             }
         }
 
-        /// Counts the entries asked of a store: every read or write of a
-        /// login builds one.
+        /// Records the service of each entry asked of a store: every read or
+        /// write of a login builds one.
         struct Counting {
             inner: Arc<CredentialStore>,
-            builds: AtomicUsize,
+            services: std::sync::Mutex<Vec<String>>,
+        }
+
+        impl Counting {
+            /// How many entries of `service` were asked for.
+            fn builds(&self, service: &str) -> usize {
+                self.services
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|s| *s == service)
+                    .count()
+            }
         }
 
         impl CredentialStoreApi for Counting {
@@ -2288,7 +4008,7 @@ mod files {
                 user: &str,
                 modifiers: Option<&HashMap<&str, &str>>,
             ) -> keyring_core::Result<Entry> {
-                self.builds.fetch_add(1, Ordering::SeqCst);
+                self.services.lock().unwrap().push(service.to_string());
                 self.inner.build(service, user, modifiers)
             }
 
@@ -2302,7 +4022,7 @@ mod files {
             let env = env().await;
             let counting = Arc::new(Counting {
                 inner: keyring_core::mock::Store::new().unwrap(),
-                builds: AtomicUsize::new(0),
+                services: std::sync::Mutex::default(),
             });
             let store: Arc<CredentialStore> = counting.clone();
             let env = Env { logins: store, ..env }.reopen().await;
@@ -2796,9 +4516,14 @@ mod files {
             );
         }
 
-        /// Downloads that no site asks a login for never read the store.
+        /// Downloads that no site asks a login for never read the site or
+        /// proxy logins. (yt-dlp runs look up their page's account, which
+        /// can't wait for a challenge: yt-dlp asks for none.)
+        #[rstest::rstest]
+        #[case::site_logins(SITE_SERVICE)]
+        #[case::proxy_logins(PROXY_SERVICE)]
         #[tokio::test(flavor = "multi_thread")]
-        async fn ordinary_downloads_never_read_the_logins() {
+        async fn ordinary_downloads_never_read_the_logins(#[case] service: &str) {
             let (mut env, counting) = counted().await;
             let file = env.server.file("/app.bin", Resource::new(MIB));
             let page = env.url("ok");
@@ -2807,7 +4532,19 @@ mod files {
             env.result_of(&page, DownloadOptions::default()).await.unwrap();
             env.manager.fetch_metadata(&file, false).await.unwrap();
 
-            assert_eq!(counting.builds.load(Ordering::SeqCst), 0);
+            assert_eq!(counting.builds(service), 0);
+        }
+
+        /// File downloads never read the pages' accounts either.
+        #[tokio::test(flavor = "multi_thread")]
+        async fn file_downloads_never_read_the_page_accounts() {
+            let (mut env, counting) = counted().await;
+            let file = env.server.file("/app.bin", Resource::new(MIB));
+
+            env.result_of(&file, DownloadOptions::default()).await.unwrap();
+            env.manager.fetch_metadata(&file, false).await.unwrap();
+
+            assert_eq!(counting.builds(PAGE_SERVICE), 0);
         }
 
         /// The counter above sees a lookup: a site that asks is looked up.
@@ -2818,7 +4555,7 @@ mod files {
 
             let _ = env.result_of(&url, DownloadOptions::default()).await;
 
-            assert_eq!(counting.builds.load(Ordering::SeqCst), 1);
+            assert_eq!(counting.builds(SITE_SERVICE), 1);
         }
 
         #[rstest::rstest]

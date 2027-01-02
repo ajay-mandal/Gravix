@@ -15,7 +15,7 @@ pub(crate) enum Action {
 
 /// Whether `action` may be applied to a download in `state`.
 pub(crate) fn transition_allowed(state: DownloadState, action: Action) -> bool {
-    use DownloadState::{Canceled, Downloading, Failed, Paused, Processing, Queued, Starting};
+    use DownloadState::{Canceled, Completed, Downloading, Failed, Paused, Processing, Queued, Starting};
     match action {
         Action::Pause => matches!(state, Queued | Starting | Downloading | Processing),
         Action::Resume => matches!(state, Paused | Failed),
@@ -23,7 +23,8 @@ pub(crate) fn transition_allowed(state: DownloadState, action: Action) -> bool {
             state,
             Queued | Starting | Downloading | Processing | Paused | Failed
         ),
-        Action::Retry => matches!(state, Failed | Canceled),
+        // Also XDM's restart, of a paused or finished download.
+        Action::Retry => matches!(state, Paused | Completed | Failed | Canceled),
     }
 }
 
@@ -105,7 +106,7 @@ mod tests {
         )]
         state: DownloadState,
     ) {
-        let expected = matches!(state, Failed | Canceled);
+        let expected = matches!(state, Paused | Completed | Failed | Canceled);
 
         assert_eq!(transition_allowed(state, Action::Retry), expected);
     }

@@ -152,6 +152,8 @@ async fn run(manager: &Manager, data_dir: &Path, command: Command, json: bool) -
                         filename: name,
                         speed_limit: limit,
                         ignore_certificate_errors: Some(ignore_certificate_errors),
+                        // `get` follows the download to its end.
+                        later: None,
                     },
                 )
                 .await?;

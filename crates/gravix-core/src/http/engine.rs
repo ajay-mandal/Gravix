@@ -193,8 +193,8 @@ where
 
 /// A probe error means no response (the network is down), so probe again,
 /// with the segments' backoff, until [`OFFLINE_LIMIT`] has passed: the rule a
-/// run follows for an outage. A refused certificate or login is returned at
-/// once.
+/// run follows for an outage. A refused certificate or login (the site's or
+/// the proxy's) is returned at once.
 /// `Err` is `stop`'s output.
 async fn wait_for_an_answer<F: Future + Unpin>(
     job: &FileJob<'_>,
@@ -203,10 +203,12 @@ async fn wait_for_an_answer<F: Future + Unpin>(
 ) -> std::result::Result<Result<Probe>, F::Output> {
     let started = Instant::now();
     let mut fails = 0;
-    while probe
-        .as_ref()
-        .is_err_and(|e| !matches!(e.code, ErrorCode::Certificate | ErrorCode::CredentialsRequired))
-        && started.elapsed() < OFFLINE_LIMIT
+    while probe.as_ref().is_err_and(|e| {
+        !matches!(
+            e.code,
+            ErrorCode::Certificate | ErrorCode::CredentialsRequired | ErrorCode::ProxyLoginRequired
+        )
+    }) && started.elapsed() < OFFLINE_LIMIT
     {
         fails += 1;
         tracing::info!(id = job.id, fails, "no answer from the server; trying again");
@@ -386,10 +388,22 @@ fn file_name_of(part: &Path) -> String {
     name.strip_suffix(".part").map(String::from).unwrap_or(name)
 }
 
-/// Reserve `<name>.part` (or a numbered name free as both file and part, or
-/// only as a part with `overwrite`) and preallocate it. `set_len` makes a
-/// sparse file on APFS.
+/// Reserve `<name>.part` and preallocate it. `set_len` makes a sparse file
+/// on APFS.
 fn create_part(dir: &Path, name: &str, total: Option<u64>, overwrite: bool) -> Result<(PathBuf, File)> {
+    let (part, file) = reserve_part(dir, name, overwrite)?;
+    if let Some(total) = total
+        && let Err(e) = file.set_len(total)
+    {
+        let _ = std::fs::remove_file(&part);
+        return Err(e.into());
+    }
+    Ok((part, file))
+}
+
+/// Create an empty `<name>.part`, or a numbered one free as both file and
+/// part (only as a part with `overwrite`).
+fn reserve_part(dir: &Path, name: &str, overwrite: bool) -> Result<(PathBuf, File)> {
     for n in 0..10_000u32 {
         let candidate = naming::numbered(name, n);
         if !overwrite && dir.join(&candidate).exists() {
@@ -397,15 +411,7 @@ fn create_part(dir: &Path, name: &str, total: Option<u64>, overwrite: bool) -> R
         }
         let part = dir.join(format!("{candidate}.part"));
         match OpenOptions::new().write(true).create_new(true).open(&part) {
-            Ok(file) => {
-                if let Some(total) = total
-                    && let Err(e) = file.set_len(total)
-                {
-                    let _ = std::fs::remove_file(&part);
-                    return Err(e.into());
-                }
-                return Ok((part, file));
-            }
+            Ok(file) => return Ok((part, file)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(e) => return Err(e.into()),
         }
@@ -414,6 +420,70 @@ fn create_part(dir: &Path, name: &str, total: Option<u64>, overwrite: bool) -> R
         ErrorCode::Io,
         format!("no free file name for {name} in {}", dir.display()),
     ))
+}
+
+/// XDM's "save as" for a stopped file download: move its part file to `dir`,
+/// named `stem` plus the file's extension (or under its current name), and
+/// record that in the journal, so the next run continues there. Returns the
+/// final name, or `None` when there is no part file to move: the next run
+/// then starts in `dir`.
+///
+/// # Errors
+/// `Io` when the part file can't be moved (it stays where it was).
+pub(crate) async fn relocate(
+    store: &Store,
+    id: &str,
+    dir: PathBuf,
+    stem: Option<&str>,
+    overwrite: bool,
+) -> Result<Option<String>> {
+    let Some(mut journal) = load_journal(store, id) else {
+        return Ok(None);
+    };
+    let name = match stem.map(naming::sanitize).filter(|s| !s.is_empty()) {
+        Some(stem) => match naming::extension(&journal.file_name) {
+            Some(ext) => format!("{stem}.{ext}"),
+            None => stem,
+        },
+        None => journal.file_name.clone(),
+    };
+    if dir.join(format!("{name}.part")) == journal.part_path {
+        return Ok(Some(name));
+    }
+    if !journal.part_path.exists() {
+        discard(store, id).await;
+        return Ok(None);
+    }
+    let from = journal.part_path.clone();
+    let part = tokio::task::spawn_blocking(move || {
+        std::fs::create_dir_all(&dir)?;
+        let (part, _) = reserve_part(&dir, &name, overwrite)?;
+        move_onto(&from, &part)?;
+        Ok::<_, CoreError>(part)
+    })
+    .await
+    .map_err(|e| CoreError::new(ErrorCode::Io, format!("moving the part file failed: {e}")))??;
+    journal.file_name = file_name_of(&part);
+    journal.part_path = part;
+    save_journal(store, id, &journal)?;
+    Ok(Some(journal.file_name))
+}
+
+/// Move `src` onto `target`, a file reserved for it: a rename, or a copy
+/// across volumes. On failure `target` is deleted and `src` stays.
+pub(crate) fn move_onto(src: &Path, target: &Path) -> Result<()> {
+    let moved = match std::fs::rename(src, target) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => std::fs::copy(src, target).map(|_| {
+            let _ = std::fs::remove_file(src);
+        }),
+        other => other,
+    };
+    if let Err(e) = moved {
+        // Don't leave a truncated file in the user's folder.
+        let _ = std::fs::remove_file(target);
+        return Err(e.into());
+    }
+    Ok(())
 }
 
 /// XDM's free-space check: fail before downloading what won't fit.
@@ -850,7 +920,7 @@ async fn work(
                     () = cancelled(cancel) => return End::Cancelled,
                     r = req.send() => match r {
                         Ok(r) => r,
-                        Err(e) => return End::Failed(Failure::Offline(transport_error(&e))),
+                        Err(e) => return End::Failed(no_answer(&e)),
                     },
                 }
             }
@@ -879,6 +949,20 @@ async fn work(
             Streamed::Extended => continue 'connect,
             Streamed::End(end) => return end,
         }
+    }
+}
+
+/// No response: an outage, waited out; but a proxy that refused its login
+/// fails at once, as a refusing status does.
+fn no_answer(e: &reqwest::Error) -> Failure {
+    let error = transport_error(e);
+    if error.code == ErrorCode::ProxyLoginRequired {
+        Failure::Status {
+            error,
+            retryable: false,
+        }
+    } else {
+        Failure::Offline(error)
     }
 }
 

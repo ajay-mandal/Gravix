@@ -398,13 +398,30 @@ Follow-ups (not in this phase):
     logins across sites is `unsupported_url` for now). Nothing reaches the database, events,
     logs or argv; a link's `user:pass@` becomes a session login. `save_credentials` / `remove_credentials`,
     `credentials_required` with `CoreError.origin`, CLI `login` / `logout`. yt-dlp never gets a
-    login: a page behind one fails with `unsupported_url`. Follow-ups: Digest auth (2.12), a
-    list of saved logins (6.9), proxy user name and password, and a segment refused mid-run
-    after the re-check still says `login_required`.
+    Basic login: a page behind one fails with `unsupported_url`. Follow-ups: Digest auth (2.12), a
+    list of saved logins (6.9), and a segment refused mid-run after the re-check still says
+    `login_required`.
   - manual HTTP/SOCKS proxy: done, the `proxy` setting (system, none, or an http, https,
     socks5 or socks5h URL), also passed to yt-dlp as `--proxy`. A URL with a user name or
-    password is refused until the Keychain work (2.7), so no secret reaches the database,
-    the logs or yt-dlp's command line.
+    password is refused, so no secret reaches the database.
+  - proxy user name and password: done, `save_proxy_credentials` / `remove_proxy_credentials`
+    for the manual proxy, kept in the Keychain under its own service (account =
+    `scheme://host:port`) or for the session. The HTTP client gets it percent-encoded in the
+    proxy URL (HTTP `Proxy-Authorization`, CONNECT, SOCKS5 user/password); yt-dlp reads the
+    proxy from a config on stdin (`--ignore-config --config-locations -`), never argv. A proxy
+    that wants a login or refuses it is `proxy_login_required`, not retried. The handshake
+    refusals (407 to CONNECT, SOCKS5) are recognised by hyper-util's error texts, whose types
+    are private: a hyper-util update that changes them makes them `network` again, which the
+    tests would catch. yt-dlp sends a non-ASCII proxy password as Latin-1, reqwest as UTF-8.
+  - page accounts for yt-dlp (4.3): done, `save_page_credentials` / `remove_page_credentials`,
+    kept in the Keychain under a third service ("Gravix page login", account = origin) or for
+    the session. Looked up by each page's origin, a single-entry playlist's entry by its own;
+    given as `--username` / `--password` in the same stdin config as the proxy, quoted for
+    yt-dlp's `shlex` parser (checked against yt-dlp's `parseOpts`). Both are always sent, since
+    a user name alone makes yt-dlp prompt. A refused account ("unable to log in", "wrong
+    password", …) is `login_required`. yt-dlp's `--username` is global to the run, so an
+    embedded player's extractor may see it too; a `--netrc-cmd` per extractor key would scope
+    it but needs the key before the run (a follow-up).
   - per-download speed limit: done, the `speedLimit` download option and `set_speed_limit`
   - "overwrite" duplicate action: done, the `overwriteExisting` setting (XDM's checkbox)
   - categories: done, `Download.category` from the file's extension (XDM's lists, compared
@@ -417,6 +434,13 @@ Follow-ups (not in this phase):
   - per-download TLS opt-out: done, the `ignoreCertificateErrors` option of `start_download` and
     `fetch_metadata` (also yt-dlp's `--no-check-certificates`) and the `certificate` error code.
     Turning it on for an existing download is a follow-up; starting the link again covers it.
+  - default queue, "Download later" (2.5): done, the `later` download option (held `paused`
+    with `Download.queue = "default"`), `start_queue` / `stop_queue` / `queue_running` and the
+    `queue-changed` event. Ported from XDM's `DownloadQueue`: one member at a time, oldest
+    first, paused and failed members only, stop pauses the running ones, the running flag not
+    saved. Not ported: XDM's pass wraps to the start on the next event, so a failing member
+    is retried forever; here each member runs once per start. Follow-ups (with 2.10):
+    adding an existing download to the queue or taking one out, and reordering.
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
 - **Live `maxSegments` changes.** Done: running downloads read it on every planning pass, kept

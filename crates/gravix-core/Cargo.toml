@@ -10,6 +10,10 @@ dirs = "7.0.0"
 # Saved site logins: the store API, with the Keychain below on macOS.
 keyring-core = "1.1.1"
 libc = "0.2.192"
+# Encodes a proxy login into the proxy URL (already in the tree through url).
+percent-encoding = "2.3.2"
+# Keeps the Mac from idle sleep while downloads run (an IOPMAssertion, as `caffeinate -i`).
+keepawake = "0.6.1"
 reqwest = { version = "0.13.6", default-features = false, features = ["rustls", "system-proxy", "socks"] }
 rusqlite = { version = "0.44.0", features = ["bundled"] }
 # reqwest's own TLS library: only to recognise a refused certificate.

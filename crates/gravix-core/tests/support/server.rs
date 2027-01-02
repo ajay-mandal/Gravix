@@ -1,7 +1,8 @@
 //! A fault-injecting HTTP/1.1 test server for the download engine
 //! (MIGRATION_PLAN §8). Hand-rolled on tokio so a test can cut a body at any
 //! byte, ignore Range, change validators mid-download, cap connections, or
-//! redirect between mirrors. Every request is logged.
+//! redirect between mirrors. It is also an HTTP, CONNECT and SOCKS5 proxy,
+//! with a login if asked. Every request is logged.
 //!
 //! Shared by the core's unit tests, its integration tests and the app's IPC
 //! tests (each includes this file with `#[path]`), so each uses a subset.
@@ -151,6 +152,9 @@ pub struct Logged {
     /// `socks5://<host>:<port>` for a SOCKS5 connection.
     pub via: Option<String>,
     pub authorization: Option<String>,
+    /// The proxy login it came with, `user:password` (an HTTP proxy's Basic
+    /// header decoded, or SOCKS5's user name and password).
+    pub proxy_login: Option<String>,
 }
 
 #[derive(Default)]
@@ -158,6 +162,8 @@ struct State {
     routes: HashMap<String, Route>,
     redirect_turn: HashMap<String, usize>,
     log: Vec<Logged>,
+    /// The login, `user:password`, a proxied request needs.
+    proxy_login: Option<String>,
 }
 
 pub struct TestServer {
@@ -225,23 +231,54 @@ impl TestServer {
     pub fn clear_log(&self) {
         self.lock().log.clear();
     }
+
+    /// As a proxy, let through only requests with this login: an HTTP proxy
+    /// request or CONNECT gets 407 without it, a SOCKS5 handshake fails.
+    pub fn require_proxy_login(&self, user: &str, password: &str) {
+        self.lock().proxy_login = Some(format!("{user}:{password}"));
+    }
 }
 
 struct Request {
+    /// `host:port` of a CONNECT.
+    connect: Option<String>,
     path: String,
     query: Option<String>,
     headers: HashMap<String, String>,
     via: Option<String>,
+    proxy_login: Option<String>,
 }
 
-/// A SOCKS5 greeting and CONNECT (no authentication): answer as if connected,
-/// then serve the tunnelled HTTP request ourselves. Returns `socks5://host:port`.
-async fn socks5_handshake(sock: &mut TcpStream) -> Option<String> {
+/// A SOCKS5 greeting, user name and password if the client offers them
+/// (refused unless they are `required`, when set), and CONNECT: answer as if
+/// connected, then serve the tunnelled HTTP request ourselves. Returns
+/// `socks5://host:port` and the login.
+async fn socks5_handshake(sock: &mut TcpStream, required: Option<&str>) -> Option<(String, Option<String>)> {
     let mut head = [0u8; 2];
     sock.read_exact(&mut head).await.ok()?;
     let mut methods = vec![0u8; usize::from(head[1])];
     sock.read_exact(&mut methods).await.ok()?;
-    sock.write_all(&[5, 0]).await.ok()?;
+    let mut login = None;
+    if methods.contains(&2) {
+        sock.write_all(&[5, 2]).await.ok()?;
+        // RFC 1929: version, then the user name and password, each with its length.
+        let _version = field_byte(sock).await?;
+        let user = socks_field(sock).await?;
+        let password = socks_field(sock).await?;
+        let given = format!("{user}:{password}");
+        let accepted = required.is_none_or(|r| r == given);
+        sock.write_all(&[1, u8::from(!accepted)]).await.ok()?;
+        if !accepted {
+            return None;
+        }
+        login = Some(given);
+    } else if required.is_some() {
+        // No acceptable method.
+        sock.write_all(&[5, 0xFF]).await.ok()?;
+        return None;
+    } else {
+        sock.write_all(&[5, 0]).await.ok()?;
+    }
     let mut req = [0u8; 4];
     sock.read_exact(&mut req).await.ok()?;
     let host = match req[3] {
@@ -262,14 +299,50 @@ async fn socks5_handshake(sock: &mut TcpStream) -> Option<String> {
     let mut port = [0u8; 2];
     sock.read_exact(&mut port).await.ok()?;
     sock.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).await.ok()?;
-    Some(format!("socks5://{host}:{}", u16::from_be_bytes(port)))
+    Some((format!("socks5://{host}:{}", u16::from_be_bytes(port)), login))
 }
 
-async fn read_request(sock: &mut TcpStream) -> Option<Request> {
+async fn field_byte(sock: &mut TcpStream) -> Option<u8> {
+    let mut b = [0u8; 1];
+    sock.read_exact(&mut b).await.ok()?;
+    Some(b[0])
+}
+
+/// A length byte, then that many bytes of text.
+async fn socks_field(sock: &mut TcpStream) -> Option<String> {
+    let len = field_byte(sock).await?;
+    let mut value = vec![0u8; usize::from(len)];
+    sock.read_exact(&mut value).await.ok()?;
+    String::from_utf8(value).ok()
+}
+
+/// `Basic <base64>` decoded to `user:password`.
+fn basic_login(header: &str) -> Option<String> {
+    const ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let encoded = header.strip_prefix("Basic ")?.trim_end_matches('=');
+    let mut bits = 0u32;
+    let mut count = 0;
+    let mut out = Vec::new();
+    for c in encoded.bytes() {
+        let value = ALPHABET.iter().position(|&a| a == c)?;
+        bits = (bits << 6) | u32::try_from(value).ok()?;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            out.push(u8::try_from((bits >> count) & 0xFF).ok()?);
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+async fn read_request(sock: &mut TcpStream, required: Option<&str>) -> Option<Request> {
     let mut first = [0u8; 1];
     let mut via = None;
+    let mut proxy_login = None;
     if sock.peek(&mut first).await.ok()? == 1 && first[0] == 5 {
-        via = Some(socks5_handshake(sock).await?);
+        let (socks, login) = socks5_handshake(sock, required).await?;
+        via = Some(socks);
+        proxy_login = login;
     }
     let mut buf = Vec::new();
     let mut byte = [0u8; 1024];
@@ -282,33 +355,76 @@ async fn read_request(sock: &mut TcpStream) -> Option<Request> {
     }
     let text = String::from_utf8_lossy(&buf);
     let mut lines = text.split("\r\n");
-    let mut target = lines.next()?.split(' ').nth(1)?.to_string();
+    let mut request_line = lines.next()?.split(' ');
+    let method = request_line.next()?.to_string();
+    let mut target = request_line.next()?.to_string();
+    let mut connect = None;
     // An HTTP proxy request names the whole URL: serve its path.
     if let Some(rest) = target.strip_prefix("http://") {
         let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
         via = Some(format!("http://{host}"));
         target = if path.is_empty() { "/".into() } else { path.into() };
+    } else if method == "CONNECT" {
+        via = Some(format!("connect://{target}"));
+        connect = Some(target);
+        target = "CONNECT".into();
     }
     let (path, query) = match target.split_once('?') {
         Some((p, q)) => (p.to_string(), Some(q.to_string())),
         None => (target, None),
     };
-    let headers = lines
+    let headers: HashMap<String, String> = lines
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))
         .collect();
+    if let Some(header) = headers.get("proxy-authorization") {
+        proxy_login = basic_login(header);
+    }
     Some(Request {
+        connect,
         path,
         query,
         headers,
         via,
+        proxy_login,
     })
 }
 
+/// A CONNECT with the right login (if one is required): 200, then pass
+/// bytes both ways to the target. Otherwise 407.
+async fn tunnel(sock: &mut TcpStream, target: &str, allowed: bool) -> std::io::Result<()> {
+    if !allowed {
+        return proxy_challenge(sock).await;
+    }
+    let mut upstream = TcpStream::connect(target).await?;
+    sock.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
+        .await?;
+    tokio::io::copy_bidirectional(sock, &mut upstream)
+        .await
+        .map(|_| ())
+}
+
+async fn proxy_challenge(sock: &mut TcpStream) -> std::io::Result<()> {
+    let head = [
+        ("Proxy-Authenticate", r#"Basic realm="proxy""#.to_string()),
+        ("Content-Length", "0".into()),
+    ];
+    write_head(sock, 407, &head).await
+}
+
 async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<AtomicUsize>) {
-    let Some(req) = read_request(&mut sock).await else {
+    let required = state
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .proxy_login
+        .clone();
+    let Some(req) = read_request(&mut sock, required.as_deref()).await else {
         return;
     };
+    // A SOCKS5 login was checked in the handshake; an HTTP proxy's here.
+    let allowed = required.is_none()
+        || req.proxy_login == required
+        || req.via.as_deref().is_some_and(|v| v.starts_with("socks5://"));
     let route = {
         let mut st = state.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         st.log.push(Logged {
@@ -319,54 +435,63 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
             accept_encoding: req.headers.get("accept-encoding").cloned(),
             via: req.via.clone(),
             authorization: req.headers.get("authorization").cloned(),
+            proxy_login: req.proxy_login.clone(),
         });
-        let route = st.routes.get(&req.path).cloned().unwrap_or(Route::Html);
-        match route {
-            Route::Redirect(targets) => {
-                let turn = st.redirect_turn.entry(req.path.clone()).or_default();
-                let target = targets
-                    .get(*turn % targets.len().max(1))
-                    .cloned()
-                    .unwrap_or_default();
-                *turn += 1;
-                Step::Redirect(target)
-            }
-            Route::LockedRedirect(auth, target) => {
-                if req.headers.get("authorization") == Some(&auth.expected) {
+        if let Some(target) = &req.connect {
+            Step::Tunnel(target.clone(), allowed)
+        } else if req.via.is_some() && !allowed {
+            Step::ProxyChallenge
+        } else {
+            let route = st.routes.get(&req.path).cloned().unwrap_or(Route::Html);
+            match route {
+                Route::Redirect(targets) => {
+                    let turn = st.redirect_turn.entry(req.path.clone()).or_default();
+                    let target = targets
+                        .get(*turn % targets.len().max(1))
+                        .cloned()
+                        .unwrap_or_default();
+                    *turn += 1;
                     Step::Redirect(target)
-                } else {
-                    Step::Challenge(auth)
                 }
-            }
-            Route::File(mut r) => {
-                let resumes = req
-                    .headers
-                    .get("range")
-                    .is_some_and(|h| !h.starts_with("bytes=0-"));
-                let status = r
-                    .fail_first
-                    .pop_front()
-                    .or_else(|| if resumes { r.fail_resumes.pop_front() } else { None });
-                let drop = match r.drop_after {
-                    Some((at, n)) if n > 0 => {
-                        r.drop_after = Some((at, n - 1));
-                        Some(at)
+                Route::LockedRedirect(auth, target) => {
+                    if req.headers.get("authorization") == Some(&auth.expected) {
+                        Step::Redirect(target)
+                    } else {
+                        Step::Challenge(auth)
                     }
-                    _ => None,
-                };
-                let snapshot = r.clone();
-                st.routes.insert(req.path.clone(), Route::File(r));
-                match status {
-                    Some(code) => Step::Status(code),
-                    None => Step::File(snapshot, drop),
                 }
+                Route::File(mut r) => {
+                    let resumes = req
+                        .headers
+                        .get("range")
+                        .is_some_and(|h| !h.starts_with("bytes=0-"));
+                    let status = r
+                        .fail_first
+                        .pop_front()
+                        .or_else(|| if resumes { r.fail_resumes.pop_front() } else { None });
+                    let drop = match r.drop_after {
+                        Some((at, n)) if n > 0 => {
+                            r.drop_after = Some((at, n - 1));
+                            Some(at)
+                        }
+                        _ => None,
+                    };
+                    let snapshot = r.clone();
+                    st.routes.insert(req.path.clone(), Route::File(r));
+                    match status {
+                        Some(code) => Step::Status(code),
+                        None => Step::File(snapshot, drop),
+                    }
+                }
+                Route::Html => Step::Html,
+                Route::Status(code) => Step::Status(code),
+                Route::HangUp => Step::HangUp,
             }
-            Route::Html => Step::Html,
-            Route::Status(code) => Step::Status(code),
-            Route::HangUp => Step::HangUp,
         }
     };
     let _ = match route {
+        Step::Tunnel(target, allowed) => tunnel(&mut sock, &target, allowed).await,
+        Step::ProxyChallenge => proxy_challenge(&mut sock).await,
         Step::Redirect(to) => {
             write_head(
                 &mut sock,
@@ -395,6 +520,8 @@ async fn serve(mut sock: TcpStream, state: Arc<Mutex<State>>, in_flight: Arc<Ato
 }
 
 enum Step {
+    Tunnel(String, bool),
+    ProxyChallenge,
     Redirect(String),
     Challenge(Auth),
     Status(u16),

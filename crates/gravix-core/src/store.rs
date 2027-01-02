@@ -269,12 +269,14 @@ mod tests {
     }
 
     /// Rows saved before a field existed still load, with its default (no
-    /// limit, certificates checked, no category, the stored folder kept).
+    /// limit, certificates checked, no category, the stored folder kept, in no
+    /// queue).
     #[rstest]
     #[case("speedLimit")]
     #[case("ignoreCertificateErrors")]
     #[case("category")]
     #[case("folderPending")]
+    #[case("queue")]
     fn download_saved_without_a_later_field_loads_with_its_default(#[case] field: &str) {
         let (_dir, s) = store();
         let d = download("a", 1, DownloadState::Paused);
@@ -288,6 +290,25 @@ mod tests {
         drop(conn);
 
         assert_eq!(s.get("a").unwrap(), Some(d));
+    }
+
+    /// Settings saved before a field existed load with its default (XDM's
+    /// 60 s timeout, sleep prevented).
+    #[rstest]
+    #[case("networkTimeout")]
+    #[case("preventSleep")]
+    fn settings_saved_without_a_later_field_load_with_its_default(#[case] field: &str) {
+        let (_dir, s) = store();
+        s.save_settings(&Settings::default()).unwrap();
+        let conn = s.conn().unwrap();
+        conn.execute(
+            "UPDATE settings SET value = json_remove(value, '$.' || ?1)",
+            [field],
+        )
+        .unwrap();
+        drop(conn);
+
+        assert_eq!(s.load_settings().unwrap(), Some(Settings::default()));
     }
 
     #[test]

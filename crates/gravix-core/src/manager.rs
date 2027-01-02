@@ -6,7 +6,7 @@
 //! of the download's final state. `pause`, `cancel` and `remove` signal the job
 //! and wait for it to finish, so a command and a dying process never race.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{File, OpenOptions, TryLockError};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -19,21 +19,22 @@ use tokio::process::Child;
 use tokio::sync::{Mutex, MutexGuard, Notify, RwLock, broadcast, oneshot, watch};
 
 use crate::categories;
-use crate::credentials::{Credentials, Logins, parse_origin};
+use crate::credentials::{Credentials, Logins, parse_origin, proxy_key};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::http::engine::{self, FileJob};
 use crate::http::{self, Limiter, Probe, Target};
 use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
-    Category, CategoryFolders, CoreEvent, Download, DownloadKind, DownloadOptions, DownloadState, FileInfo,
-    FormatChoice, MediaInfo, MediaKind, ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolsStatus,
+    Category, CategoryFolders, CoreEvent, DEFAULT_QUEUE, Download, DownloadKind, DownloadOptions,
+    DownloadState, FileInfo, FormatChoice, MediaInfo, MediaKind, ProgressUpdate, ProxySetting,
+    SegmentProgress, Settings, ToolsStatus,
 };
 use crate::process;
 use crate::progress::ProgressTracker;
 use crate::store::Store;
 use crate::tools::ToolPaths;
 use crate::url::normalize_link;
-use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, needs_ffmpeg};
+use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, final_name, needs_ffmpeg, stdin_config};
 use crate::ytdlp::parse::{Line, classify_error, parse_line};
 use crate::ytdlp::{self, require_yt_dlp, spawn_error};
 
@@ -49,6 +50,8 @@ const PROGRESS_INTERVAL: Duration = Duration::from_millis(250);
 const PROGRESS_SAVE_INTERVAL: Duration = Duration::from_secs(2);
 const MAX_CONCURRENT_RANGE: std::ops::RangeInclusive<u32> = 1..=10;
 const MAX_SEGMENTS_RANGE: std::ops::RangeInclusive<u32> = 1..=32;
+/// An hour, in seconds.
+const MAX_NETWORK_TIMEOUT: u32 = 3600;
 
 /// Read the download list without opening a [`Manager`]: no lock, no crash
 /// recovery, never touches running jobs. For `gravix list` while the owner runs.
@@ -79,6 +82,13 @@ struct Inner {
     client: std::sync::RwLock<reqwest::Client>,
     /// Site logins: the Keychain's and this session's.
     logins: Arc<Logins>,
+    /// Manual proxies' logins, by address.
+    proxy_logins: Logins,
+    /// Pages' accounts for yt-dlp, by origin.
+    page_logins: Logins,
+    /// The manual proxy's login, if one is saved: in `client`, and given to
+    /// yt-dlp. Changed with `client`.
+    proxy_login: std::sync::RwLock<Option<Credentials>>,
     /// Global speed limit for file downloads.
     limiter: Arc<Limiter>,
     /// `maxSegments`, read live by running file downloads.
@@ -87,6 +97,10 @@ struct Inner {
     /// download is written, so a job never saves a stale limit.
     limits: StdMutex<HashMap<String, Arc<Limiter>>>,
     registry: Mutex<Registry>,
+    /// Held while a download runs and `preventSleep` is on.
+    awake: StdMutex<Option<keepawake::KeepAwake>>,
+    /// The download queue's run; not saved, so it is stopped at each launch (as XDM's).
+    queue_run: StdMutex<QueueRun>,
     events: broadcast::Sender<CoreEvent>,
     /// Latest progress per download since the last batch.
     pending: StdMutex<BTreeMap<String, ProgressUpdate>>,
@@ -107,6 +121,17 @@ impl Drop for Inner {
 struct Registry {
     queue: VecDeque<String>,
     jobs: HashMap<String, Job>,
+}
+
+/// A started download queue starts its paused and failed members, oldest
+/// first, one at a time. Each member is started once per run, by the queue or
+/// by hand, so one that fails or that the user pauses is not started again
+/// until the queue is.
+#[derive(Default)]
+struct QueueRun {
+    running: bool,
+    /// Members started in this run, by the queue or by hand.
+    started: HashSet<String>,
 }
 
 struct Job {
@@ -175,14 +200,21 @@ impl Manager {
         let store = Store::open(&data_dir.join(DB_FILE))?;
         let mut settings = store.load_settings()?.unwrap_or_default();
         let tools = ToolPaths::resolve(&settings, &data_dir.join(BIN_DIR));
+        // Read only for a manual proxy: other users' Keychains are never touched.
+        let proxy_logins = Logins::for_proxies(logins.clone());
+        let mut proxy_login = match manual_proxy_key(&settings.proxy) {
+            Some(key) => proxy_logins.get(&key).await,
+            None => None,
+        };
         // A stored proxy was checked when saved; should it fail anyway, the
         // system's keeps the app usable, for yt-dlp too, until it is fixed.
-        let client = match http::client(&settings.proxy, false) {
+        let client = match http::client(&settings, proxy_login.as_ref(), false) {
             Ok(client) => client,
             Err(e) => {
                 tracing::warn!(error = %e.message, "the proxy setting is unusable; using the system's");
                 settings.proxy = ProxySetting::System;
-                http::client(&settings.proxy, false)?
+                proxy_login = None;
+                http::client(&settings, None, false)?
             }
         };
         let limiter = Arc::new(Limiter::new(settings.speed_limit.saturating_mul(1024)));
@@ -197,11 +229,16 @@ impl Manager {
             settings: RwLock::new(settings),
             tools: RwLock::new(tools),
             client: std::sync::RwLock::new(client),
+            page_logins: Logins::for_pages(logins.clone()),
             logins: Arc::new(Logins::new(logins)),
+            proxy_logins,
+            proxy_login: std::sync::RwLock::new(proxy_login),
             limiter,
             max_segments,
             limits: StdMutex::new(HashMap::new()),
             registry: Mutex::new(Registry::default()),
+            awake: StdMutex::new(None),
+            queue_run: StdMutex::new(QueueRun::default()),
             events,
             pending: StdMutex::new(BTreeMap::new()),
             kick: Arc::clone(&kick),
@@ -262,15 +299,13 @@ impl Manager {
         if let Some(e) = login_error(&probe, probe.as_ref().ok().and_then(|p| p.target(false))) {
             return Err(e);
         }
-        let (cookies, proxy) = {
-            let s = self.inner.settings.read().await;
-            (s.cookies_from_browser.clone(), s.proxy.clone())
-        };
+        let (cookies, proxy) = self.inner.yt_dlp_options().await;
         ytdlp::fetch_metadata(
             &url,
             &tools,
             cookies.as_deref(),
-            proxy.yt_dlp_value(),
+            proxy.as_deref(),
+            &self.inner.page_logins,
             ignore_certificate_errors,
         )
         .await
@@ -292,6 +327,7 @@ impl Manager {
         let settings = inner.settings.read().await.clone();
         let format = options.format.unwrap_or(settings.default_format);
         let ignore_certificate_errors = options.ignore_certificate_errors.unwrap_or(false);
+        let later = options.later.unwrap_or(false);
         let tools = check_tools(&*inner.tools.read().await, &format);
         if let Err(e) = tools {
             // A plain file goes to the engine, which needs neither tool.
@@ -330,8 +366,13 @@ impl Manager {
             ignore_certificate_errors,
             category: None,
             folder_pending,
+            queue: later.then(|| DEFAULT_QUEUE.to_owned()),
             file_path: None,
-            state: DownloadState::Queued,
+            state: if later {
+                DownloadState::Paused
+            } else {
+                DownloadState::Queued
+            },
             error: None,
             downloaded_bytes: 0,
             total_bytes: None,
@@ -344,7 +385,9 @@ impl Manager {
         inner.ensure_open()?;
         inner.store.save(&download)?;
         inner.emit_updated(&download);
-        reg.queue.push_back(download.id.clone());
+        if !later {
+            reg.queue.push_back(download.id.clone());
+        }
         drop(reg);
         inner.kick.notify_one();
         Ok(download)
@@ -364,6 +407,9 @@ impl Manager {
         ensure(d.state, Action::Pause)?;
         reg.queue.retain(|q| q != id);
         inner.set_state(&mut d, DownloadState::Paused);
+        drop(reg);
+        // A queued member of the download queue ends no job: let it move on.
+        inner.kick.notify_one();
         Ok(d)
     }
 
@@ -392,13 +438,18 @@ impl Manager {
         d.downloaded_bytes = 0;
         d.error = None;
         inner.set_state(&mut d, DownloadState::Canceled);
+        drop(reg);
+        inner.kick.notify_one();
         Ok(d)
     }
 
-    /// Start a failed or canceled download from scratch, choosing the format again.
+    /// Start a download again from scratch, choosing the format again: a
+    /// failed or canceled one, or (XDM's restart) a paused or completed one.
+    /// Partial data is deleted; a completed download's file stays, and the new
+    /// one is named as any other.
     ///
     /// # Errors
-    /// `NotFound`; `InvalidState` unless it is failed or canceled.
+    /// `NotFound`; `InvalidState` when it is queued or running.
     pub async fn retry(&self, id: &str) -> Result<Download> {
         self.requeue(id, Action::Retry).await
     }
@@ -415,16 +466,100 @@ impl Manager {
         reg.queue.retain(|q| q != id);
         inner.store.delete(id)?;
         drop(reg);
+        inner.kick.notify_one();
         inner.remove_work_dir(id).await;
-        let _ = inner
-            .events
-            .send(CoreEvent::DownloadRemoved { id: id.to_string() });
+        inner.emit_removed(id);
         if delete_file && let Some(file) = d.file_path.filter(|_| d.state == DownloadState::Completed) {
             match tokio::fs::remove_file(&file).await {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e.into()),
                 _ => {}
             }
         }
+        Ok(())
+    }
+
+    /// Change where a download that isn't completed will be saved (XDM's
+    /// "save as"): `output_dir` (absolute) and `filename` (without extension;
+    /// the file keeps its own), each kept when `None` or blank. A running
+    /// download is paused, changed and started again; a file's part file
+    /// moves with it, so no progress is lost.
+    ///
+    /// # Errors
+    /// `NotFound`; `InvalidState` when it is completed; `InvalidSettings` for
+    /// a relative folder; `Io` when the part file can't be moved (nothing
+    /// changes).
+    pub async fn set_output(
+        &self,
+        id: &str,
+        output_dir: Option<String>,
+        filename: Option<String>,
+    ) -> Result<Download> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let chosen_dir = non_blank(output_dir);
+        if let Some(dir) = chosen_dir.as_deref().filter(|d| !Path::new(d).is_absolute()) {
+            return Err(CoreError::new(
+                ErrorCode::InvalidSettings,
+                format!("the output folder must be an absolute path: {dir}"),
+            ));
+        }
+        let (mut reg, stopped) = inner.lock_idle(id, Stop::Pause).await;
+        let mut d = inner.get(id)?;
+        if d.state == DownloadState::Completed {
+            return Err(CoreError::invalid_state(
+                "a completed download can't be saved elsewhere",
+            ));
+        }
+        // It was running: it carries on, from where it was.
+        let carry_on = stopped && d.state == DownloadState::Paused;
+        let dir = chosen_dir.clone().unwrap_or_else(|| d.output_dir.clone());
+        let stem = non_blank(filename).or_else(|| d.filename.clone());
+        let overwrite = inner.settings.read().await.overwrite_existing;
+        match engine::relocate(&inner.store, id, PathBuf::from(&dir), stem.as_deref(), overwrite).await {
+            // A file's title is its name.
+            Ok(name) => d.title = name.or(d.title),
+            Err(e) => {
+                if carry_on {
+                    inner.enqueue(&mut reg, &mut d);
+                    drop(reg);
+                    inner.kick.notify_one();
+                }
+                return Err(e);
+            }
+        }
+        d.output_dir = dir;
+        d.filename = stem;
+        if chosen_dir.is_some() {
+            d.folder_pending = false;
+        }
+        if carry_on {
+            inner.enqueue(&mut reg, &mut d);
+        } else {
+            d.updated_at = now_ms();
+            inner.write(&mut d)?;
+            inner.emit_updated(&d);
+        }
+        drop(reg);
+        inner.kick.notify_one();
+        Ok(d)
+    }
+
+    /// Remove every completed download from the list; their files stay
+    /// (XDM's "delete completed").
+    ///
+    /// # Errors
+    /// `Storage`.
+    pub async fn remove_completed(&self) -> Result<()> {
+        let inner = &self.inner;
+        // Held throughout, so none leaves `completed` (by a retry) meanwhile.
+        let reg = inner.registry.lock().await;
+        for d in inner.store.list()? {
+            if d.state == DownloadState::Completed {
+                inner.store.delete(&d.id)?;
+                inner.emit_removed(&d.id);
+            }
+        }
+        drop(reg);
         Ok(())
     }
 
@@ -471,6 +606,47 @@ impl Manager {
         Ok(d)
     }
 
+    /// Save a user name and password for the manual proxy: with `remember`,
+    /// in the Keychain; otherwise for this session. Sent only to that proxy
+    /// (its scheme, host and port), by file downloads and yt-dlp alike.
+    ///
+    /// # Errors
+    /// `InvalidSettings` when no manual proxy is set, for a user name with a
+    /// colon, or `remember` where no Keychain is available; `Storage` when
+    /// the Keychain refuses.
+    pub async fn save_proxy_credentials(&self, username: &str, password: &str, remember: bool) -> Result<()> {
+        self.inner.ensure_open()?;
+        // Held like `update_settings`, so the proxy can't change meanwhile.
+        let current = self.inner.settings.write().await;
+        let key = manual_proxy_key(&current.proxy).ok_or_else(no_manual_proxy)?;
+        let login = Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+        self.inner
+            .proxy_logins
+            .save(&key, login.clone(), remember)
+            .await?;
+        let client = http::client(&current, Some(&login), false)?;
+        self.inner.use_client(client, Some(login));
+        Ok(())
+    }
+
+    /// Forget the manual proxy's login, in memory and in the Keychain.
+    ///
+    /// # Errors
+    /// `InvalidSettings` when no manual proxy is set; `Storage` when the
+    /// Keychain refuses.
+    pub async fn remove_proxy_credentials(&self) -> Result<()> {
+        self.inner.ensure_open()?;
+        let current = self.inner.settings.write().await;
+        let key = manual_proxy_key(&current.proxy).ok_or_else(no_manual_proxy)?;
+        self.inner.proxy_logins.remove(&key).await?;
+        let client = http::client(&current, None, false)?;
+        self.inner.use_client(client, None);
+        Ok(())
+    }
+
     /// Save a user name and password for a site (`origin`: any link to it):
     /// with `remember`, in the Keychain; otherwise for this session. Sent
     /// only to that site, and only when it asks for a Basic login.
@@ -493,6 +669,40 @@ impl Manager {
             password: password.to_owned(),
         };
         self.inner.logins.save(&origin, login, remember).await
+    }
+
+    /// Save an account for a page's site (`origin`: any link to it), which
+    /// yt-dlp logs in with on that site's pages (its `--username` and
+    /// `--password`, given on stdin): with `remember`, in the Keychain;
+    /// otherwise for this session. Kept apart from [`Manager::save_credentials`]'s
+    /// Basic logins. yt-dlp may also give it to another site's extractor
+    /// that the page hands over to.
+    ///
+    /// # Errors
+    /// As [`Manager::save_credentials`].
+    pub async fn save_page_credentials(
+        &self,
+        origin: &str,
+        username: &str,
+        password: &str,
+        remember: bool,
+    ) -> Result<()> {
+        self.inner.ensure_open()?;
+        let origin = parse_origin(origin)?;
+        let login = Credentials {
+            username: username.to_owned(),
+            password: password.to_owned(),
+        };
+        self.inner.page_logins.save(&origin, login, remember).await
+    }
+
+    /// Forget a page's account, in this session and in the Keychain.
+    ///
+    /// # Errors
+    /// As [`Manager::remove_credentials`].
+    pub async fn remove_page_credentials(&self, origin: &str) -> Result<()> {
+        self.inner.ensure_open()?;
+        self.inner.page_logins.remove(&parse_origin(origin)?).await
     }
 
     /// Forget a site's user name and password, in this session and in the
@@ -532,6 +742,12 @@ impl Manager {
                 "maxSegments must be between 1 and 32",
             ));
         }
+        if settings.network_timeout > MAX_NETWORK_TIMEOUT {
+            return Err(CoreError::new(
+                ErrorCode::InvalidSettings,
+                format!("networkTimeout must be between 0 and {MAX_NETWORK_TIMEOUT} seconds"),
+            ));
+        }
         if !Path::new(&settings.download_dir).is_absolute() {
             return Err(CoreError::new(
                 ErrorCode::InvalidSettings,
@@ -551,10 +767,15 @@ impl Manager {
         // Held to the end, so racing saves leave the client on the saved proxy.
         let mut current = inner.settings.write().await;
         // Built before anything is saved: it also checks the proxy.
-        let client = if settings.proxy == current.proxy {
+        let client = if settings.proxy == current.proxy && settings.network_timeout == current.network_timeout
+        {
             None
         } else {
-            Some(http::client(&settings.proxy, false)?)
+            let login = match manual_proxy_key(&settings.proxy) {
+                Some(key) => inner.proxy_logins.get(&key).await,
+                None => None,
+            };
+            Some((http::client(&settings, login.as_ref(), false)?, login))
         };
         inner.store.save_settings(&settings)?;
         *inner.tools.write().await = ToolPaths::resolve(&settings, &inner.data_dir.join(BIN_DIR));
@@ -562,11 +783,8 @@ impl Manager {
         inner
             .max_segments
             .store(segments_setting(&settings), Ordering::Relaxed);
-        if let Some(client) = client {
-            *inner
-                .client
-                .write()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+        if let Some((client, login)) = client {
+            inner.use_client(client, login);
         }
         *current = settings.clone();
         drop(current);
@@ -599,6 +817,8 @@ impl Manager {
         for done in dones {
             wait_done(done).await;
         }
+        // The scheduler stops with the manager and won't release it.
+        inner.stay_awake(false);
         inner.flush_progress();
     }
 
@@ -623,16 +843,106 @@ impl Manager {
             d.file_path = None;
             d.completed_at = None;
         }
-        d.error = None;
-        inner.set_state(&mut d, DownloadState::Queued);
-        reg.queue.push_back(d.id.clone());
+        // Started by hand: the queue's run doesn't start it again.
+        inner.queue_run().started.insert(d.id.clone());
+        inner.enqueue(&mut reg, &mut d);
         drop(reg);
         inner.kick.notify_one();
         Ok(d)
     }
+
+    /// Start the download queue: its paused and failed members run one at a
+    /// time, oldest first, each once per start; members added while it runs
+    /// join. Starting a running queue changes nothing.
+    ///
+    /// # Errors
+    /// `InvalidState` after shutdown.
+    pub async fn start_queue(&self) -> Result<()> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        {
+            let mut run = inner.queue_run();
+            if run.running {
+                return Ok(());
+            }
+            *run = QueueRun {
+                running: true,
+                started: HashSet::new(),
+            };
+        }
+        inner.emit_queue(true);
+        inner.kick.notify_one();
+        Ok(())
+    }
+
+    /// Stop the download queue and pause its queued and running members.
+    ///
+    /// # Errors
+    /// `InvalidState` after shutdown; `Storage`.
+    pub async fn stop_queue(&self) -> Result<()> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let was_running = std::mem::take(&mut inner.queue_run().running);
+        for d in inner.store.list()? {
+            let busy = d.state == DownloadState::Queued || d.state.is_active();
+            if busy && d.queue.as_deref() == Some(DEFAULT_QUEUE) {
+                // It may have finished or gone since the list was read.
+                if let Err(e) = self.pause(&d.id).await
+                    && !matches!(e.code, ErrorCode::InvalidState | ErrorCode::NotFound)
+                {
+                    return Err(e);
+                }
+            }
+        }
+        if was_running {
+            inner.emit_queue(false);
+        }
+        Ok(())
+    }
+
+    /// Whether the download queue is started.
+    pub fn queue_running(&self) -> bool {
+        self.inner.queue_run().running
+    }
+
+    /// Whether Gravix is keeping the Mac from idle sleep (`preventSleep`, while
+    /// a download runs).
+    pub fn keeps_awake(&self) -> bool {
+        self.inner
+            .awake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
+    }
 }
 
 impl Inner {
+    /// Switch to `client`, built with `proxy_login`.
+    fn use_client(&self, client: reqwest::Client, proxy_login: Option<Credentials>) {
+        *self
+            .client
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = client;
+        *self
+            .proxy_login
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = proxy_login;
+    }
+
+    fn proxy_login(&self) -> Option<Credentials> {
+        self.proxy_login
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// yt-dlp's `--cookies-from-browser` and proxy, with the proxy's login.
+    async fn yt_dlp_options(&self) -> (Option<String>, Option<String>) {
+        let s = self.settings.read().await;
+        let proxy = http::yt_dlp_proxy(&s.proxy, self.proxy_login().as_ref());
+        (s.cookies_from_browser.clone(), proxy)
+    }
+
     fn ensure_open(&self) -> Result<()> {
         if self.closed.load(Ordering::SeqCst) {
             Err(CoreError::invalid_state("Gravix is shutting down"))
@@ -643,6 +953,59 @@ impl Inner {
 
     fn get(&self, id: &str) -> Result<Download> {
         self.store.get(id)?.ok_or_else(|| CoreError::not_found(id))
+    }
+
+    /// Mark a download queued, to start when a slot is free.
+    fn enqueue(&self, reg: &mut Registry, d: &mut Download) {
+        d.error = None;
+        self.set_state(d, DownloadState::Queued);
+        reg.queue.push_back(d.id.clone());
+    }
+
+    fn queue_run(&self) -> std::sync::MutexGuard<'_, QueueRun> {
+        self.queue_run
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn emit_queue(&self, running: bool) {
+        let _ = self.events.send(CoreEvent::QueueChanged { running });
+    }
+
+    /// When the download queue runs and none of its members is queued or
+    /// running, queue its oldest paused or failed member not yet started in
+    /// this run.
+    fn advance_queue(&self, reg: &mut Registry) {
+        let mut run = self.queue_run();
+        if !run.running {
+            return;
+        }
+        let all = match self.store.list() {
+            Ok(all) => all,
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the download queue");
+                return;
+            }
+        };
+        let mut members: Vec<Download> = all
+            .into_iter()
+            .filter(|d| d.queue.as_deref() == Some(DEFAULT_QUEUE))
+            .collect();
+        if members
+            .iter()
+            .any(|d| d.state == DownloadState::Queued || d.state.is_active())
+        {
+            return;
+        }
+        // The list is newest first.
+        let next = members.iter().rposition(|d| {
+            matches!(d.state, DownloadState::Paused | DownloadState::Failed) && !run.started.contains(&d.id)
+        });
+        if let Some(i) = next {
+            let mut d = members.swap_remove(i);
+            run.started.insert(d.id.clone());
+            self.enqueue(reg, &mut d);
+        }
     }
 
     fn work_dir(&self, id: &str) -> PathBuf {
@@ -659,6 +1022,12 @@ impl Inner {
             _ => {}
         }
         engine::discard(&self.store, id).await;
+    }
+
+    fn emit_removed(&self, id: &str) {
+        let _ = self
+            .events
+            .send(CoreEvent::DownloadRemoved { id: id.to_string() });
     }
 
     fn emit_updated(&self, d: &Download) {
@@ -695,7 +1064,9 @@ impl Inner {
     /// proxy, whose connections no verified download shares.
     async fn client(&self, ignore_certificate_errors: bool) -> Result<reqwest::Client> {
         if ignore_certificate_errors {
-            return http::client(&self.settings.read().await.proxy, true);
+            // Under the guard, so a proxy change can't pair this proxy with another's login.
+            let settings = self.settings.read().await;
+            return http::client(&settings, self.proxy_login().as_ref(), true);
         }
         Ok(self
             .client
@@ -784,8 +1155,12 @@ impl Inner {
         if self.closed.load(Ordering::SeqCst) {
             return;
         }
-        let max = self.settings.read().await.max_concurrent.clamp(1, 10) as usize;
+        let (max, prevent_sleep) = {
+            let s = self.settings.read().await;
+            (s.max_concurrent.clamp(1, 10) as usize, s.prevent_sleep)
+        };
         let mut reg = self.registry.lock().await;
+        self.advance_queue(&mut reg);
         while reg.jobs.len() < max && !self.closed.load(Ordering::SeqCst) {
             let Some(id) = reg.queue.pop_front() else { break };
             let (stop_tx, stop_rx) = oneshot::channel();
@@ -798,6 +1173,29 @@ impl Inner {
                 },
             );
             tokio::spawn(Arc::clone(self).run_job(id, stop_rx, done_tx));
+        }
+        // Every job's end kicks the scheduler, so this sees the last one go.
+        self.stay_awake(prevent_sleep && !reg.jobs.is_empty());
+    }
+
+    /// Hold or release the Mac's idle-sleep assertion.
+    fn stay_awake(&self, on: bool) {
+        let mut awake = self
+            .awake
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !on {
+            *awake = None;
+        } else if awake.is_none() {
+            match keepawake::Builder::default()
+                .idle(true)
+                .reason("Downloading")
+                .app_name("Gravix")
+                .create()
+            {
+                Ok(held) => *awake = Some(held),
+                Err(e) => tracing::warn!(error = %e, "could not keep the Mac awake"),
+            }
         }
     }
 
@@ -967,10 +1365,7 @@ impl Inner {
     /// Run yt-dlp for one download until it finishes, fails or is stopped.
     async fn execute_media(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
         let tools = self.tools.read().await.clone();
-        let (cookies, proxy) = {
-            let s = self.settings.read().await;
-            (s.cookies_from_browser.clone(), s.proxy.clone())
-        };
+        let (cookies, proxy) = self.yt_dlp_options().await;
         if let Err(e) = check_tools(&tools, &d.format) {
             return Outcome::Failed(e);
         }
@@ -981,23 +1376,28 @@ impl Inner {
         if let Err(e) = tokio::fs::create_dir_all(work.join(FINAL_SUBDIR)).await {
             return Outcome::Failed(e.into());
         }
+        let login = ytdlp::page_login(&self.page_logins, &d.url).await;
         let argv = download_args(
             &DownloadSpec {
                 url: &d.url,
                 format: &d.format,
                 resolved_format: d.resolved_format.as_deref(),
                 work_dir: &work,
-                filename: d.filename.as_deref(),
                 cookies_from_browser: cookies.as_deref(),
-                proxy: proxy.yt_dlp_value(),
+                proxy: proxy.as_deref(),
+                login: login.as_ref(),
                 ignore_certificate_errors: d.ignore_certificate_errors,
             },
             &tools,
         );
-        let mut child = match process::command(program, &argv, &tools.child_path()).spawn() {
-            Ok(child) => child,
-            Err(e) => return Outcome::Failed(spawn_error("yt-dlp", &e)),
-        };
+        let cmd = process::command(program, &argv, &tools.child_path());
+        let mut child =
+            match process::spawn_with_input(cmd, stdin_config(proxy.as_deref(), login.as_ref()).as_deref())
+                .await
+            {
+                Ok(child) => child,
+                Err(e) => return Outcome::Failed(spawn_error("yt-dlp", &e)),
+            };
         let pgid = child.id().unwrap_or_default();
         if let Err(e) = self.store.set_pid(&d.id, Some(pgid)) {
             tracing::warn!(id = %d.id, error = %e, "could not record pid");
@@ -1036,11 +1436,11 @@ impl Inner {
         match status {
             Ok(s) if s.success() => match run.file.or_else(|| find_file(&work.join(FINAL_SUBDIR))) {
                 Some(file) => {
-                    let name = file
+                    let produced = file
                         .file_name()
                         .map(|n| n.to_string_lossy().into_owned())
                         .unwrap_or_else(|| "download".into());
-                    Outcome::Completed(file, name)
+                    Outcome::Completed(file, final_name(d.filename.as_deref(), &produced))
                 }
                 None => Outcome::Failed(CoreError::new(
                     ErrorCode::Unknown,
@@ -1198,10 +1598,21 @@ fn route(probe: &Result<Probe>, format: &FormatChoice) -> Option<Target> {
 
 /// Why a link behind a site's login can't go to yt-dlp, which never gets
 /// the login: none is saved (or it was refused), or the answer isn't the
-/// plain file `target` says the engine would take.
+/// plain file `target` says the engine would take. A proxy that wants a
+/// login fails too: yt-dlp would meet the same proxy.
 fn login_error(probe: &Result<Probe>, target: Option<Target>) -> Option<CoreError> {
     match probe {
-        Err(e) if e.code == ErrorCode::CredentialsRequired => Some(e.clone()),
+        Err(e)
+            if matches!(
+                e.code,
+                ErrorCode::CredentialsRequired | ErrorCode::ProxyLoginRequired
+            ) =>
+        {
+            Some(e.clone())
+        }
+        Ok(p) if p.status == reqwest::StatusCode::PROXY_AUTHENTICATION_REQUIRED => {
+            Some(http::proxy_login_required())
+        }
         Ok(p) if p.logged_in => Some(match target {
             None => http::status_error(p.status),
             Some(_) => CoreError::new(
@@ -1211,6 +1622,22 @@ fn login_error(probe: &Result<Probe>, target: Option<Target>) -> Option<CoreErro
         }),
         _ => None,
     }
+}
+
+/// A manual proxy's [`proxy_key`]; `None` for the system's, none, or one the
+/// check refuses (which is never used).
+fn manual_proxy_key(proxy: &ProxySetting) -> Option<String> {
+    match proxy {
+        ProxySetting::Manual { url } => http::check_proxy(url).ok().map(|u| proxy_key(&u)),
+        _ => None,
+    }
+}
+
+fn no_manual_proxy() -> CoreError {
+    CoreError::new(
+        ErrorCode::InvalidSettings,
+        "a proxy login needs a manual proxy in the settings",
+    )
 }
 
 /// The macOS Keychain, for remembered logins; elsewhere, and should it fail
@@ -1321,24 +1748,7 @@ fn move_blocking(src: &Path, dest_dir: &Path, name: &str) -> Result<(PathBuf, u6
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e.into()),
         }
-        return match std::fs::rename(src, &target) {
-            Ok(()) => Ok((target, size)),
-            Err(e) if is_cross_device(&e) => match std::fs::copy(src, &target) {
-                Ok(_) => {
-                    let _ = std::fs::remove_file(src);
-                    Ok((target, size))
-                }
-                Err(e) => {
-                    // Don't leave a truncated file in the user's folder.
-                    let _ = std::fs::remove_file(&target);
-                    Err(e.into())
-                }
-            },
-            Err(e) => {
-                let _ = std::fs::remove_file(&target);
-                Err(e.into())
-            }
-        };
+        return engine::move_onto(src, &target).map(|()| (target, size));
     }
     Err(CoreError::new(
         ErrorCode::Io,
@@ -1400,10 +1810,6 @@ fn file_progress(
         connections: Some(connections),
         segments: Some(segments),
     }
-}
-
-fn is_cross_device(e: &std::io::Error) -> bool {
-    e.kind() == std::io::ErrorKind::CrossesDevices
 }
 
 #[cfg(test)]

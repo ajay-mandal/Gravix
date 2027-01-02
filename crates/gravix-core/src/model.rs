@@ -122,7 +122,8 @@ pub enum ProxySetting {
     None,
     /// This proxy: `http://`, `https://`, `socks5://` or `socks5h://` (the proxy
     /// resolves host names) with a host and a port, e.g. `socks5h://127.0.0.1:1080`.
-    /// A user name or password is refused until they can be kept in the Keychain.
+    /// A user name or password in the URL is refused: they are the proxy's
+    /// login, saved apart (`Manager::save_proxy_credentials`).
     Manual {
         /// The proxy's URL.
         url: String,
@@ -203,7 +204,14 @@ pub struct DownloadOptions {
     /// another site's), as after a `certificate` error. Kept with the download.
     #[ts(optional)]
     pub ignore_certificate_errors: Option<bool>,
+    /// "Download later": add it to the download queue, paused, instead of
+    /// starting it. It runs when the queue is started, or when resumed.
+    #[ts(optional)]
+    pub later: Option<bool>,
 }
+
+/// The one download queue ("Download later"), as `Download::queue` names it.
+pub const DEFAULT_QUEUE: &str = "default";
 
 /// One download, as stored and as shown in the UI.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
@@ -250,6 +258,10 @@ pub struct Download {
     /// until then), then this turns false.
     #[serde(default)]
     pub folder_pending: bool,
+    /// The queue it was added to (`"default"`, the only one), or `null`. A
+    /// started queue runs its paused and failed members one at a time.
+    #[serde(default)]
+    pub queue: Option<String>,
     /// Final file, set when completed.
     pub file_path: Option<String>,
     /// Lifecycle state.
@@ -292,6 +304,7 @@ impl Download {
             ignore_certificate_errors: false,
             category: None,
             folder_pending: false,
+            queue: None,
             file_path: None,
             state,
             error: None,
@@ -370,6 +383,11 @@ pub enum CoreEvent {
         /// One entry per download that changed since the last batch.
         updates: Vec<ProgressUpdate>,
     },
+    /// The download queue was started or stopped.
+    QueueChanged {
+        /// Whether it now runs its members.
+        running: bool,
+    },
 }
 
 /// User settings, persisted in the database.
@@ -383,12 +401,19 @@ pub struct Settings {
     pub max_concurrent: u32,
     /// Connections per file download, 1–32.
     pub max_segments: u32,
+    /// Seconds a file download's connection may stay silent before it is
+    /// dropped and retried (XDM's "timeout"), 0–3600; 0 = never. A change
+    /// applies from each download's next start.
+    pub network_timeout: u32,
     /// Total download speed limit in KiB/s across all file downloads; 0 = no limit.
     /// Applies at once to running downloads. yt-dlp downloads are not limited.
     pub speed_limit: u64,
     /// A finished download replaces a file of the same name instead of taking
     /// a numbered name (XDM's "overwrite existing file").
     pub overwrite_existing: bool,
+    /// Keep the Mac from idle sleep while any download runs (XDM's "keep the
+    /// system awake"). The display may still sleep.
+    pub prevent_sleep: bool,
     /// The proxy for every download. A change applies from each download's next start.
     pub proxy: ProxySetting,
     /// Put each download without an `outputDir` of its own in its category's
@@ -420,8 +445,10 @@ impl Default for Settings {
             download_dir,
             max_concurrent: 3,
             max_segments: 8,
+            network_timeout: 60,
             speed_limit: 0,
             overwrite_existing: false,
+            prevent_sleep: true,
             proxy: ProxySetting::System,
             sort_by_category: false,
             category_folders: CategoryFolders::default(),
