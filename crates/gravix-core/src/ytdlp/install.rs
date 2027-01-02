@@ -345,14 +345,18 @@ async fn prune(tool: &Tool, bin: &Path, keep: &[Option<String>]) {
     }
 }
 
-#[cfg(unix)]
+// One function with both bodies, so cargo-mutants on macOS sees one `link`
+// whose mutant the tests catch, not a second that isn't compiled there.
 fn link(target: &Path, at: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(target, at)
-}
-
-#[cfg(not(unix))]
-fn link(_target: &Path, _at: &Path) -> std::io::Result<()> {
-    Err(std::io::ErrorKind::Unsupported.into())
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, at)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (target, at);
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 #[cfg(test)]

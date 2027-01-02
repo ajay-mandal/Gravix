@@ -323,24 +323,29 @@ pub fn run() {
                 .map(|a| a.to_string_lossy().into_owned());
             let _ = launches.send((LaunchRequest::parse(own), true));
             spawn_launches(app.handle().clone(), received);
-            app.run(|handle, event| match event {
-                RunEvent::Exit => {
-                    if let Some(manager) = handle.try_state::<Manager>() {
-                        // Pause every download so no yt-dlp outlives the app.
-                        tauri::async_runtime::block_on(manager.inner().clone().shutdown());
-                    }
-                }
-                // The Dock icon shows a window hidden by `-m` (there is no tray yet).
-                #[cfg(target_os = "macos")]
-                RunEvent::Reopen { .. } => show_main_window(handle),
-                _ => {}
-            });
+            app.run(on_run_event);
         }
         Err(e) => {
             tracing::error!("Gravix failed to start: {e}");
             eprintln!("Gravix failed to start: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+/// What the app does as its event loop runs.
+fn on_run_event<R: Runtime>(handle: &AppHandle<R>, event: RunEvent) {
+    match event {
+        RunEvent::Exit => {
+            if let Some(manager) = handle.try_state::<Manager>() {
+                // Pause every download so no yt-dlp outlives the app.
+                tauri::async_runtime::block_on(manager.inner().clone().shutdown());
+            }
+        }
+        // The Dock icon shows a window hidden by `-m` (there is no tray yet).
+        #[cfg(target_os = "macos")]
+        RunEvent::Reopen { .. } => show_main_window(handle),
+        _ => {}
     }
 }
 
@@ -1145,6 +1150,42 @@ mod tests {
             &LaunchRequest::parse(["-u", "https://e.test/a.zip"]),
             true,
         ));
+
+        assert!(app.try_state::<Manager>().is_none());
+    }
+
+    #[test]
+    fn quitting_pauses_a_running_download() {
+        let h = harness();
+        let seen = record(&h, &[events::DOWNLOAD_UPDATED]);
+        let resource = server::Resource {
+            delay: Duration::from_millis(200),
+            ..server::Resource::new(1_000_000)
+        };
+        let url = h.server.file("/long.zip", resource);
+        let out = h.dir.path().join("out").to_string_lossy().into_owned();
+        let args = json!({ "url": url, "options": { "outputDir": out } });
+        let id = invoke(&h, "start_download", args).unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        wait_until(&seen, |(_, d)| {
+            d["id"] == id.as_str() && d["state"] == "downloading"
+        });
+
+        on_run_event(h.app.handle(), RunEvent::Exit);
+
+        let download = invoke(&h, "get_download", json!({ "id": id })).unwrap();
+        assert_eq!(download["state"], json!("paused"));
+    }
+
+    #[test]
+    fn quitting_before_the_manager_is_attached_is_quiet() {
+        let app = with_commands(mock_builder())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+
+        on_run_event(app.handle(), RunEvent::Exit);
 
         assert!(app.try_state::<Manager>().is_none());
     }
