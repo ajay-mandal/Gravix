@@ -2,12 +2,13 @@
 
 Desktop download manager for macOS (Windows later), built with Tauri 2 (Rust backend, web frontend).
 It began as a planned rewrite of Xtreme Download Manager (XDM, Java/Swing). XDM's source is at
-`~/Desktop/projects/open-source/xdm` for reference only.
+https://github.com/subhra74/xdm, for reference only; use a local checkout of it if there is one.
 
 ## Where things are decided
 - `docs/migration/MIGRATION_PLAN.md`: the overall plan, feature decisions (§3), phases, open decisions D1–D9.
 - `docs/migration/phase-1-backend-plan.md`: phase 1, the backend core and Tauri API (done).
 - `docs/migration/phase-2-engine-plan.md`: the current phase, the segmented HTTP engine ported from XDM. Follow it, and update it when a decision changes.
+- `docs/migration/phase-5-extension-design.md`: the browser extension's design (Penpot page 08) and the protocol gaps it found.
 - `docs/architecture/`: how the core and the engine work, with diagrams. Update it when the engine's design changes.
 - `docs/api/api.md`: the command/event contract for the frontend. Update it with any command, event or type change.
 
@@ -54,7 +55,7 @@ Tests run with shortened timers (`cfg!(test)`: backoff a tenth, offline limit 6 
 - External tools run as an argv array with `--ignore-config`, with the URL after `--`. Never build shell strings.
 - Stop child processes by process group (SIGTERM, then SIGKILL after 3 s), never just the parent pid.
 - Never store expiring media URLs; store the page URL and the resolved format IDs. The engine's redirected URL lives in memory for one run only.
-- yt-dlp, ffmpeg and Deno come from the developer's machine for now (Homebrew). Bundling them is a later phase.
+- ffmpeg comes from the developer's machine for now (Homebrew); bundling it is a later phase. yt-dlp and Deno too, unless `install_yt_dlp` (CLI `update-yt-dlp`, which installs both) put them in the data folder's `bin`, which wins over PATH.
 - Keep each change to its task; note wider ideas in the plan docs instead of implementing them.
 - Work on `development`. One task, one commit: when a task is done and checked ("Checking the tests"), commit it before starting the next, so each diff stays small. Push only when asked.
 - Licence: GPL-3.0-or-later, as a derivative of XDM, whose GPL has no version limit; version 3 is the one compatible with the Apache-2.0 dependencies (migration plan D1, `LICENSE`, README "Origin and licence"). `cargo deny check licenses` (`deny.toml`) must pass for every new dependency. Files ported from XDM start with an SPDX line and a "Ported from XDM" header naming the XDM files; keep them, and add one to any file newly ported from XDM.

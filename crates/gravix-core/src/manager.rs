@@ -23,11 +23,12 @@ use crate::credentials::{Credentials, Logins, parse_origin, proxy_key};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::http::engine::{self, FileJob};
 use crate::http::{self, Limiter, Probe, Target};
+use crate::launch::LaunchRequest;
 use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
     Category, CategoryFolders, CoreEvent, DEFAULT_QUEUE, Download, DownloadKind, DownloadOptions,
     DownloadState, FileInfo, FormatChoice, MediaInfo, MediaKind, ProgressUpdate, ProxySetting,
-    SegmentProgress, Settings, ToolsStatus,
+    SegmentProgress, Settings, ToolsStatus, YtDlpUpdate,
 };
 use crate::process;
 use crate::progress::ProgressTracker;
@@ -36,11 +37,11 @@ use crate::tools::ToolPaths;
 use crate::url::normalize_link;
 use crate::ytdlp::args::{DownloadSpec, FINAL_SUBDIR, download_args, final_name, needs_ffmpeg, stdin_config};
 use crate::ytdlp::parse::{Line, classify_error, parse_line};
-use crate::ytdlp::{self, require_yt_dlp, spawn_error};
+use crate::ytdlp::{self, install, require_yt_dlp, spawn_error};
 
 const DB_FILE: &str = "gravix.db";
 const LOCK_FILE: &str = "gravix.lock";
-/// App-managed tools folder, searched before PATH (empty in phase 1).
+/// App-managed tools folder, searched before PATH: the yt-dlp Gravix installs.
 const BIN_DIR: &str = "bin";
 /// Per-download work folders.
 const TMP_DIR: &str = "tmp";
@@ -106,6 +107,11 @@ struct Inner {
     pending: StdMutex<BTreeMap<String, ProgressUpdate>>,
     kick: Arc<Notify>,
     closed: AtomicBool,
+    /// Where a tool's releases are fetched from, by its link name, when not
+    /// from its [`install::Tool::releases`].
+    releases: StdMutex<HashMap<&'static str, String>>,
+    /// Held while yt-dlp and Deno are installed, one install at a time.
+    installing: Mutex<()>,
     /// Held for the manager's lifetime: one owner per data folder.
     _lock: File,
 }
@@ -243,6 +249,8 @@ impl Manager {
             pending: StdMutex::new(BTreeMap::new()),
             kick: Arc::clone(&kick),
             closed: AtomicBool::new(false),
+            releases: StdMutex::new(HashMap::new()),
+            installing: Mutex::new(()),
             _lock: lock,
         });
         tokio::spawn(scheduler(Arc::downgrade(&inner), kick));
@@ -273,6 +281,105 @@ impl Manager {
         resolved.status().await
     }
 
+    /// Install the latest yt-dlp in the data folder, checked against the
+    /// release's SHA-256 sums, and use it from now on: it is searched before
+    /// PATH. Nothing changes when it is the latest already, or on a failure.
+    /// The latest Deno, yt-dlp's JavaScript runtime for YouTube, is installed
+    /// the same way at the same time, unless settings name a Deno path; a
+    /// failed Deno install is logged, and the Deno in use stays. The new
+    /// yt-dlp is used as soon as it is in; the call returns when both are.
+    ///
+    /// # Errors
+    /// `InvalidState` after shutdown; `InvalidSettings` while settings name a
+    /// yt-dlp path, which would still win; `Network`, `Timeout` and the
+    /// other download errors from GitHub; `Unavailable` when the release
+    /// lacks the macOS build or its checksum; `Network` when the download
+    /// doesn't match it; `Io`.
+    pub async fn install_yt_dlp(&self) -> Result<ToolsStatus> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let overridden = inner
+            .settings
+            .read()
+            .await
+            .yt_dlp_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        if overridden {
+            return Err(CoreError::new(
+                ErrorCode::InvalidSettings,
+                "a yt-dlp path is set in settings; clear it to use the yt-dlp Gravix installs",
+            ));
+        }
+        let own_deno = inner
+            .settings
+            .read()
+            .await
+            .deno_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
+        let _installing = inner.installing.lock().await;
+        let client = inner.client(false).await?;
+        let (yt_dlp, deno) = tokio::join!(
+            async {
+                inner.install_latest(&client, &install::YT_DLP).await?;
+                // In use at once, not after Deno's download.
+                self.refresh_tools().await;
+                Ok::<(), CoreError>(())
+            },
+            async {
+                if own_deno {
+                    Ok(())
+                } else {
+                    inner.install_latest(&client, &install::DENO).await
+                }
+            }
+        );
+        if let Err(e) = deno {
+            tracing::warn!(code = ?e.code, "could not install Deno: {}", e.message);
+        }
+        let status = self.refresh_tools().await;
+        yt_dlp.map(|()| status)
+    }
+
+    /// The latest yt-dlp release, and whether it is newer than the yt-dlp in use.
+    ///
+    /// # Errors
+    /// `InvalidState` after shutdown; `Network`, `Timeout` and the other
+    /// download errors from GitHub.
+    pub async fn check_yt_dlp_update(&self) -> Result<YtDlpUpdate> {
+        let inner = &self.inner;
+        inner.ensure_open()?;
+        let client = inner.client(false).await?;
+        let latest =
+            install::latest_version(&client, &install::YT_DLP, &inner.releases(&install::YT_DLP)).await?;
+        let tools = inner.tools.read().await.clone();
+        let bin = inner.data_dir.join(BIN_DIR);
+        let managed = tools.yt_dlp.as_deref() == Some(bin.join(install::YT_DLP.link).as_path())
+            && install::is_installed(&install::YT_DLP, &bin);
+        let installed = tools.status().await.yt_dlp.and_then(|t| t.version);
+        Ok(YtDlpUpdate {
+            update_available: installed.as_deref().is_none_or(|v| install::is_newer(&latest, v)),
+            latest,
+            installed,
+            managed,
+        })
+    }
+
+    /// Fetch yt-dlp's releases from `url` instead of GitHub. For tests, which
+    /// must never reach a real host.
+    #[doc(hidden)]
+    pub fn use_yt_dlp_releases(&self, url: &str) {
+        self.inner.use_releases(&install::YT_DLP, url);
+    }
+
+    /// Fetch Deno's releases from `url` instead of GitHub. For tests, which
+    /// must never reach a real host.
+    #[doc(hidden)]
+    pub fn use_deno_releases(&self, url: &str) {
+        self.inner.use_releases(&install::DENO, url);
+    }
+
     /// Title, formats and (for playlists) entries of a page; name, size and
     /// resume support of a plain file (`kind: file`). Audio and video files
     /// are described by yt-dlp, so audio-only choices stay available; without
@@ -299,7 +406,7 @@ impl Manager {
         if let Some(e) = login_error(&probe, probe.as_ref().ok().and_then(|p| p.target(false))) {
             return Err(e);
         }
-        let (cookies, proxy) = self.inner.yt_dlp_options().await;
+        let (cookies, proxy, network_timeout) = self.inner.yt_dlp_options().await;
         ytdlp::fetch_metadata(
             &url,
             &tools,
@@ -307,6 +414,7 @@ impl Manager {
             proxy.as_deref(),
             &self.inner.page_logins,
             ignore_certificate_errors,
+            network_timeout,
         )
         .await
     }
@@ -391,6 +499,22 @@ impl Manager {
         drop(reg);
         inner.kick.notify_one();
         Ok(download)
+    }
+
+    /// Start the download a launch asks for (`-u`, named by `-o`), if any.
+    /// There is no new-download window yet, so it starts with or without
+    /// `-q`.
+    ///
+    /// # Errors
+    /// As [`Manager::start_download`].
+    pub async fn start_launch(&self, request: &LaunchRequest) -> Result<Option<Download>> {
+        let Some(url) = request.url.as_deref() else {
+            return Ok(None);
+        };
+        let download_dir = self.inner.settings.read().await.download_dir.clone();
+        self.start_download(url, request.download_options(&download_dir))
+            .await
+            .map(Some)
     }
 
     /// Stop a queued or running download, keeping partial data.
@@ -936,11 +1060,34 @@ impl Inner {
             .clone()
     }
 
-    /// yt-dlp's `--cookies-from-browser` and proxy, with the proxy's login.
-    async fn yt_dlp_options(&self) -> (Option<String>, Option<String>) {
+    /// yt-dlp's `--cookies-from-browser`, proxy (with the proxy's login) and
+    /// the `networkTimeout` setting.
+    async fn yt_dlp_options(&self) -> (Option<String>, Option<String>, u32) {
         let s = self.settings.read().await;
         let proxy = http::yt_dlp_proxy(&s.proxy, self.proxy_login().as_ref());
-        (s.cookies_from_browser.clone(), proxy)
+        (s.cookies_from_browser.clone(), proxy, s.network_timeout)
+    }
+
+    fn releases(&self, tool: &install::Tool) -> String {
+        self.releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(tool.link)
+            .map_or_else(|| tool.releases.to_owned(), String::clone)
+    }
+
+    fn use_releases(&self, tool: &install::Tool, url: &str) {
+        self.releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tool.link, url.to_owned());
+    }
+
+    /// Install `tool`'s latest release in the data folder's `bin`.
+    async fn install_latest(&self, client: &reqwest::Client, tool: &install::Tool) -> Result<()> {
+        let releases = self.releases(tool);
+        let version = install::latest_version(client, tool, &releases).await?;
+        install::install(client, tool, &releases, &self.data_dir.join(BIN_DIR), &version).await
     }
 
     fn ensure_open(&self) -> Result<()> {
@@ -1365,7 +1512,7 @@ impl Inner {
     /// Run yt-dlp for one download until it finishes, fails or is stopped.
     async fn execute_media(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
         let tools = self.tools.read().await.clone();
-        let (cookies, proxy) = self.yt_dlp_options().await;
+        let (cookies, proxy, network_timeout) = self.yt_dlp_options().await;
         if let Err(e) = check_tools(&tools, &d.format) {
             return Outcome::Failed(e);
         }
@@ -1387,6 +1534,7 @@ impl Inner {
                 proxy: proxy.as_deref(),
                 login: login.as_ref(),
                 ignore_certificate_errors: d.ignore_certificate_errors,
+                network_timeout,
             },
             &tools,
         );
@@ -1824,6 +1972,27 @@ mod tests {
         assert!(keychain().is_some());
     }
 
+    /// Each tool's releases come from its GitHub page unless a test points
+    /// that tool elsewhere.
+    #[tokio::test]
+    async fn releases_come_from_github_unless_pointed_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins: Arc<keyring_core::CredentialStore> = keyring_core::mock::Store::new().unwrap();
+        let manager = Manager::open_with(dir.path(), Some(logins)).await.unwrap();
+        manager.use_deno_releases("http://127.0.0.1:1/deno");
+
+        assert_eq!(
+            (
+                manager.inner.releases(&install::YT_DLP),
+                manager.inner.releases(&install::DENO)
+            ),
+            (
+                "https://github.com/yt-dlp/yt-dlp/releases".to_owned(),
+                "http://127.0.0.1:1/deno".to_owned()
+            )
+        );
+    }
+
     #[rstest::rstest]
     #[case::half_done(500, Some(1000), Some(50.0))]
     #[case::total_zero(0, Some(0), None)]
@@ -2003,15 +2172,16 @@ mod tests {
             let work = dir.path().join("work");
             std::fs::create_dir_all(&work).unwrap();
             std::fs::create_dir_all(&data).unwrap();
+            // A copy: the fake logs its runs beside itself.
+            let fake = dir.path().join("yt-dlp");
+            std::fs::copy(FAKE, &fake).unwrap();
             let argv = [
                 "-P".to_string(),
                 format!("temp:{}", work.display()),
                 "--".into(),
                 "https://fake.test/hang".into(),
             ];
-            let child = process::command(Path::new(FAKE), &argv, "/usr/bin:/bin")
-                .spawn()
-                .unwrap();
+            let child = process::command(&fake, &argv, "/usr/bin:/bin").spawn().unwrap();
             let pids_file = work.join("pids");
             let pids = tokio::time::timeout(Duration::from_secs(10), async {
                 loop {

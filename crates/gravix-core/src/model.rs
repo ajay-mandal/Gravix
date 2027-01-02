@@ -403,7 +403,8 @@ pub struct Settings {
     pub max_segments: u32,
     /// Seconds a file download's connection may stay silent before it is
     /// dropped and retried (XDM's "timeout"), 0–3600; 0 = never. A change
-    /// applies from each download's next start.
+    /// applies from each download's next start. yt-dlp gets it as
+    /// `--socket-timeout`; it has no "never", so 0 gives it a day.
     pub network_timeout: u32,
     /// Total download speed limit in KiB/s across all file downloads; 0 = no limit.
     /// Applies at once to running downloads. yt-dlp downloads are not limited.
@@ -486,6 +487,22 @@ pub struct ToolsStatus {
     pub deno: Option<ToolInfo>,
     /// True when downloads can run (yt-dlp found).
     pub ready: bool,
+}
+
+/// Whether a newer yt-dlp is out (`check_yt_dlp_update`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct YtDlpUpdate {
+    /// The latest release's version, e.g. "2026.12.12".
+    pub latest: String,
+    /// The version of the yt-dlp in use, if one was found and answered.
+    pub installed: Option<String>,
+    /// True when the yt-dlp in use is the one Gravix installed.
+    pub managed: bool,
+    /// True when `latest` is newer than `installed`, or none was found:
+    /// `install_yt_dlp` would change something.
+    pub update_available: bool,
 }
 
 /// What a URL points at.

@@ -23,6 +23,7 @@ mod categories;
 mod credentials;
 mod error;
 mod http;
+mod launch;
 mod lifecycle;
 mod manager;
 mod model;
@@ -42,11 +43,12 @@ mod test_server;
 mod test_tls;
 
 pub use error::{CoreError, ErrorCode, Result};
+pub use launch::LaunchRequest;
 pub use manager::{Manager, read_downloads};
 pub use model::{
     AudioFormat, Category, CategoryFolders, CoreEvent, DEFAULT_QUEUE, Download, DownloadKind,
     DownloadOptions, DownloadState, FileInfo, FormatChoice, MediaFormat, MediaInfo, MediaKind, PlaylistEntry,
-    ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolInfo, ToolsStatus,
+    ProgressUpdate, ProxySetting, SegmentProgress, Settings, ToolInfo, ToolsStatus, YtDlpUpdate,
 };
 
 /// Event names the desktop app emits to the frontend, one per [`CoreEvent`] variant.

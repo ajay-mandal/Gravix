@@ -1,10 +1,17 @@
 # cargo-mutants settings (see CLAUDE.md, "Checking the tests").
 test_tool = "nextest"
 
-# Mutants that change nothing, each with its reason.
+# Mutants left out, each with its reason: it changes nothing, or no test can run it.
 exclude_re = [
     # The offline limit is timed on the real monotonic clock (std Instant):
     # `<` and `<=` differ only when the elapsed time equals the limit to the
     # nanosecond, which no run or test can arrange.
     "replace < with <= in wait_for_an_answer",
+    # The desktop app's entry point starts the real event loop and window,
+    # which no test can run; what it does is tested through its parts.
+    'src-tauri/src/lib\.rs:.*replace run with \(\)',
+    # Showing the window: Tauri's mock runtime, the only one tests can use,
+    # makes show() a no-op and reports every window visible.
+    'src-tauri/src/lib\.rs:.*delete match arm RunEvent::Reopen',
+    'src-tauri/src/lib\.rs:.*replace show_main_window with \(\)',
 ]

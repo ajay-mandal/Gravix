@@ -1,6 +1,7 @@
 //! yt-dlp: argument building, output parsing, and metadata fetching.
 
 pub(crate) mod args;
+pub(crate) mod install;
 pub(crate) mod parse;
 
 use std::path::Path;
@@ -26,7 +27,7 @@ pub(crate) fn require_yt_dlp(tools: &ToolPaths) -> Result<&Path> {
     tools.yt_dlp.as_deref().ok_or_else(|| {
         CoreError::new(
             ErrorCode::ToolMissing,
-            "yt-dlp was not found; install it (brew install yt-dlp) or set its path",
+            "yt-dlp was not found; let Gravix install it, or set its path",
         )
     })
 }
@@ -57,6 +58,7 @@ pub(crate) async fn fetch_metadata(
     proxy: Option<&str>,
     page_logins: &Logins,
     ignore_certificate_errors: bool,
+    network_timeout: u32,
 ) -> Result<MediaInfo> {
     let login = page_login(page_logins, url).await;
     let json = run_json(
@@ -66,6 +68,7 @@ pub(crate) async fn fetch_metadata(
         proxy,
         login.as_ref(),
         ignore_certificate_errors,
+        network_timeout,
     )
     .await?;
     let info = parse::parse_media_info(&json)?;
@@ -87,6 +90,7 @@ pub(crate) async fn fetch_metadata(
                         proxy,
                         login.as_ref(),
                         ignore_certificate_errors,
+                        network_timeout,
                     )
                     .await?,
                 )
@@ -110,9 +114,18 @@ async fn run_json(
     proxy: Option<&str>,
     login: Option<&Credentials>,
     ignore_certificate_errors: bool,
+    network_timeout: u32,
 ) -> Result<Value> {
     let program = require_yt_dlp(tools)?;
-    let argv = args::metadata_args(url, tools, cookies, proxy, login, ignore_certificate_errors);
+    let argv = args::metadata_args(
+        url,
+        tools,
+        cookies,
+        proxy,
+        login,
+        ignore_certificate_errors,
+        network_timeout,
+    );
     let cmd = process::command(program, &argv, &tools.child_path());
     let mut child = process::spawn_with_input(cmd, args::stdin_config(proxy, login).as_deref())
         .await

@@ -48,6 +48,8 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 | `stop_queue` | none | `null` | `invalid_state` (after shutdown), `storage` |
 | `queue_running` | none | `boolean` | none |
 | `tools_status` | `refresh?: boolean` | `ToolsStatus` | none |
+| `install_yt_dlp` | none | `ToolsStatus` | `invalid_state` (after shutdown), `invalid_settings`, `network`, `timeout`, `unavailable`, `io` |
+| `check_yt_dlp_update` | none | `YtDlpUpdate` | `invalid_state` (after shutdown), `network`, `timeout`, `unavailable` |
 
 ### Notes per command
 
@@ -89,6 +91,17 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 - **`set_speed_limit`** works in any state. A running file download follows at once (and a `download-updated` event carries the new value); otherwise it applies from the next start. yt-dlp downloads are not limited.
 - **`start_queue`, `stop_queue`, `queue_running`**: the download queue (XDM's default queue). A started queue runs its members (`Download.queue` is `"default"`) that are `paused` or `failed`, one at a time and oldest first, whatever `maxConcurrent` allows; other downloads keep their own slots. A member runs once per start: one that fails, or that the user pauses, isn't started again until the queue is. Members added while it runs join it. Resuming a member by hand runs it at once, and the queue waits for it. `stop_queue` pauses the members that are queued or running. The queue is stopped at each launch, and its members keep their place. Starting a started queue, or stopping a stopped one, changes nothing and sends no event.
 - **`tools_status`**: `ready: false` means yt-dlp is missing and nothing can download. A missing `ffmpeg` blocks formats that merge or convert; a missing `deno` weakens YouTube support.
+- **`install_yt_dlp`** downloads the latest yt-dlp release's macOS build from GitHub, checks it against the release's `SHA2-256SUMS`, and installs it in the data folder's `bin`, which is searched before PATH (so it is used instead of a Homebrew yt-dlp). It is the install and the update: when the latest is installed already, nothing is downloaded. On any failure the yt-dlp in use stays as it was. It takes a while (about 55 MB), and sends no progress events yet. `invalid_settings` while settings name a `ytDlpPath`, which would still win; `network` also when the download doesn't match its checksum; `unavailable` when the release lacks the build or its checksum. Call it when `tool_missing` or `ready: false` says yt-dlp is missing, or when `check_yt_dlp_update` says an update is available. It installs the latest Deno (yt-dlp's JavaScript runtime for YouTube, about 40 MB) the same way at the same time, from Deno's GitHub releases, checked against the `.sha256sum` beside its build; it is then used before any other Deno. Not when settings name a `denoPath`. A failed Deno install doesn't fail the call: the Deno in use stays, and `ToolsStatus.deno` shows which one it is. The new yt-dlp is used as soon as it is in; the call returns once both installs are done.
+- **`check_yt_dlp_update`** reads the latest release's version (`latest`) and compares it with the yt-dlp in use (`installed`, `null` if none answered). `managed` is true when the one in use is the one `install_yt_dlp` installed. `updateAvailable` is true when `latest` is newer, or nothing is installed.
+
+## Launch arguments
+
+The app reads XDM's arguments: `-u <url>` downloads a link, `-o <file>` (`--output`) names it, `-q` (`--quiet`) downloads without asking, `-m` keeps the window hidden. A second launch hands its arguments to the running app and exits; the running app acts on them as on its own.
+
+- **`-o`**: the last part is the file name, whose extension gives way to the one the download resolves to (the server's, or yt-dlp's), as for any name the user gives. A folder before it is used as given when absolute, and inside the download folder when relative (XDM's rule; not the working directory). Without a folder, the download goes where any other would, category folders included.
+- **The window** shows unless `-m`; a quiet download handed to the running app doesn't show it either. On macOS the Dock icon shows a hidden window.
+- **The download** starts with or without `-q`: there is no new-download window yet. When there is one, a launch without `-q` should open it instead. `-q` is for that launch only (XDM saved it in its settings). A refused link (`invalid_url`, `tool_missing`, …) is logged with its error code only, since a link can carry a login; no event reports it yet.
+- Not read: XDM's `-i` (Windows installer) and `-s` (screen density). Other arguments are skipped.
 
 ## Events
 
@@ -203,7 +216,7 @@ A file with `resumable: false` (the server doesn't support ranges, or sends no l
 | `downloadDir` | `~/Downloads` | absolute path |
 | `maxConcurrent` | `3` | 1–10; raising it starts queued downloads at once |
 | `maxSegments` | `8` | 1–32 connections per file download; applies to running downloads too (lowering it starts no new connections and stops none) |
-| `networkTimeout` | `60` | 0–3600 seconds a file download's connection may stay silent before it is dropped and opened again (XDM's "timeout"); `0` = never. Applies from each download's next start. yt-dlp keeps its own |
+| `networkTimeout` | `60` | 0–3600 seconds a file download's connection may stay silent before it is dropped and opened again (XDM's "timeout"); `0` = never. Applies from each download's next start. yt-dlp gets it as `--socket-timeout` (connect and read); it has no "never", so `0` gives it a day |
 | `speedLimit` | `0` | KiB/s across all file downloads together, `0` = no limit; applies at once. yt-dlp downloads are not limited |
 | `sortByCategory` | `false` | Put each download without an `outputDir` in its category's folder (XDM's default; off here, as macOS keeps one Downloads folder). Applies to downloads whose folder isn't chosen yet |
 | `categoryFolders` | `{}` | `{ documents?, compressed?, music?, programs?, videos?, other? }`: absolute folders for `sortByCategory`. An unset one is `<base>/Documents`, `<base>/Compressed`, `<base>/Music`, `<base>/Programs` or `<base>/Videos`; `other` is the base itself. The base is the download's folder when it started (`downloadDir` then). A relative folder is refused (`invalid_settings`) |

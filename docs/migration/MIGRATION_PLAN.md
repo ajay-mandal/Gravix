@@ -1,6 +1,6 @@
 # XDM → Tauri migration plan (macOS first, Windows second)
 
-Source analysed: `~/Desktop/projects/open-source/xdm` (Xtreme Download Manager 7.2.11, Java 11 + Swing, commit `29153d1`).
+Source analysed: https://github.com/subhra74/xdm (Xtreme Download Manager 7.2.11, Java 11 + Swing, commit `29153d1`).
 Date: 2027-01-01. Status: plan only, nothing implemented.
 
 ---
@@ -12,7 +12,7 @@ Date: 2027-01-01. Status: plan only, nothing implemented.
 | D1 | **Licence** | **Decided 2027-01-01: GPL-3.0-or-later** (`LICENSE`, README credit to XDM, a "Ported from XDM" header in each ported file). XDM's GPL has no version limit, so GPL-2.0 §9 allows version 3, which Apache-2.0 dependencies (Tauri's `tao`, rustls's `aws-lc-sys`) need; `cargo deny check licenses` (deny.toml) checks every dependency. Originally: keep it **GPL‑2.0** (the "or later" status is unclear: the LICENSE file is plain GPLv2 and only one source file carries an "or later" header). Publish the new app's source. | Porting XDM's algorithms and logic makes the new app a derivative work. If you want closed source, **this plan does not apply**: you would need a clean-room build that doesn't read XDM's code. |
 | D2 | **Name and branding** | New name and icons. Don't ship as "XDM" or "Xtreme Download Manager". | The XDM name, icons, store listings and Chrome extension IDs belong to the original author. |
 | D3 | **Distribution** | Developer ID–signed, notarized DMG plus a Homebrew cask. **Not the Mac App Store.** | The App Store sandbox blocks writing native-messaging manifests into other browsers' folders and running helper binaries (ffmpeg, yt-dlp). GPL also conflicts with App Store terms. |
-| D4 | **Browser extension** | Ship **your own MV3 extension** (Chrome, Edge, Brave, Vivaldi, Opera, Firefox from one codebase) and a new protocol. | Chrome finished removing MV2 extensions from its Web Store in August 2026, and you can't update the original extension IDs anyway. With that, there's no reason to keep the old wire protocol. |
+| D4 | **Browser extension** | Ship **your own MV3 extension** and a new protocol. **Chrome and Firefox first** (decided 2027-01-02); Edge, Brave, Vivaldi and Opera come later from the same Chromium build. | Chrome finished removing MV2 extensions from its Web Store in August 2026, and you can't update the original extension IDs anyway. With that, there's no reason to keep the old wire protocol. |
 | D5 | **Safari** | Out of scope for v1. | It needs a separate Xcode Safari Web Extension target and App Store distribution for the extension. |
 | D6 | **Video sites** | Hand every site-specific extraction to **yt-dlp**. Drop XDM's hand-written YouTube, Facebook, Vimeo and Instagram sniffers. | Those sniffers are from 2017–2020 and almost certainly broken. yt-dlp is maintained daily. |
 | D7 | **Frontend stack** | React + TypeScript + Vite, with TanStack Table/Virtual, Zustand, Radix/shadcn and i18next. | Largest ecosystem for data-table-heavy UI. Svelte or Solid would also work; the estimates barely change. |
@@ -144,14 +144,14 @@ Phase tags: M = Mac MVP, P = full Mac parity, W = Windows phase.
 | Video | Media downloader (youtube-dl `-J` format picker) | **Replace** with yt-dlp | M | yt-dlp needs a JS runtime (Deno) for YouTube; see §6. |
 | Video | Site login (username and password) in the media downloader | Port | M | Passed to yt-dlp through a temp config file, never on argv (4.3). |
 | Video | Convert after download (output format chosen in the video dialog) | Port | P | Uses the converter presets (WP 4.4). |
-| Video | Floating always-on-top "download video" popup | **Redesign** | M/P | The video list moves to the extension popup plus app notifications. An optional always-on-top window comes in P. |
+| Video | Floating always-on-top "download video" popup | **Redesign** | M/P | The video list moves to the extension popup plus app notifications. While a video plays, the extension also shows a "Download video" button at the bottom right of the page, which opens the app's Add download window to pick the quality (decided 2027-01-02; see `phase-5-extension-design.md`). An optional always-on-top window comes in P. |
 | Video | Preview of a partial download (ffmpeg → WebM over localhost) | Defer | P | Reimplement behind a custom Tauri URI scheme, not an open port. |
 | Media | Converter with a 4,635-line device format DB | **Redesign** | P | About 15 curated presets (MP4 H.264/AAC, MP3, M4A, WebM, …) plus a custom mode. |
 | Media | Thumbnails | Port | P | |
 | Media | ffmpeg / youtube-dl runtime installer | **Replace** | M | ffmpeg ships as a signed sidecar. yt-dlp is managed in Application Support with checksum verification. |
 | Browser | Chrome MV2 extension | **Replace** with MV3 | M | |
 | Browser | Firefox extension | Rebuild from the same source | M | |
-| Browser | Edge, Brave, Vivaldi, Opera | Via the Chromium build | M | Edge Add-ons listing in M; the others load from the Chrome Web Store. |
+| Browser | Edge, Brave, Vivaldi, Opera | Via the Chromium build | P | Chrome and Firefox come first (decided 2027-01-02). Later: native-host registration for each and an Edge Add-ons listing; Brave, Vivaldi and Opera load from the Chrome Web Store. Not estimated yet. |
 | Browser | Go native host | **Replace** with a Rust host binary | M | |
 | Browser | HTTP server on 9614 and settings-file polling | **Drop** | – | Native messaging plus a user-only local socket with push updates. |
 | Browser | "Download all links" | Port | P | |
@@ -232,12 +232,15 @@ JSON messages, each with a `v` field:
 - Extension → app: `hello`, `download{url, referrer, headers[], cookies[], filename?, size?, tabTitle?}`, `media{...}`, `links{urls[]}`, `itemSelected{id}`.
 - App → extension: `config{enabled, fileExts, blockedHosts, videoExts, minVideoSize}`, `mediaList{items[]}`.
 
+The extension design (`phase-5-extension-design.md` §7) needs more than this: a way for the popup's on/off switch to change `enabled` (or keep it in the browser), a reply when the app takes a link, the fields of a `mediaList` item, and a `media` message from the in-page video button. Not decided yet.
+
 The host relays both directions. The socket sits in a user-only directory with mode 0600, so no auth token is needed on macOS; Windows uses a named pipe ACL in phase W. Config changes are pushed, with no file polling.
 
 ### 4.5 MV3 takeover design
 - `chrome.downloads.onCreated` checks the filters (extensions, blocked hosts, size). If the download matches: `downloads.cancel` + `erase`, then send the download to the app with cookies (`cookies.getAll`) and the request headers captured by a non-blocking `webRequest.onSendHeaders` (`extraHeaders`).
 - **Known limits:** `blob:`/`data:` URLs, POST-form downloads, and downloads that depend on page state beyond cookies can't be handed off. For these, let the browser download and optionally show a "captured by browser" note.
 - Media detection uses observe-only `webRequest.onHeadersReceived` (content-type, m3u8/mpd extensions). The badge and popup list detected media; picking one sends `media` to the app, which runs yt-dlp or a direct download.
+- A content script on pages the extension can see shows a "Download video" button while a video plays; clicking it sends `media` with the page address and title (`phase-5-extension-design.md` §4).
 - The service worker stays alive while a `connectNative` port is open. Reconnect with backoff on `onDisconnect`, which the old extension didn't handle.
 
 ---
@@ -316,16 +319,16 @@ Estimates are **person-days of one full-time developer already comfortable with 
 | WP | Work | Tag | Days |
 |---|---|---|---|
 | 5.1 | Rust native host: stdio framing, socket relay, app auto-launch, protocol versioning | M | 3–4 |
-| 5.2 | Host manifest registration on macOS (Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Firefox paths); status and "repair" button in Settings | M | 2–3 |
+| 5.2 | Host manifest registration on macOS (Chrome and Firefox paths; the other Chromium browsers come later, §3); status and "repair" button in Settings | M | 2–3 |
 | 5.3 | MV3 extension core: downloads takeover, filters, header capture, cookies, context menu ("Download with …"), on/off toggle, reconnect | M | 5–7 |
-| 5.4 | Media detection and popup list in the extension | M | 3–4 |
+| 5.4 | Media detection, popup list and the in-page video button in the extension (design: `phase-5-extension-design.md`; the days don't include the video button yet) | M | 3–4 |
 | 5.5 | Firefox build from the same source (manifest differences, `browser_specific_settings` id) | M | 2–3 |
 | 5.6 | App side: capture intake, detected media list, dedupe, tab title | M | 2–3 |
-| 5.7 | Store listings and reviews: Chrome Web Store, AMO, Edge Add-ons; privacy policy (cookies are sent to a local app) | M | 2–3 |
+| 5.7 | Store listings and reviews: Chrome Web Store and AMO; privacy policy (cookies are sent to a local app). Edge Add-ons comes later (§3) | M | 2–3 |
 | | **MVP subtotal** | | **19–27** |
 | 5.8 | "Download all links", feeding batch intake | P | 1–2 |
 
-**Exit (M):** in each of the 3 browsers, clicking a `.zip` link hands it to the app with the right cookies. An authenticated download (for example from a cloud drive link) succeeds. This works whether or not the app was already running.
+**Exit (M):** in Chrome and in Firefox, clicking a `.zip` link hands it to the app with the right cookies. An authenticated download (for example from a cloud drive link) succeeds. This works whether or not the app was already running.
 
 ### Phase 6: UI (React)
 | WP | Work | Tag | Days |
@@ -373,7 +376,7 @@ Estimates are **person-days of one full-time developer already comfortable with 
 ### Phase 10: QA and beta
 | WP | Work | Tag | Days |
 |---|---|---|---|
-| 10.1 | MVP test matrix (3 browsers × macOS 14/15/26 on Intel and Apple silicon, plus macOS 27 on Apple silicon), beta fixes | M | 6–9 |
+| 10.1 | MVP test matrix (Chrome and Firefox × macOS 14/15/26 on Intel and Apple silicon, plus macOS 27 on Apple silicon), beta fixes | M | 6–9 |
 | 10.2 | Parity regression against the 7.2.11 jar, beta cycle | P | 6–9 |
 
 ### Phase 11: Windows (W)
@@ -394,8 +397,8 @@ Estimates are **person-days of one full-time developer already comfortable with 
 | Tool | How | Why |
 |---|---|---|
 | **ffmpeg** | Bundled as a Tauri `externalBin` sidecar per target triple, signed and notarized with the app. Use an LGPL or GPL build (GPL is fine for a GPL app). | Stable, rarely needs updating, needed for every mux. |
-| **yt-dlp** | **Not bundled.** Download on first use into `~/Library/Application Support/<app>/bin/`, verify against the release's `SHA2-256SUMS`, and update through the app. | It changes weekly. Updating a file inside a signed `.app` breaks the signature. Files the app downloads itself don't get the quarantine flag, so Gatekeeper doesn't block them. |
-| **JS runtime for yt-dlp (Deno)** | Same managed download as yt-dlp, only fetched when a YouTube extraction needs it; passed via `--js-runtimes deno:<path>`. | yt-dlp now needs an external JS runtime for full YouTube support. Decide whether the ~40 MB download is acceptable, or whether YouTube should be best-effort without it. |
+| **yt-dlp** | **Not bundled.** Download on first use into `~/Library/Application Support/<app>/bin/`, verify against the release's `SHA2-256SUMS`, and update through the app. Done (2027-01-02): the one-folder build `yt-dlp_macos.zip`, since the one-file build unpacks itself on every run (about 5 s each). | It changes weekly. Updating a file inside a signed `.app` breaks the signature. Files the app downloads itself don't get the quarantine flag, so Gatekeeper doesn't block them. |
+| **JS runtime for yt-dlp (Deno)** | Same managed download as yt-dlp, passed via `--js-runtimes deno:<path>`. Done (2027-01-02): `install_yt_dlp` installs the latest Deno alongside yt-dlp, at the same time, unless settings name a `denoPath`; checked against the `.sha256sum` beside the build. The user chose the managed Deno download on 2027-01-02; it is about 40 MB. | yt-dlp now needs an external JS runtime for full YouTube support. |
 
 ---
 
@@ -431,7 +434,7 @@ Raw package sums before contingency:
 - It shows early whether the engine and browser path are good enough before you build the rest.
 
 **What an MVP user gets:**
-- Browser takeover of downloads in Chrome, Edge and Firefox.
+- Browser takeover of downloads in Chrome and Firefox.
 - Fast, resumable segmented downloads, with a default queue ("Download later").
 - Video downloads, from detected media and from pasted page URLs, via yt-dlp.
 - Main window, progress window, essential settings, tray, auto-update, and a signed DMG.
@@ -481,7 +484,7 @@ Deferred to parity: multiple queues and the scheduler, FTP, converter, batch, na
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| **Chrome Web Store policy** on extensions that download YouTube videos | Extension listing rejected or removed | Keep the extension generic (download takeover and media detection); do YouTube inside the app via yt-dlp; read the policy before submitting. |
+| **Chrome Web Store policy** on extensions that download YouTube videos | Extension listing rejected or removed | Keep the extension generic (download takeover and media detection); do YouTube inside the app via yt-dlp; read the policy before submitting, since the in-page video button makes this more visible. |
 | MV3 can't take over some downloads (blob, POST, page-state) | Users see some downloads stay in the browser | Document the limits; leave those to the browser; optional "send to app" context action. |
 | yt-dlp or YouTube breakage; JS runtime requirement | The video feature breaks without warning | Managed yt-dlp updates; surface yt-dlp errors verbatim; YouTube treated as best-effort. |
 | Verified TLS refuses sites the old app reached | "It worked in XDM" reports | Clear error plus a per-download "ignore certificate" option with a warning. |
@@ -515,12 +518,12 @@ Still to do, in this order:
 | # | Item | WP | Phase | Where |
 |---|---|---|---|---|
 | 1 | Done: restart (`retry` of a paused or completed download), `remove_completed`, and save as (`set_output`, XDM's `MainWindow.changeFile`) | 2.5 | M | core |
-| 2 | Done: the `networkTimeout` setting (XDM's read timeout, 60 s, 0 = never); connect stays 30 s. Follow-up: yt-dlp's `--socket-timeout` | 2.5 | M | core |
+| 2 | Done: the `networkTimeout` setting (XDM's read timeout, 60 s, 0 = never); connect stays 30 s. yt-dlp gets it as `--socket-timeout` (a day for 0: yt-dlp has no never) | 2.5 | M | core |
 | 3 | Done: the `preventSleep` setting (on): an idle-sleep assertion while any job runs, through `keepawake`. XDM pinged `caffeinate -i` whatever its checkbox said | §3 | M | core |
 | 4 | Done: site login for yt-dlp pages (`save_page_credentials`; user name and password through the config on stdin, per origin, Keychain or session) | 4.3 | M | core |
-| 5 | yt-dlp manager: install in Application Support, verify SHA-256, update check | 4.2 | M | core |
+| 5 | Done: yt-dlp manager (`install_yt_dlp`, `check_yt_dlp_update`): the latest release's one-folder macOS build in the data folder's `bin`, checked against `SHA2-256SUMS`. Deno (§6) is installed with it. Follow-ups: progress events, GPG signature | 4.2 | M | core |
 | 6 | Start automatically / quiet mode / blocked hosts / editable file and video type lists (settings only; used by 5.x and 6.x) | §3 | M | with phases 5 and 6 |
-| 6a | CLI arguments (`-u -o -q -m`) and second-instance hand-off (Tauri single-instance plugin) | §3 | M | app, with a core entry point |
+| 6a | Done: launch arguments (`-u -o -q -m`, `LaunchRequest`, `Manager::start_launch`) and second-instance hand-off (Tauri single-instance plugin). Follow-ups: the new-download window for a launch without `-q`, an event for a refused launch link | §3 | M | app, with a core entry point |
 | 7 | HTTP/2-only fallback | 2.1 follow-up | – | core |
 | 8 | Multiple queues and scheduler; add to / take out of a queue, reorder | 2.10 | P | core |
 | 9 | Post-actions (run command, antivirus, shutdown), file time from the server (XDM `fetchTs`) | 2.11 | P | core |
@@ -534,7 +537,7 @@ Still to do, in this order:
 | 16 | Browser integration, UI, platform layer, packaging | 5–9 | M | app |
 
 Needs the user before it can ship: Apple Developer ID (signing, notarization), store accounts
-(Chrome Web Store, AMO, Edge Add-ons).
+(Chrome Web Store, AMO; Edge Add-ons later).
 
 ---
 

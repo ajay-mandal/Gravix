@@ -441,6 +441,50 @@ Follow-ups (not in this phase):
     saved. Not ported: XDM's pass wraps to the start on the next event, so a failing member
     is retried forever; here each member runs once per start. Follow-ups (with 2.10):
     adding an existing download to the queue or taking one out, and reordering.
+  - yt-dlp manager (4.2): done, `install_yt_dlp` / `check_yt_dlp_update` (CLI
+    `update-yt-dlp [--check]`). The latest version is the tag `releases/latest` redirects to
+    (no GitHub API, no rate limit); the sums and the build are then read from that tag, so two
+    releases can't mix. The build is `yt-dlp_macos.zip`, the one-folder build: the one-file
+    `yt-dlp_macos` unpacks itself on every run (measured about 5 s per run, once 14 s), the
+    folder build starts in 0.15 s after its first run (4.7 s, macOS checking it). It is
+    checked against `SHA2-256SUMS` (exact file name: the names are prefixes of one another),
+    unpacked with the system's bsdtar into `bin/yt-dlp-<version>/`, and `bin/yt-dlp` becomes
+    a link to its program, replaced atomically. The previous version's folder stays for
+    downloads still running it; older ones are deleted. Any failure leaves the yt-dlp in use
+    as it was. Refused while settings name a `ytDlpPath`. Installed by the app's own client,
+    so it carries no quarantine flag. Follow-ups: progress events for the 55 MB download, a
+    periodic update check (UI or scheduler), the release's GPG signature (`SHA2-256SUMS.sig`;
+    the sums come over HTTPS from the same place as the build, so they catch a damaged
+    download, not a replaced release), and Windows (`yt-dlp_win.zip`, no symlink).
+    Deno, yt-dlp's JavaScript runtime for YouTube, is installed by the same code, at the same
+    time as yt-dlp (both downloads run at once): the latest release's
+    `deno-<arch>-apple-darwin.zip`, its tag `v<version>`, checked against the
+    `<zip>.sha256sum` beside it, into `bin/deno-<version>/` with `bin/deno` linking to it.
+    Always installed, not only when no Deno is found: like yt-dlp, the managed copy is
+    searched first, so every machine runs the same Deno (yt-dlp needs 2.3 or newer). Skipped
+    while settings name a `denoPath`; a failed Deno install is logged and doesn't fail
+    `install_yt_dlp`. Follow-up: a Deno update check in `check_yt_dlp_update`.
+  - launch arguments (6a): done, XDM's `-u -o -q -m` (`LaunchRequest`, `Manager::start_launch`)
+    and the second-instance hand-off (tauri-plugin-single-instance, registered first, so a
+    second launch hands off in `build()` before it opens the data folder). The app's own
+    arguments and hand-offs go through one channel, read once the manager is attached. Fixed
+    rather than ported: XDM read `-u` only when handed to a running instance, and saved `-q`
+    in its settings for good. `-o` follows XDM: a relative folder is inside the download
+    folder. The window starts hidden and is shown from code unless `-m`; the Dock shows it
+    again. Follow-ups: the new-download window for a launch without `-q` (phase 6), an event
+    for a refused launch link, and macOS's "open URL" events (deep links, phase 5).
+  - parallel pieces for yt-dlp downloads: deferred (2027-01-02). yt-dlp's `-N`
+    (`--concurrent-fragments`) only works on fragmented formats (native HLS and DASH);
+    YouTube's usual formats are plain HTTPS read in 10 MB chunks one after another, so `-N`
+    alone does nothing there. `--extractor-args youtube:formats=dashy` turns them into DASH
+    fragments (same format IDs), which `-N` fetches in parallel, video and audio at once.
+    Measured on a 130 MB format over a link that gives about 4 MiB/s: plain, dashy `-N 1`
+    and dashy `-N 8` all ran at about 4 MiB/s with identical files, since one connection
+    already fills that line. To check before building it: a faster link; formats without a
+    known size, which dashy drops; whether `--limit-rate` applies per fragment thread;
+    resuming a download paused before the change (a plain `.part`, no `.ytdl`); progress
+    lines of two formats interleaving. Item 13 (native streams in Gravix's own engine) is
+    the other route.
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
 - **Live `maxSegments` changes.** Done: running downloads read it on every planning pass, kept
