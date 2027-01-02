@@ -30,6 +30,9 @@ cargo run -p gravix-cli -- list            # works while another gravix holds th
 cargo run -p gravix-app                    # launch the desktop app (placeholder page)
 ```
 
+## Releasing the CLI
+`dist` (cargo-dist, `dist-workspace.toml`) builds the `gravix` CLI for macOS (Apple Silicon and Intel) with a shell installer, from `.github/workflows/release.yml`. Only `gravix-cli` is released; it has its own version in `crates/gravix-cli/Cargo.toml`, and the app has `dist = false`. To release: bump that version on a branch, merge it to `main`, then push the tag `v<version>` on `main`. `dist` marks a GitHub release as a pre-release only for a semver pre-release version (`1.1.0-beta.1`); otherwise run `gh release edit v<version> --prerelease` after it publishes. After changing `dist-workspace.toml`, run `dist generate`.
+
 ## Checking the tests
 Dedicated tools, no hand-written mutation scripts. Install once:
 `rustup component add llvm-tools-preview && cargo install --locked cargo-llvm-cov cargo-mutants cargo-nextest covgate`.
