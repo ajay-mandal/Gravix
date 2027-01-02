@@ -144,7 +144,7 @@ Phase tags: M = Mac MVP, P = full Mac parity, W = Windows phase.
 | Video | Media downloader (youtube-dl `-J` format picker) | **Replace** with yt-dlp | M | yt-dlp needs a JS runtime (Deno) for YouTube; see §6. |
 | Video | Site login (username and password) in the media downloader | Port | M | Passed to yt-dlp through a temp config file, never on argv (4.3). |
 | Video | Convert after download (output format chosen in the video dialog) | Port | P | Uses the converter presets (WP 4.4). |
-| Video | Floating always-on-top "download video" popup | **Redesign** | M/P | The video list moves to the extension popup plus app notifications. An optional always-on-top window comes in P. |
+| Video | Floating always-on-top "download video" popup | **Redesign** | M/P | The video list moves to the extension popup plus app notifications. While a video plays, the extension also shows a "Download video" button at the bottom right of the page, which opens the app's Add download window to pick the quality (decided 2027-01-02; see `phase-5-extension-design.md`). An optional always-on-top window comes in P. |
 | Video | Preview of a partial download (ffmpeg → WebM over localhost) | Defer | P | Reimplement behind a custom Tauri URI scheme, not an open port. |
 | Media | Converter with a 4,635-line device format DB | **Redesign** | P | About 15 curated presets (MP4 H.264/AAC, MP3, M4A, WebM, …) plus a custom mode. |
 | Media | Thumbnails | Port | P | |
@@ -232,12 +232,15 @@ JSON messages, each with a `v` field:
 - Extension → app: `hello`, `download{url, referrer, headers[], cookies[], filename?, size?, tabTitle?}`, `media{...}`, `links{urls[]}`, `itemSelected{id}`.
 - App → extension: `config{enabled, fileExts, blockedHosts, videoExts, minVideoSize}`, `mediaList{items[]}`.
 
+The extension design (`phase-5-extension-design.md` §7) needs more than this: a way for the popup's on/off switch to change `enabled` (or keep it in the browser), a reply when the app takes a link, the fields of a `mediaList` item, and a `media` message from the in-page video button. Not decided yet.
+
 The host relays both directions. The socket sits in a user-only directory with mode 0600, so no auth token is needed on macOS; Windows uses a named pipe ACL in phase W. Config changes are pushed, with no file polling.
 
 ### 4.5 MV3 takeover design
 - `chrome.downloads.onCreated` checks the filters (extensions, blocked hosts, size). If the download matches: `downloads.cancel` + `erase`, then send the download to the app with cookies (`cookies.getAll`) and the request headers captured by a non-blocking `webRequest.onSendHeaders` (`extraHeaders`).
 - **Known limits:** `blob:`/`data:` URLs, POST-form downloads, and downloads that depend on page state beyond cookies can't be handed off. For these, let the browser download and optionally show a "captured by browser" note.
 - Media detection uses observe-only `webRequest.onHeadersReceived` (content-type, m3u8/mpd extensions). The badge and popup list detected media; picking one sends `media` to the app, which runs yt-dlp or a direct download.
+- A content script on pages the extension can see shows a "Download video" button while a video plays; clicking it sends `media` with the page address and title (`phase-5-extension-design.md` §4).
 - The service worker stays alive while a `connectNative` port is open. Reconnect with backoff on `onDisconnect`, which the old extension didn't handle.
 
 ---
@@ -318,7 +321,7 @@ Estimates are **person-days of one full-time developer already comfortable with 
 | 5.1 | Rust native host: stdio framing, socket relay, app auto-launch, protocol versioning | M | 3–4 |
 | 5.2 | Host manifest registration on macOS (Chrome, Chromium, Brave, Edge, Vivaldi, Opera, Firefox paths); status and "repair" button in Settings | M | 2–3 |
 | 5.3 | MV3 extension core: downloads takeover, filters, header capture, cookies, context menu ("Download with …"), on/off toggle, reconnect | M | 5–7 |
-| 5.4 | Media detection and popup list in the extension | M | 3–4 |
+| 5.4 | Media detection, popup list and the in-page video button in the extension (design: `phase-5-extension-design.md`; the days don't include the video button yet) | M | 3–4 |
 | 5.5 | Firefox build from the same source (manifest differences, `browser_specific_settings` id) | M | 2–3 |
 | 5.6 | App side: capture intake, detected media list, dedupe, tab title | M | 2–3 |
 | 5.7 | Store listings and reviews: Chrome Web Store, AMO, Edge Add-ons; privacy policy (cookies are sent to a local app) | M | 2–3 |
@@ -481,7 +484,7 @@ Deferred to parity: multiple queues and the scheduler, FTP, converter, batch, na
 
 | Risk | Impact | Mitigation |
 |---|---|---|
-| **Chrome Web Store policy** on extensions that download YouTube videos | Extension listing rejected or removed | Keep the extension generic (download takeover and media detection); do YouTube inside the app via yt-dlp; read the policy before submitting. |
+| **Chrome Web Store policy** on extensions that download YouTube videos | Extension listing rejected or removed | Keep the extension generic (download takeover and media detection); do YouTube inside the app via yt-dlp; read the policy before submitting, since the in-page video button makes this more visible. |
 | MV3 can't take over some downloads (blob, POST, page-state) | Users see some downloads stay in the browser | Document the limits; leave those to the browser; optional "send to app" context action. |
 | yt-dlp or YouTube breakage; JS runtime requirement | The video feature breaks without warning | Managed yt-dlp updates; surface yt-dlp errors verbatim; YouTube treated as best-effort. |
 | Verified TLS refuses sites the old app reached | "It worked in XDM" reports | Clear error plus a per-download "ignore certificate" option with a warning. |

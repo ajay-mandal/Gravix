@@ -8,6 +8,7 @@ https://github.com/subhra74/xdm, for reference only; use a local checkout of it 
 - `docs/migration/MIGRATION_PLAN.md`: the overall plan, feature decisions (§3), phases, open decisions D1–D9.
 - `docs/migration/phase-1-backend-plan.md`: phase 1, the backend core and Tauri API (done).
 - `docs/migration/phase-2-engine-plan.md`: the current phase, the segmented HTTP engine ported from XDM. Follow it, and update it when a decision changes.
+- `docs/migration/phase-5-extension-design.md`: the browser extension's design (Penpot page 08) and the protocol gaps it found.
 - `docs/architecture/`: how the core and the engine work, with diagrams. Update it when the engine's design changes.
 - `docs/api/api.md`: the command/event contract for the frontend. Update it with any command, event or type change.
 
