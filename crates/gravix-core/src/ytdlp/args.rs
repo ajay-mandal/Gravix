@@ -41,10 +41,6 @@ const PROGRESS_TEMPLATE: &str = concat!(
 
 const FILE_TEMPLATE: &str = "after_move:GRAVIX_FILE %(filepath)j";
 
-/// Options shared by metadata and download runs. `proxy` is `--proxy`'s value:
-/// absent for the system's proxy, empty for a direct connection. One with a
-/// login goes in [`stdin_config`] instead, off the command line, which any
-/// process on the machine can read.
 /// yt-dlp's `--socket-timeout` for the `networkTimeout` setting. yt-dlp
 /// has no "never" (0 gives its 20 s default), so 0 gets a day.
 fn socket_timeout(network_timeout: u32) -> String {
@@ -56,6 +52,10 @@ fn socket_timeout(network_timeout: u32) -> String {
     }
 }
 
+/// Options shared by metadata and download runs. `proxy` is `--proxy`'s value:
+/// absent for the system's proxy, empty for a direct connection. One with a
+/// login goes in [`stdin_config`] instead, off the command line, which any
+/// process on the machine can read.
 fn common(
     tools: &ToolPaths,
     cookies_from_browser: Option<&str>,
