@@ -22,7 +22,8 @@ maxSegments: number,
 /**
  * Seconds a file download's connection may stay silent before it is
  * dropped and retried (XDM's "timeout"), 0–3600; 0 = never. A change
- * applies from each download's next start.
+ * applies from each download's next start. yt-dlp gets it as
+ * `--socket-timeout`; it has no "never", so 0 gives it a day.
  */
 networkTimeout: number, 
 /**

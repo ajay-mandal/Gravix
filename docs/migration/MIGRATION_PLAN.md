@@ -515,7 +515,7 @@ Still to do, in this order:
 | # | Item | WP | Phase | Where |
 |---|---|---|---|---|
 | 1 | Done: restart (`retry` of a paused or completed download), `remove_completed`, and save as (`set_output`, XDM's `MainWindow.changeFile`) | 2.5 | M | core |
-| 2 | Done: the `networkTimeout` setting (XDM's read timeout, 60 s, 0 = never); connect stays 30 s. Follow-up: yt-dlp's `--socket-timeout` | 2.5 | M | core |
+| 2 | Done: the `networkTimeout` setting (XDM's read timeout, 60 s, 0 = never); connect stays 30 s. yt-dlp gets it as `--socket-timeout` (a day for 0: yt-dlp has no never) | 2.5 | M | core |
 | 3 | Done: the `preventSleep` setting (on): an idle-sleep assertion while any job runs, through `keepawake`. XDM pinged `caffeinate -i` whatever its checkbox said | §3 | M | core |
 | 4 | Done: site login for yt-dlp pages (`save_page_credentials`; user name and password through the config on stdin, per origin, Keychain or session) | 4.3 | M | core |
 | 5 | Done: yt-dlp manager (`install_yt_dlp`, `check_yt_dlp_update`): the latest release's one-folder macOS build in the data folder's `bin`, checked against `SHA2-256SUMS`. Follow-ups: progress events, GPG signature, Deno (§6) | 4.2 | M | core |

@@ -1625,6 +1625,32 @@ mod data_folder {
         assert_eq!(env.manager.update_settings(s).await.is_ok(), accepted);
     }
 
+    /// yt-dlp waits as long as the file engine for a silent connection.
+    #[rstest::rstest]
+    #[case::metadata("metadata")]
+    #[case::download("download")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn network_timeout_reaches_yt_dlp(#[case] run: &str) {
+        let mut env = env_with(|s| Settings {
+            network_timeout: 45,
+            ..s
+        })
+        .await;
+
+        if run == "metadata" {
+            env.manager.fetch_metadata(&env.url("ok"), false).await.unwrap();
+        } else {
+            let d = env.start("ok").await;
+            env.wait_for(&d.id, DownloadState::Completed).await;
+        }
+
+        let argv = std::fs::read_to_string(env.data.join("bin/argv")).unwrap();
+        assert!(
+            argv.lines().all(|run| run.contains("--socket-timeout 45 ")),
+            "{argv}"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn settings_outside_range_are_refused() {
         let env = env().await;

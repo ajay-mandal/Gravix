@@ -373,7 +373,7 @@ impl Manager {
         if let Some(e) = login_error(&probe, probe.as_ref().ok().and_then(|p| p.target(false))) {
             return Err(e);
         }
-        let (cookies, proxy) = self.inner.yt_dlp_options().await;
+        let (cookies, proxy, network_timeout) = self.inner.yt_dlp_options().await;
         ytdlp::fetch_metadata(
             &url,
             &tools,
@@ -381,6 +381,7 @@ impl Manager {
             proxy.as_deref(),
             &self.inner.page_logins,
             ignore_certificate_errors,
+            network_timeout,
         )
         .await
     }
@@ -1010,11 +1011,12 @@ impl Inner {
             .clone()
     }
 
-    /// yt-dlp's `--cookies-from-browser` and proxy, with the proxy's login.
-    async fn yt_dlp_options(&self) -> (Option<String>, Option<String>) {
+    /// yt-dlp's `--cookies-from-browser`, proxy (with the proxy's login) and
+    /// the `networkTimeout` setting.
+    async fn yt_dlp_options(&self) -> (Option<String>, Option<String>, u32) {
         let s = self.settings.read().await;
         let proxy = http::yt_dlp_proxy(&s.proxy, self.proxy_login().as_ref());
-        (s.cookies_from_browser.clone(), proxy)
+        (s.cookies_from_browser.clone(), proxy, s.network_timeout)
     }
 
     fn releases(&self) -> String {
@@ -1446,7 +1448,7 @@ impl Inner {
     /// Run yt-dlp for one download until it finishes, fails or is stopped.
     async fn execute_media(&self, d: &mut Download, stop: &mut oneshot::Receiver<Stop>) -> Outcome {
         let tools = self.tools.read().await.clone();
-        let (cookies, proxy) = self.yt_dlp_options().await;
+        let (cookies, proxy, network_timeout) = self.yt_dlp_options().await;
         if let Err(e) = check_tools(&tools, &d.format) {
             return Outcome::Failed(e);
         }
@@ -1468,6 +1470,7 @@ impl Inner {
                 proxy: proxy.as_deref(),
                 login: login.as_ref(),
                 ignore_certificate_errors: d.ignore_certificate_errors,
+                network_timeout,
             },
             &tools,
         );

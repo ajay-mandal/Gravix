@@ -45,20 +45,30 @@ const FILE_TEMPLATE: &str = "after_move:GRAVIX_FILE %(filepath)j";
 /// absent for the system's proxy, empty for a direct connection. One with a
 /// login goes in [`stdin_config`] instead, off the command line, which any
 /// process on the machine can read.
+/// yt-dlp's `--socket-timeout` for the `networkTimeout` setting. yt-dlp
+/// has no "never" (0 gives its 20 s default), so 0 gets a day.
+fn socket_timeout(network_timeout: u32) -> String {
+    const NEVER: u32 = 86_400;
+    if network_timeout == 0 {
+        NEVER.to_string()
+    } else {
+        network_timeout.to_string()
+    }
+}
+
 fn common(
     tools: &ToolPaths,
     cookies_from_browser: Option<&str>,
     proxy: Option<&str>,
     login: Option<&Credentials>,
     ignore_certificate_errors: bool,
+    network_timeout: u32,
 ) -> Vec<String> {
     let mut a: Vec<String> = [
         "--ignore-config",
         "--no-update",
         "--color",
         "never",
-        "--socket-timeout",
-        "30",
         "--retries",
         "10",
         "--fragment-retries",
@@ -66,6 +76,7 @@ fn common(
     ]
     .map(String::from)
     .to_vec();
+    a.extend(["--socket-timeout".to_string(), socket_timeout(network_timeout)]);
     if let Some(ffmpeg) = &tools.ffmpeg {
         a.push("--ffmpeg-location".into());
         a.push(ffmpeg.to_string_lossy().into_owned());
@@ -128,6 +139,7 @@ pub(crate) fn metadata_args(
     proxy: Option<&str>,
     login: Option<&Credentials>,
     ignore_certificate_errors: bool,
+    network_timeout: u32,
 ) -> Vec<String> {
     let mut a = common(
         tools,
@@ -135,6 +147,7 @@ pub(crate) fn metadata_args(
         proxy,
         login,
         ignore_certificate_errors,
+        network_timeout,
     );
     a.extend(["-J", "--flat-playlist", "--no-playlist", "--", url].map(String::from));
     a
@@ -157,6 +170,8 @@ pub(crate) struct DownloadSpec<'a> {
     pub login: Option<&'a Credentials>,
     /// `--no-check-certificates`.
     pub ignore_certificate_errors: bool,
+    /// The `networkTimeout` setting, for `--socket-timeout`.
+    pub network_timeout: u32,
 }
 
 /// Arguments for one download run.
@@ -167,6 +182,7 @@ pub(crate) fn download_args(spec: &DownloadSpec<'_>, tools: &ToolPaths) -> Vec<S
         spec.proxy,
         spec.login,
         spec.ignore_certificate_errors,
+        spec.network_timeout,
     );
     let sel = selector(spec.format);
     let format = spec.resolved_format.map_or(sel.format, str::to_string);
@@ -346,28 +362,40 @@ mod tests {
 
         #[test]
         fn puts_url_last() {
-            let a = metadata_args("https://e.com/-v", &tools(), None, None, None, false);
+            let a = metadata_args("https://e.com/-v", &tools(), None, None, None, false, 60);
 
             assert_eq!(a.last().map(String::as_str), Some("https://e.com/-v"));
         }
 
         #[test]
         fn puts_double_dash_before_url() {
-            let a = metadata_args("https://e.com/-v", &tools(), None, None, None, false);
+            let a = metadata_args("https://e.com/-v", &tools(), None, None, None, false, 60);
 
             assert_eq!(a[a.len() - 2], "--");
         }
 
         #[test]
         fn ignores_user_config() {
-            let a = metadata_args("https://e.com", &tools(), None, None, None, false);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, false, 60);
 
             assert!(has(&a, "--ignore-config"));
         }
 
+        /// yt-dlp reads 0 as its 20 s default, so "never" gets a day.
+        #[rstest::rstest]
+        #[case::default(60, "60")]
+        #[case::shortest(1, "1")]
+        #[case::longest(3600, "3600")]
+        #[case::never(0, "86400")]
+        fn socket_timeout_follows_the_network_timeout(#[case] setting: u32, #[case] expected: &str) {
+            let a = metadata_args("https://e.com", &tools(), None, None, None, false, setting);
+
+            assert_eq!(value_after(&a, "--socket-timeout"), Some(expected));
+        }
+
         #[test]
         fn passes_deno_as_js_runtime() {
-            let a = metadata_args("https://e.com", &tools(), None, None, None, false);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, false, 60);
 
             assert_eq!(
                 value_after(&a, "--js-runtimes"),
@@ -377,7 +405,7 @@ mod tests {
 
         #[test]
         fn passes_ffmpeg_location() {
-            let a = metadata_args("https://e.com", &tools(), None, None, None, false);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, false, 60);
 
             assert_eq!(
                 value_after(&a, "--ffmpeg-location"),
@@ -394,14 +422,14 @@ mod tests {
                 ..Default::default()
             };
 
-            let a = metadata_args("https://e.com", &t, None, None, None, false);
+            let a = metadata_args("https://e.com", &t, None, None, None, false, 60);
 
             assert!(!has(&a, flag));
         }
 
         #[test]
         fn passes_cookies_from_browser_trimmed() {
-            let a = metadata_args("https://e.com", &tools(), Some(" chrome "), None, None, false);
+            let a = metadata_args("https://e.com", &tools(), Some(" chrome "), None, None, false, 60);
 
             assert_eq!(value_after(&a, "--cookies-from-browser"), Some("chrome"));
         }
@@ -410,7 +438,7 @@ mod tests {
         #[case(None)]
         #[case(Some("  "))]
         fn omits_cookies_when_unset_or_blank(#[case] browser: Option<&str>) {
-            let a = metadata_args("https://e.com", &tools(), browser, None, None, false);
+            let a = metadata_args("https://e.com", &tools(), browser, None, None, false, 60);
 
             assert!(!has(&a, "--cookies-from-browser"));
         }
@@ -420,14 +448,14 @@ mod tests {
         #[case("socks5h://127.0.0.1:1080")]
         #[case("")]
         fn passes_proxy_as_given(#[case] proxy: &str) {
-            let a = metadata_args("https://e.com", &tools(), None, Some(proxy), None, false);
+            let a = metadata_args("https://e.com", &tools(), None, Some(proxy), None, false, 60);
 
             assert_eq!(value_after(&a, "--proxy"), Some(proxy));
         }
 
         #[test]
         fn omits_proxy_when_unset() {
-            let a = metadata_args("https://e.com", &tools(), None, None, None, false);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, false, 60);
 
             assert!(!has(&a, "--proxy"));
         }
@@ -439,7 +467,7 @@ mod tests {
         #[case::password_only("socks5h://:s3cret@127.0.0.1:1080")]
         #[case::user_only("socks5://s3cret@127.0.0.1:1080")]
         fn proxy_with_a_login_is_read_from_stdin(#[case] proxy: &str) {
-            let a = metadata_args("https://e.com", &tools(), None, Some(proxy), None, false);
+            let a = metadata_args("https://e.com", &tools(), None, Some(proxy), None, false, 60);
 
             assert_eq!(
                 (
@@ -457,7 +485,7 @@ mod tests {
         #[case::direct(Some(""))]
         #[case::no_login(Some("socks5h://127.0.0.1:1080"))]
         fn proxy_without_a_login_needs_no_stdin(#[case] proxy: Option<&str>) {
-            let a = metadata_args("https://e.com", &tools(), None, proxy, None, false);
+            let a = metadata_args("https://e.com", &tools(), None, proxy, None, false, 60);
 
             assert_eq!(
                 (stdin_config(proxy, None), has(&a, "--config-locations")),
@@ -475,7 +503,7 @@ mod tests {
         /// A page's account goes on stdin, user name and password both.
         #[test]
         fn login_is_read_from_stdin() {
-            let a = metadata_args("https://e.com", &tools(), None, None, Some(&login()), false);
+            let a = metadata_args("https://e.com", &tools(), None, None, Some(&login()), false, 60);
 
             assert_eq!(
                 (
@@ -502,6 +530,7 @@ mod tests {
                 Some(proxy),
                 Some(&login()),
                 false,
+                60,
             );
 
             assert_eq!(
@@ -535,7 +564,7 @@ mod tests {
         #[case(true, true)]
         #[case(false, false)]
         fn skips_certificate_checks_only_when_asked(#[case] ignore: bool, #[case] expected: bool) {
-            let a = metadata_args("https://e.com", &tools(), None, None, None, ignore);
+            let a = metadata_args("https://e.com", &tools(), None, None, None, ignore, 60);
 
             assert_eq!(has(&a, "--no-check-certificates"), expected);
         }
@@ -555,8 +584,14 @@ mod tests {
                 proxy: None,
                 login: None,
                 ignore_certificate_errors: false,
+                network_timeout: 60,
             };
             download_args(&spec, &tools())
+        }
+
+        #[test]
+        fn socket_timeout_follows_the_network_timeout() {
+            assert_eq!(value_after(&args(None), "--socket-timeout"), Some("60"));
         }
 
         /// The user's name is applied when the file is moved, so the

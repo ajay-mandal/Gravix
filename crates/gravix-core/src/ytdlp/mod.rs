@@ -58,6 +58,7 @@ pub(crate) async fn fetch_metadata(
     proxy: Option<&str>,
     page_logins: &Logins,
     ignore_certificate_errors: bool,
+    network_timeout: u32,
 ) -> Result<MediaInfo> {
     let login = page_login(page_logins, url).await;
     let json = run_json(
@@ -67,6 +68,7 @@ pub(crate) async fn fetch_metadata(
         proxy,
         login.as_ref(),
         ignore_certificate_errors,
+        network_timeout,
     )
     .await?;
     let info = parse::parse_media_info(&json)?;
@@ -88,6 +90,7 @@ pub(crate) async fn fetch_metadata(
                         proxy,
                         login.as_ref(),
                         ignore_certificate_errors,
+                        network_timeout,
                     )
                     .await?,
                 )
@@ -111,9 +114,18 @@ async fn run_json(
     proxy: Option<&str>,
     login: Option<&Credentials>,
     ignore_certificate_errors: bool,
+    network_timeout: u32,
 ) -> Result<Value> {
     let program = require_yt_dlp(tools)?;
-    let argv = args::metadata_args(url, tools, cookies, proxy, login, ignore_certificate_errors);
+    let argv = args::metadata_args(
+        url,
+        tools,
+        cookies,
+        proxy,
+        login,
+        ignore_certificate_errors,
+        network_timeout,
+    );
     let cmd = process::command(program, &argv, &tools.child_path());
     let mut child = process::spawn_with_input(cmd, args::stdin_config(proxy, login).as_deref())
         .await
