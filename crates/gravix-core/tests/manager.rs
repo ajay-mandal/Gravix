@@ -4665,6 +4665,16 @@ mod yt_dlp_install {
     /// What the fake answers to `--version`.
     const FAKE_VERSION: &str = "2099.01.01";
 
+    /// What the fake Deno answers to `--version`, and its release's tag.
+    const DENO_VERSION: &str = "2099.1.1";
+    const DENO_TAG: &str = "v2099.1.1";
+    /// Deno's build for this Mac.
+    const DENO_ZIP: &str = if cfg!(target_arch = "aarch64") {
+        "deno-aarch64-apple-darwin.zip"
+    } else {
+        "deno-x86_64-apple-darwin.zip"
+    };
+
     /// The release zip: `yt-dlp_macos` (the fake) and `_internal`, zipped
     /// with the system's zip.
     fn release(dir: &Path, program: bool) -> Vec<u8> {
@@ -4674,12 +4684,31 @@ mod yt_dlp_install {
         if program {
             install(&src, "yt-dlp_macos", Some(FAKE));
         }
-        let zip = dir.join(format!("release-{program}.zip"));
+        zipped(&src)
+    }
+
+    /// Deno's release zip: just `deno`, which answers `--version`.
+    fn deno_release(dir: &Path) -> Vec<u8> {
+        let src = dir.join("deno-release");
+        std::fs::create_dir_all(&src).unwrap();
+        let deno = src.join("deno");
+        std::fs::write(
+            &deno,
+            format!("#!/bin/sh\necho 'deno {DENO_VERSION} (stable, release, aarch64-apple-darwin)'\n"),
+        )
+        .unwrap();
+        std::fs::set_permissions(&deno, std::fs::Permissions::from_mode(0o755)).unwrap();
+        zipped(&src)
+    }
+
+    /// `src`'s files, zipped with the system's zip.
+    fn zipped(src: &Path) -> Vec<u8> {
+        let zip = src.with_extension("zip");
         let status = std::process::Command::new("/usr/bin/zip")
             .args(["-q", "-r"])
             .arg(&zip)
             .arg(".")
-            .current_dir(&src)
+            .current_dir(src)
             .status()
             .unwrap();
         assert!(status.success());
@@ -4721,6 +4750,27 @@ mod yt_dlp_install {
             self.server
                 .file(&format!("{download}/yt-dlp_macos.zip"), served(zip));
             self.manager.use_yt_dlp_releases(&self.server.url("/releases"));
+            self.manager.use_deno_releases(&self.server.url("/deno"));
+        }
+
+        /// Make `tag` Deno's latest release, its zip `zip`, its sums file
+        /// beside it `sums`.
+        fn deno(&self, tag: &str, zip: Vec<u8>, sums: &str) {
+            self.server
+                .route("/deno/latest", Route::Redirect(vec![format!("/deno/tag/{tag}")]));
+            let download = format!("/deno/download/{tag}");
+            self.server.file(
+                &format!("{download}/{DENO_ZIP}.sha256sum"),
+                served(sums.as_bytes().to_vec()),
+            );
+            self.server.file(&format!("{download}/{DENO_ZIP}"), served(zip));
+            self.manager.use_deno_releases(&self.server.url("/deno"));
+        }
+
+        fn good_deno(&self) {
+            let zip = deno_release(&self.data);
+            let sums = format!("{}  {DENO_ZIP}\n", sha256(&zip));
+            self.deno(DENO_TAG, zip, &sums);
         }
 
         /// A good release `version`.
@@ -4909,6 +4959,119 @@ mod yt_dlp_install {
                 env.bin_names()
             ),
             (expected, true, vec!["ffmpeg".to_string(), "yt-dlp".into()])
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deno_is_installed_with_yt_dlp() {
+        let env = env().await;
+        env.good_release("2099.01.01");
+        env.good_deno();
+
+        let status = env.manager.install_yt_dlp().await.unwrap();
+
+        let deno = status.deno.unwrap();
+        assert_eq!(
+            (
+                PathBuf::from(deno.path),
+                deno.version.as_deref(),
+                std::fs::read_link(env.bin().join("deno")).unwrap(),
+                env.bin_names()
+            ),
+            (
+                env.bin().join("deno"),
+                Some(DENO_VERSION),
+                PathBuf::from("deno-2099.1.1/deno"),
+                vec![
+                    "deno".into(),
+                    "deno-2099.1.1".into(),
+                    "ffmpeg".into(),
+                    "yt-dlp".into(),
+                    "yt-dlp-2099.01.01".into()
+                ]
+            )
+        );
+    }
+
+    /// yt-dlp is installed whatever goes wrong with Deno, which leaves
+    /// nothing in `bin`.
+    #[rstest::rstest]
+    #[case::wrong_checksum("wrong")]
+    #[case::tag_without_its_prefix("no-prefix")]
+    #[case::no_sums_beside_the_build("no-sums")]
+    #[case::no_answer("no-answer")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn failed_deno_install_still_installs_yt_dlp(#[case] fault: &str) {
+        let env = env().await;
+        env.good_release("2099.01.01");
+        let zip = deno_release(&env.data);
+        let good = format!("{}  {DENO_ZIP}\n", sha256(&zip));
+        match fault {
+            "wrong" => env.deno(DENO_TAG, zip, &format!("{}  {DENO_ZIP}\n", sha256(b"other"))),
+            "no-prefix" => env.deno(DENO_VERSION, zip, &good),
+            "no-sums" => {
+                env.deno(DENO_TAG, zip, &good);
+                env.server.route(
+                    &format!("/deno/download/{DENO_TAG}/{DENO_ZIP}.sha256sum"),
+                    Route::Status(404),
+                );
+            }
+            _ => {
+                env.deno(DENO_TAG, zip, &good);
+                env.server.route("/deno/latest", Route::Status(503));
+            }
+        }
+
+        let installed = env.manager.install_yt_dlp().await;
+
+        assert_eq!(
+            (installed.is_ok(), env.link(), env.bin_names()),
+            (
+                true,
+                PathBuf::from("yt-dlp-2099.01.01/yt-dlp_macos"),
+                vec!["ffmpeg".into(), "yt-dlp".into(), "yt-dlp-2099.01.01".into()]
+            )
+        );
+    }
+
+    /// The tools are searched again after a failed yt-dlp install too.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deno_is_used_though_yt_dlp_fails() {
+        let env = env().await;
+        env.good_release("2099.01.01");
+        env.server.route("/releases/latest", Route::Status(503));
+        env.good_deno();
+
+        let installed = env.manager.install_yt_dlp().await;
+
+        let deno = env.manager.tools_status().await.deno.unwrap();
+        assert_eq!(
+            (code(installed), PathBuf::from(deno.path)),
+            (ErrorCode::Network, env.bin().join("deno"))
+        );
+    }
+
+    /// A Deno path in settings wins over an installed Deno, so none is fetched.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn deno_path_in_settings_skips_deno() {
+        let env = env().await;
+        let own = env.bin().join("ffmpeg").to_string_lossy().into_owned();
+        let settings = Settings {
+            deno_path: Some(own),
+            ..env.manager.settings().await
+        };
+        env.manager.update_settings(settings).await.unwrap();
+        env.good_release("2099.01.01");
+        env.good_deno();
+
+        env.manager.install_yt_dlp().await.unwrap();
+
+        assert_eq!(
+            (env.server.requests("/deno/latest").len(), env.bin_names()),
+            (
+                0,
+                vec!["ffmpeg".into(), "yt-dlp".into(), "yt-dlp-2099.01.01".into()]
+            )
         );
     }
 

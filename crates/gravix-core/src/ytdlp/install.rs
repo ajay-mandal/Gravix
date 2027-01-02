@@ -1,16 +1,16 @@
-//! The yt-dlp Gravix installs itself: the latest release's macOS build,
-//! checked against the release's SHA-256 sums and unpacked into the data
-//! folder's `bin`, which the tool search reads before PATH.
+//! The yt-dlp and Deno Gravix installs itself: the latest release's macOS
+//! build, checked against the release's SHA-256 sums and unpacked into the
+//! data folder's `bin`, which the tool search reads before PATH.
 //!
-//! The one-folder build (`yt-dlp_macos.zip`) is used, not the one-file
+//! yt-dlp's one-folder build (`yt-dlp_macos.zip`) is used, not the one-file
 //! `yt-dlp_macos`: that one unpacks itself on every run (about 5 s each, and
 //! Gravix runs yt-dlp for every page); the folder build starts in about
-//! 0.15 s once macOS has seen it.
+//! 0.15 s once macOS has seen it. Deno's zip holds just its program.
 //!
-//! In `bin`: a `yt-dlp-<version>` folder per release, and `yt-dlp`, a link to
-//! the current one's program. Replacing the link is atomic; the previous
-//! release's folder stays, since a download may still be running it, and
-//! older ones are deleted.
+//! In `bin`, per tool: a `<link>-<version>` folder per release, and `<link>`
+//! (`yt-dlp`, `deno`), a link to the current one's program. Replacing the
+//! link is atomic; the previous release's folder stays, since a download may
+//! still be running it, and older ones are deleted.
 
 use std::path::{Path, PathBuf};
 
@@ -21,30 +21,77 @@ use tokio::io::AsyncWriteExt;
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::http;
 
-/// yt-dlp's releases on GitHub.
-pub(crate) const RELEASES: &str = "https://github.com/yt-dlp/yt-dlp/releases";
-/// A release's checksums, one `<sha256>  <file>` line per file.
-const SUMS: &str = "SHA2-256SUMS";
-/// The one-folder macOS build, and its program inside.
-const ASSET: &str = "yt-dlp_macos.zip";
-const PROGRAM: &str = "yt-dlp_macos";
-/// The link the tool search finds.
-pub(crate) const LINK: &str = "yt-dlp";
-/// Each release's folder is this followed by its version.
-const RELEASE_DIR: &str = "yt-dlp-";
-/// Work files in `bin`, deleted whatever happens.
-const DOWNLOAD: &str = ".yt-dlp-download.zip";
-const UNPACKING: &str = ".yt-dlp-unpacking";
-const NEW_LINK: &str = ".yt-dlp-link";
+/// A tool installed from its GitHub releases.
+pub(crate) struct Tool {
+    /// For messages.
+    name: &'static str,
+    /// Its releases on GitHub.
+    pub releases: &'static str,
+    /// What a release's tag puts before its version (Deno's: `v2.9.10`).
+    tag_prefix: &'static str,
+    /// The macOS build.
+    asset: &'static str,
+    /// The file listing the build's SHA-256, one `<sha256>  <file>` line
+    /// per file; `None` for one beside the build, `<asset>.sha256sum`.
+    sums: Option<&'static str>,
+    /// The program inside the build.
+    program: &'static str,
+    /// The link the tool search finds; each release's folder is this, `-`
+    /// and the version.
+    pub link: &'static str,
+}
+
+pub(crate) const YT_DLP: Tool = Tool {
+    name: "yt-dlp",
+    releases: "https://github.com/yt-dlp/yt-dlp/releases",
+    tag_prefix: "",
+    asset: "yt-dlp_macos.zip",
+    sums: Some("SHA2-256SUMS"),
+    program: "yt-dlp_macos",
+    link: "yt-dlp",
+};
+
+/// yt-dlp's JavaScript runtime for YouTube.
+pub(crate) const DENO: Tool = Tool {
+    name: "Deno",
+    releases: "https://github.com/denoland/deno/releases",
+    tag_prefix: "v",
+    asset: if cfg!(target_arch = "aarch64") {
+        "deno-aarch64-apple-darwin.zip"
+    } else {
+        "deno-x86_64-apple-darwin.zip"
+    },
+    sums: None,
+    program: "deno",
+    link: "deno",
+};
+
+impl Tool {
+    fn release_dir(&self, version: &str) -> String {
+        format!("{}-{version}", self.link)
+    }
+
+    /// A work file in `bin`, deleted whatever happens.
+    fn work_file(&self, what: &str) -> String {
+        format!(".{}-{what}", self.link)
+    }
+
+    fn sums_file(&self) -> String {
+        self.sums
+            .map_or_else(|| format!("{}.sha256sum", self.asset), str::to_owned)
+    }
+}
+
 /// macOS's bsdtar, which reads zip files too.
 const TAR: &str = "/usr/bin/tar";
 
-/// The latest release's version: the tag `releases/latest` redirects to.
+/// The latest release's version: the tag `releases/latest` redirects to,
+/// without its prefix.
 ///
 /// # Errors
 /// `Network`, `Timeout` or the status's error when GitHub doesn't answer;
 /// `Unavailable` when the redirect names no version.
-pub(crate) async fn latest_version(client: &Client, releases: &str) -> Result<String> {
+pub(crate) async fn latest_version(client: &Client, tool: &Tool, releases: &str) -> Result<String> {
     let response = get(client, releases, "latest").await?;
     let tag = response
         .url()
@@ -52,13 +99,12 @@ pub(crate) async fn latest_version(client: &Client, releases: &str) -> Result<St
         .and_then(Iterator::last)
         .unwrap_or_default();
     // Only digits and dots: the version also names a folder.
-    if parts(tag).is_some() {
-        Ok(tag.to_owned())
-    } else {
-        Err(CoreError::new(
+    match tag.strip_prefix(tool.tag_prefix).filter(|v| parts(v).is_some()) {
+        Some(version) => Ok(version.to_owned()),
+        None => Err(CoreError::new(
             ErrorCode::Unavailable,
-            format!("the latest yt-dlp release has no version number: {tag:?}"),
-        ))
+            format!("the latest {} release has no version number: {tag:?}", tool.name),
+        )),
     }
 }
 
@@ -84,78 +130,92 @@ fn parts(version: &str) -> Option<Vec<u64>> {
         .collect()
 }
 
-/// Whether `bin`'s yt-dlp is one this module installed.
-pub(crate) fn is_installed(bin: &Path) -> bool {
-    current(bin).is_some()
+/// Whether `bin`'s `tool` is one this module installed.
+pub(crate) fn is_installed(tool: &Tool, bin: &Path) -> bool {
+    current(tool, bin).is_some()
 }
 
-/// The release folder `bin`'s link points into.
-fn current(bin: &Path) -> Option<String> {
-    let target = std::fs::read_link(bin.join(LINK)).ok()?;
+/// The release folder `bin`'s link for `tool` points into.
+fn current(tool: &Tool, bin: &Path) -> Option<String> {
+    let target = std::fs::read_link(bin.join(tool.link)).ok()?;
     let mut components = target.components();
     let dir = components.next()?.as_os_str().to_str()?;
     let program = components.next()?.as_os_str();
-    (dir.starts_with(RELEASE_DIR) && program == PROGRAM && components.next().is_none())
+    (dir.starts_with(&tool.release_dir("")) && program == tool.program && components.next().is_none())
         .then(|| dir.to_owned())
 }
 
-/// Install `version` of yt-dlp into `bin`, unless it is the current one
-/// already. On any failure `bin`'s yt-dlp is left as it was.
+/// Install `version` of `tool` into `bin`, unless it is the current one
+/// already. On any failure `bin`'s `tool` is left as it was.
 ///
 /// # Errors
 /// `Network`, `Timeout` or the status's error while downloading;
 /// `Unavailable` when the release lists no checksum for the build, or
 /// holds no program; `Network` when the download doesn't match its
 /// checksum; `Io`.
-pub(crate) async fn install(client: &Client, releases: &str, bin: &Path, version: &str) -> Result<()> {
+pub(crate) async fn install(
+    client: &Client,
+    tool: &Tool,
+    releases: &str,
+    bin: &Path,
+    version: &str,
+) -> Result<()> {
     if !cfg!(target_os = "macos") {
         return Err(CoreError::new(
             ErrorCode::Unknown,
-            "Gravix installs yt-dlp only on macOS so far",
+            format!("Gravix installs {} only on macOS so far", tool.name),
         ));
     }
-    let dir = format!("{RELEASE_DIR}{version}");
-    let previous = current(bin);
-    if previous.as_deref() == Some(dir.as_str()) && bin.join(&dir).join(PROGRAM).is_file() {
+    let dir = tool.release_dir(version);
+    let previous = current(tool, bin);
+    if previous.as_deref() == Some(dir.as_str()) && bin.join(&dir).join(tool.program).is_file() {
         return Ok(());
     }
     tokio::fs::create_dir_all(bin).await?;
-    let unpacked = download_and_unpack(client, releases, bin, version).await;
-    let _ = tokio::fs::remove_file(bin.join(DOWNLOAD)).await;
+    let unpacking = bin.join(tool.work_file("unpacking"));
+    let unpacked = download_and_unpack(client, tool, releases, bin, version, &unpacking).await;
+    let _ = tokio::fs::remove_file(bin.join(tool.work_file("download.zip"))).await;
     if let Err(e) = unpacked {
-        let _ = tokio::fs::remove_dir_all(bin.join(UNPACKING)).await;
+        let _ = tokio::fs::remove_dir_all(&unpacking).await;
         return Err(e);
     }
-    replace_dir(&bin.join(UNPACKING), &bin.join(&dir)).await?;
-    let new_link = bin.join(NEW_LINK);
+    replace_dir(&unpacking, &bin.join(&dir)).await?;
+    let new_link = bin.join(tool.work_file("link"));
     let _ = tokio::fs::remove_file(&new_link).await;
-    link(&Path::new(&dir).join(PROGRAM), &new_link)?;
-    tokio::fs::rename(&new_link, bin.join(LINK)).await?;
-    prune(bin, &[Some(dir), previous]).await;
+    link(&Path::new(&dir).join(tool.program), &new_link)?;
+    tokio::fs::rename(&new_link, bin.join(tool.link)).await?;
+    prune(tool, bin, &[Some(dir), previous]).await;
     Ok(())
 }
 
-/// Fetch the release's build into `bin/DOWNLOAD`, check it, and unpack it
-/// into `bin/UNPACKING`.
-async fn download_and_unpack(client: &Client, releases: &str, bin: &Path, version: &str) -> Result<()> {
-    let sums = get(client, releases, &format!("download/{version}/{SUMS}"))
+/// Fetch the release's build into `bin`, check it, and unpack it into `into`.
+async fn download_and_unpack(
+    client: &Client,
+    tool: &Tool,
+    releases: &str,
+    bin: &Path,
+    version: &str,
+    into: &Path,
+) -> Result<()> {
+    let asset = tool.asset;
+    let download_dir = format!("download/{}{version}", tool.tag_prefix);
+    let sums = get(client, releases, &format!("{download_dir}/{}", tool.sums_file()))
         .await?
         .text()
         .await
         .map_err(|e| http::transport_error(&e))?;
-    let expected = expected_sum(&sums, ASSET)?;
-    let archive = bin.join(DOWNLOAD);
-    let actual = download(client, releases, &format!("download/{version}/{ASSET}"), &archive).await?;
+    let expected = expected_sum(tool, &sums)?;
+    let archive = bin.join(tool.work_file("download.zip"));
+    let actual = download(client, releases, &format!("{download_dir}/{asset}"), &archive).await?;
     if actual != expected {
         return Err(CoreError::new(
             ErrorCode::Network,
-            format!("the downloaded {ASSET} doesn't match the release's SHA-256; nothing was installed"),
+            format!("the downloaded {asset} doesn't match the release's SHA-256; nothing was installed"),
         ));
     }
-    let into = bin.join(UNPACKING);
-    replace_dir_with_empty(&into).await?;
-    unpack(&archive, &into).await?;
-    if tokio::fs::metadata(into.join(PROGRAM))
+    replace_dir_with_empty(into).await?;
+    unpack(&archive, asset, into).await?;
+    if tokio::fs::metadata(into.join(tool.program))
         .await
         .is_ok_and(|m| m.is_file())
     {
@@ -163,14 +223,15 @@ async fn download_and_unpack(client: &Client, releases: &str, bin: &Path, versio
     } else {
         Err(CoreError::new(
             ErrorCode::Unavailable,
-            format!("the release's {ASSET} holds no {PROGRAM}"),
+            format!("the release's {asset} holds no {}", tool.program),
         ))
     }
 }
 
-/// The SHA-256 the sums file gives `name`, in lowercase hex. The name must
-/// match whole: the release's file names are prefixes of one another.
-fn expected_sum(sums: &str, name: &str) -> Result<String> {
+/// The SHA-256 the sums file gives `tool`'s build, in lowercase hex. The
+/// name must match whole: yt-dlp's file names are prefixes of one another.
+fn expected_sum(tool: &Tool, sums: &str) -> Result<String> {
+    let name = tool.asset;
     sums.lines()
         .find_map(|line| {
             let mut words = line.split_whitespace();
@@ -185,7 +246,7 @@ fn expected_sum(sums: &str, name: &str) -> Result<String> {
         .ok_or_else(|| {
             CoreError::new(
                 ErrorCode::Unavailable,
-                format!("the yt-dlp release lists no SHA-256 for {name}"),
+                format!("the {} release lists no SHA-256 for {name}", tool.name),
             )
         })
 }
@@ -224,7 +285,7 @@ async fn get(client: &Client, releases: &str, tail: &str) -> Result<reqwest::Res
     }
 }
 
-async fn unpack(archive: &Path, into: &Path) -> Result<()> {
+async fn unpack(archive: &Path, asset: &str, into: &Path) -> Result<()> {
     // bsdtar refuses entries with `..` or an absolute path unless told otherwise.
     let out = tokio::process::Command::new(TAR)
         .arg("-x")
@@ -241,7 +302,7 @@ async fn unpack(archive: &Path, into: &Path) -> Result<()> {
         Err(CoreError::new(
             ErrorCode::Io,
             format!(
-                "could not unpack {ASSET}: {}",
+                "could not unpack {asset}: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
             ),
         ))
@@ -267,18 +328,18 @@ async fn remove_dir(dir: &Path) -> Result<()> {
     }
 }
 
-/// Delete every release folder in `bin` but `keep`.
-async fn prune(bin: &Path, keep: &[Option<String>]) {
+/// Delete every release folder of `tool` in `bin` but `keep`.
+async fn prune(tool: &Tool, bin: &Path, keep: &[Option<String>]) {
     let Ok(mut entries) = tokio::fs::read_dir(bin).await else {
         return;
     };
     while let Ok(Some(entry)) = entries.next_entry().await {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(RELEASE_DIR) && !keep.iter().flatten().any(|k| k == name) {
+        if name.starts_with(&tool.release_dir("")) && !keep.iter().flatten().any(|k| k == name) {
             let path: PathBuf = entry.path();
             if let Err(e) = remove_dir(&path).await {
-                tracing::warn!(path = %path.display(), error = %e, "could not delete an old yt-dlp");
+                tracing::warn!(path = %path.display(), error = %e, tool = tool.name, "could not delete an old release");
             }
         }
     }
@@ -320,7 +381,7 @@ mod tests {
     #[case::extra_word(&format!("{ZIP_HASH}  yt-dlp_macos.zip x"), None)]
     #[case::empty("", None)]
     fn checksum_is_read_for_the_exact_file_name(#[case] sums: &str, #[case] expected: Option<&str>) {
-        let found = expected_sum(sums, ASSET);
+        let found = expected_sum(&YT_DLP, sums);
 
         assert_eq!(
             found.map_err(|e| e.code),
@@ -357,11 +418,11 @@ mod tests {
     fn installed_yt_dlp_is_a_link_into_a_release(#[case] target: Option<&str>, #[case] installed: bool) {
         let bin = tempfile::tempdir().unwrap();
         match target {
-            Some(target) => std::os::unix::fs::symlink(target, bin.path().join(LINK)).unwrap(),
-            None => std::fs::write(bin.path().join(LINK), b"").unwrap(),
+            Some(target) => std::os::unix::fs::symlink(target, bin.path().join(YT_DLP.link)).unwrap(),
+            None => std::fs::write(bin.path().join(YT_DLP.link), b"").unwrap(),
         }
 
-        assert_eq!(is_installed(bin.path()), installed);
+        assert_eq!(is_installed(&YT_DLP, bin.path()), installed);
     }
 
     #[rstest::rstest]

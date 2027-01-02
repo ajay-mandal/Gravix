@@ -395,7 +395,7 @@ Estimates are **person-days of one full-time developer already comfortable with 
 |---|---|---|
 | **ffmpeg** | Bundled as a Tauri `externalBin` sidecar per target triple, signed and notarized with the app. Use an LGPL or GPL build (GPL is fine for a GPL app). | Stable, rarely needs updating, needed for every mux. |
 | **yt-dlp** | **Not bundled.** Download on first use into `~/Library/Application Support/<app>/bin/`, verify against the release's `SHA2-256SUMS`, and update through the app. Done (2027-01-02): the one-folder build `yt-dlp_macos.zip`, since the one-file build unpacks itself on every run (about 5 s each). | It changes weekly. Updating a file inside a signed `.app` breaks the signature. Files the app downloads itself don't get the quarantine flag, so Gatekeeper doesn't block them. |
-| **JS runtime for yt-dlp (Deno)** | Same managed download as yt-dlp, only fetched when a YouTube extraction needs it; passed via `--js-runtimes deno:<path>`. | yt-dlp now needs an external JS runtime for full YouTube support. Decide whether the ~40 MB download is acceptable, or whether YouTube should be best-effort without it. |
+| **JS runtime for yt-dlp (Deno)** | Same managed download as yt-dlp, passed via `--js-runtimes deno:<path>`. Done (2027-01-02): `install_yt_dlp` installs the latest Deno alongside yt-dlp, at the same time, unless settings name a `denoPath`; checked against the `.sha256sum` beside the build. The ~40 MB is accepted (the user, 2027-01-02: YouTube at full support). | yt-dlp now needs an external JS runtime for full YouTube support. |
 
 ---
 
@@ -518,7 +518,7 @@ Still to do, in this order:
 | 2 | Done: the `networkTimeout` setting (XDM's read timeout, 60 s, 0 = never); connect stays 30 s. yt-dlp gets it as `--socket-timeout` (a day for 0: yt-dlp has no never) | 2.5 | M | core |
 | 3 | Done: the `preventSleep` setting (on): an idle-sleep assertion while any job runs, through `keepawake`. XDM pinged `caffeinate -i` whatever its checkbox said | §3 | M | core |
 | 4 | Done: site login for yt-dlp pages (`save_page_credentials`; user name and password through the config on stdin, per origin, Keychain or session) | 4.3 | M | core |
-| 5 | Done: yt-dlp manager (`install_yt_dlp`, `check_yt_dlp_update`): the latest release's one-folder macOS build in the data folder's `bin`, checked against `SHA2-256SUMS`. Follow-ups: progress events, GPG signature, Deno (§6) | 4.2 | M | core |
+| 5 | Done: yt-dlp manager (`install_yt_dlp`, `check_yt_dlp_update`): the latest release's one-folder macOS build in the data folder's `bin`, checked against `SHA2-256SUMS`. Deno (§6) is installed with it. Follow-ups: progress events, GPG signature | 4.2 | M | core |
 | 6 | Start automatically / quiet mode / blocked hosts / editable file and video type lists (settings only; used by 5.x and 6.x) | §3 | M | with phases 5 and 6 |
 | 6a | Done: launch arguments (`-u -o -q -m`, `LaunchRequest`, `Manager::start_launch`) and second-instance hand-off (Tauri single-instance plugin). Follow-ups: the new-download window for a launch without `-q`, an event for a refused launch link | §3 | M | app, with a core entry point |
 | 7 | HTTP/2-only fallback | 2.1 follow-up | – | core |

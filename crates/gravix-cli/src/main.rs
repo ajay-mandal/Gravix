@@ -74,8 +74,9 @@ enum Command {
     List,
     /// Show where yt-dlp, ffmpeg and deno were found.
     Tools,
-    /// Install the latest yt-dlp in the data folder, checked against the
-    /// release's SHA-256 sums; it is used before any other yt-dlp.
+    /// Install the latest yt-dlp and Deno in the data folder, checked
+    /// against their releases' SHA-256 sums; they are used before any other.
+    /// Deno is skipped when settings name a Deno path.
     UpdateYtDlp {
         /// Only show the latest version and whether it is newer.
         #[arg(long)]

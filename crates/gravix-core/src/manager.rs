@@ -107,9 +107,10 @@ struct Inner {
     pending: StdMutex<BTreeMap<String, ProgressUpdate>>,
     kick: Arc<Notify>,
     closed: AtomicBool,
-    /// Where yt-dlp's releases are fetched from ([`install::RELEASES`]).
-    releases: StdMutex<String>,
-    /// Held while yt-dlp is installed, which one at a time.
+    /// Where a tool's releases are fetched from, by its link name, when not
+    /// from its [`install::Tool::releases`].
+    releases: StdMutex<HashMap<&'static str, String>>,
+    /// Held while yt-dlp and Deno are installed, one install at a time.
     installing: Mutex<()>,
     /// Held for the manager's lifetime: one owner per data folder.
     _lock: File,
@@ -248,7 +249,7 @@ impl Manager {
             pending: StdMutex::new(BTreeMap::new()),
             kick: Arc::clone(&kick),
             closed: AtomicBool::new(false),
-            releases: StdMutex::new(install::RELEASES.to_owned()),
+            releases: StdMutex::new(HashMap::new()),
             installing: Mutex::new(()),
             _lock: lock,
         });
@@ -283,6 +284,9 @@ impl Manager {
     /// Install the latest yt-dlp in the data folder, checked against the
     /// release's SHA-256 sums, and use it from now on: it is searched before
     /// PATH. Nothing changes when it is the latest already, or on a failure.
+    /// The latest Deno, yt-dlp's JavaScript runtime for YouTube, is installed
+    /// the same way at the same time, unless settings name a Deno path; a
+    /// failed Deno install is logged, and the Deno in use stays.
     ///
     /// # Errors
     /// `InvalidState` after shutdown; `InvalidSettings` while settings name a
@@ -306,12 +310,27 @@ impl Manager {
                 "a yt-dlp path is set in settings; clear it to use the yt-dlp Gravix installs",
             ));
         }
+        let own_deno = inner
+            .settings
+            .read()
+            .await
+            .deno_path
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty());
         let _installing = inner.installing.lock().await;
         let client = inner.client(false).await?;
-        let releases = inner.releases();
-        let version = install::latest_version(&client, &releases).await?;
-        install::install(&client, &releases, &inner.data_dir.join(BIN_DIR), &version).await?;
-        Ok(self.refresh_tools().await)
+        let (yt_dlp, deno) = tokio::join!(inner.install_latest(&client, &install::YT_DLP), async {
+            if own_deno {
+                Ok(())
+            } else {
+                inner.install_latest(&client, &install::DENO).await
+            }
+        });
+        if let Err(e) = deno {
+            tracing::warn!(code = ?e.code, "could not install Deno: {}", e.message);
+        }
+        let status = self.refresh_tools().await;
+        yt_dlp.map(|()| status)
     }
 
     /// The latest yt-dlp release, and whether it is newer than the yt-dlp in use.
@@ -323,11 +342,12 @@ impl Manager {
         let inner = &self.inner;
         inner.ensure_open()?;
         let client = inner.client(false).await?;
-        let latest = install::latest_version(&client, &inner.releases()).await?;
+        let latest =
+            install::latest_version(&client, &install::YT_DLP, &inner.releases(&install::YT_DLP)).await?;
         let tools = inner.tools.read().await.clone();
         let bin = inner.data_dir.join(BIN_DIR);
-        let managed =
-            tools.yt_dlp.as_deref() == Some(bin.join(install::LINK).as_path()) && install::is_installed(&bin);
+        let managed = tools.yt_dlp.as_deref() == Some(bin.join(install::YT_DLP.link).as_path())
+            && install::is_installed(&install::YT_DLP, &bin);
         let installed = tools.status().await.yt_dlp.and_then(|t| t.version);
         Ok(YtDlpUpdate {
             update_available: installed.as_deref().is_none_or(|v| install::is_newer(&latest, v)),
@@ -341,11 +361,14 @@ impl Manager {
     /// must never reach a real host.
     #[doc(hidden)]
     pub fn use_yt_dlp_releases(&self, url: &str) {
-        *self
-            .inner
-            .releases
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = url.to_owned();
+        self.inner.use_releases(&install::YT_DLP, url);
+    }
+
+    /// Fetch Deno's releases from `url` instead of GitHub. For tests, which
+    /// must never reach a real host.
+    #[doc(hidden)]
+    pub fn use_deno_releases(&self, url: &str) {
+        self.inner.use_releases(&install::DENO, url);
     }
 
     /// Title, formats and (for playlists) entries of a page; name, size and
@@ -1036,11 +1059,26 @@ impl Inner {
         (s.cookies_from_browser.clone(), proxy, s.network_timeout)
     }
 
-    fn releases(&self) -> String {
+    fn releases(&self, tool: &install::Tool) -> String {
         self.releases
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+            .get(tool.link)
+            .map_or_else(|| tool.releases.to_owned(), String::clone)
+    }
+
+    fn use_releases(&self, tool: &install::Tool, url: &str) {
+        self.releases
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(tool.link, url.to_owned());
+    }
+
+    /// Install `tool`'s latest release in the data folder's `bin`.
+    async fn install_latest(&self, client: &reqwest::Client, tool: &install::Tool) -> Result<()> {
+        let releases = self.releases(tool);
+        let version = install::latest_version(client, tool, &releases).await?;
+        install::install(client, tool, &releases, &self.data_dir.join(BIN_DIR), &version).await
     }
 
     fn ensure_open(&self) -> Result<()> {
@@ -1923,6 +1961,27 @@ mod tests {
     #[test]
     fn logins_are_remembered_in_the_keychain_on_macos() {
         assert!(keychain().is_some());
+    }
+
+    /// Each tool's releases come from its GitHub page unless a test points
+    /// that tool elsewhere.
+    #[tokio::test]
+    async fn releases_come_from_github_unless_pointed_elsewhere() {
+        let dir = tempfile::tempdir().unwrap();
+        let logins: Arc<keyring_core::CredentialStore> = keyring_core::mock::Store::new().unwrap();
+        let manager = Manager::open_with(dir.path(), Some(logins)).await.unwrap();
+        manager.use_deno_releases("http://127.0.0.1:1/deno");
+
+        assert_eq!(
+            (
+                manager.inner.releases(&install::YT_DLP),
+                manager.inner.releases(&install::DENO)
+            ),
+            (
+                "https://github.com/yt-dlp/yt-dlp/releases".to_owned(),
+                "http://127.0.0.1:1/deno".to_owned()
+            )
+        );
     }
 
     #[rstest::rstest]

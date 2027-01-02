@@ -1055,9 +1055,9 @@ mod tests {
     /// Point the manager's yt-dlp releases at the test server.
     fn releases(h: &Harness, latest: server::Route) {
         h.server.route("/releases/latest", latest);
-        h.app
-            .state::<Manager>()
-            .use_yt_dlp_releases(&h.server.url("/releases"));
+        let manager = h.app.state::<Manager>();
+        manager.use_yt_dlp_releases(&h.server.url("/releases"));
+        manager.use_deno_releases(&h.server.url("/deno"));
     }
 
     #[test]
