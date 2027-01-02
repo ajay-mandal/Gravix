@@ -5030,3 +5030,74 @@ mod yt_dlp_install {
         assert_eq!(code(env.manager.check_yt_dlp_update().await), expected);
     }
 }
+
+/// `start_launch`: the download `-u` / `-o` ask for.
+mod launch {
+    use super::*;
+    use gravix_core::LaunchRequest;
+    use server::Resource;
+
+    #[rstest::rstest]
+    #[case::name("clip.zip", "", "clip.zip")]
+    #[case::name_without_the_server_extension("clip", "", "clip.zip")]
+    #[case::relative_folder("sub/clip.zip", "sub", "clip.zip")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn launched_link_is_downloaded_under_its_output_name(
+        #[case] output: &str,
+        #[case] folder: &str,
+        #[case] name: &str,
+    ) {
+        let mut env = env().await;
+        let url = env.server.file("/a.zip", Resource::new(1000));
+        let request = LaunchRequest::parse(["-u", url.as_str(), "-o", output]);
+
+        let d = env.manager.start_launch(&request).await.unwrap().unwrap();
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(
+            PathBuf::from(done.file_path.unwrap()),
+            env.out.join(folder).join(name)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn launched_link_goes_to_an_absolute_output_folder() {
+        let mut env = env().await;
+        let url = env.server.file("/a.zip", Resource::new(1000));
+        let elsewhere = env.out.with_file_name("elsewhere");
+        let output = elsewhere.join("clip.zip").to_string_lossy().into_owned();
+        let request = LaunchRequest::parse(["-u", url.as_str(), "-o", output.as_str()]);
+
+        let d = env.manager.start_launch(&request).await.unwrap().unwrap();
+        let done = env.wait_for(&d.id, DownloadState::Completed).await;
+
+        assert_eq!(PathBuf::from(done.file_path.unwrap()), elsewhere.join("clip.zip"));
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn launch_without_a_link_downloads_nothing() {
+        let env = env().await;
+
+        let started = env
+            .manager
+            .start_launch(&LaunchRequest::parse(["-q", "-m"]))
+            .await;
+
+        assert_eq!(
+            (started.unwrap(), env.manager.list().await.unwrap().len()),
+            (None, 0)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn launched_link_is_checked_as_any_other() {
+        let env = env().await;
+
+        let started = env
+            .manager
+            .start_launch(&LaunchRequest::parse(["-u", "not a link"]))
+            .await;
+
+        assert_eq!(code(started), ErrorCode::InvalidUrl);
+    }
+}

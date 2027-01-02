@@ -457,6 +457,15 @@ Follow-ups (not in this phase):
     the sums come over HTTPS from the same place as the build, so they catch a damaged
     download, not a replaced release), Windows (`yt-dlp_win.zip`, no symlink), and Deno's
     managed download (MIGRATION_PLAN §6: decide whether the ~40 MB is acceptable).
+  - launch arguments (6a): done, XDM's `-u -o -q -m` (`LaunchRequest`, `Manager::start_launch`)
+    and the second-instance hand-off (tauri-plugin-single-instance, registered first, so a
+    second launch hands off in `build()` before it opens the data folder). The app's own
+    arguments and hand-offs go through one channel, read once the manager is attached. Fixed
+    rather than ported: XDM read `-u` only when handed to a running instance, and saved `-q`
+    in its settings for good. `-o` follows XDM: a relative folder is inside the download
+    folder. The window starts hidden and is shown from code unless `-m`; the Dock shows it
+    again. Follow-ups: the new-download window for a launch without `-q` (phase 6), an event
+    for a refused launch link, and macOS's "open URL" events (deep links, phase 5).
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
 - **Live `maxSegments` changes.** Done: running downloads read it on every planning pass, kept

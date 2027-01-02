@@ -3,11 +3,12 @@
 //! `gravix-core`; see `docs/api/api.md` for the contract.
 
 use gravix_core::{
-    CoreError, CoreEvent, Download, DownloadOptions, Manager, MediaInfo, Settings, ToolsStatus, YtDlpUpdate,
-    events,
+    CoreError, CoreEvent, Download, DownloadOptions, LaunchRequest, Manager, MediaInfo, Settings,
+    ToolsStatus, YtDlpUpdate, events,
 };
 use tauri::{AppHandle, Emitter, Manager as _, RunEvent, Runtime, State};
 use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
 
 type CmdResult<T> = Result<T, CoreError>;
 
@@ -297,26 +298,85 @@ pub fn run() {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
+    // This launch's arguments and every hand-off go through one channel,
+    // read once the manager is attached: a hand-off can arrive before.
+    let (launches, received) = mpsc::unbounded_channel::<Launch>();
+    let handed = launches.clone();
+    // The first plugin: a second launch hands its arguments to the running
+    // app and exits here, in build(), before it would open the data folder
+    // (and find it `busy`). Not in `with_commands`, which the IPC tests share.
+    let builder =
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(move |_app, argv, _cwd| {
+            let _ = handed.send((LaunchRequest::parse(argv.into_iter().skip(1)), false));
+        }));
     // The manager is attached between build() and run(), not in a setup hook:
     // Tauri panics when a setup hook fails, and opening can fail with `busy`.
-    let started = with_commands(tauri::Builder::default())
+    let started = with_commands(builder)
         .build(tauri::generate_context!())
         .map_err(|e| e.to_string())
         .and_then(|app| attach_manager(&app).map(|()| app));
     match started {
-        Ok(app) => app.run(|handle, event| {
-            if let RunEvent::Exit = event
-                && let Some(manager) = handle.try_state::<Manager>()
-            {
-                // Pause every download so no yt-dlp outlives the app.
-                tauri::async_runtime::block_on(manager.inner().clone().shutdown());
-            }
-        }),
+        Ok(app) => {
+            // args_os: a non-UTF-8 argument must not stop the launch.
+            let own = std::env::args_os()
+                .skip(1)
+                .map(|a| a.to_string_lossy().into_owned());
+            let _ = launches.send((LaunchRequest::parse(own), true));
+            spawn_launches(app.handle().clone(), received);
+            app.run(|handle, event| match event {
+                RunEvent::Exit => {
+                    if let Some(manager) = handle.try_state::<Manager>() {
+                        // Pause every download so no yt-dlp outlives the app.
+                        tauri::async_runtime::block_on(manager.inner().clone().shutdown());
+                    }
+                }
+                // The Dock icon shows a window hidden by `-m` (there is no tray yet).
+                #[cfg(target_os = "macos")]
+                RunEvent::Reopen { .. } => show_main_window(handle),
+                _ => {}
+            });
+        }
         Err(e) => {
             tracing::error!("Gravix failed to start: {e}");
             eprintln!("Gravix failed to start: {e}");
             std::process::exit(1);
         }
+    }
+}
+
+/// Launch arguments, and whether they are this process's own (`true`) or
+/// handed over by a second launch.
+type Launch = (LaunchRequest, bool);
+
+/// Act on each launch's arguments, in order.
+fn spawn_launches<R: Runtime>(app: AppHandle<R>, mut received: mpsc::UnboundedReceiver<Launch>) {
+    tauri::async_runtime::spawn(async move {
+        while let Some((request, first_launch)) = received.recv().await {
+            handle_launch(&app, &request, first_launch).await;
+        }
+    });
+}
+
+/// Show the window unless the launch says not to, and start the download it
+/// asks for. A refusal has no one to go to yet but the log.
+async fn handle_launch<R: Runtime>(app: &AppHandle<R>, request: &LaunchRequest, first_launch: bool) {
+    if request.shows_window(first_launch) {
+        show_main_window(app);
+    }
+    let Some(manager) = app.try_state::<Manager>() else {
+        return;
+    };
+    if let Err(e) = manager.start_launch(request).await {
+        // The code only: the link may carry a login.
+        tracing::warn!(code = ?e.code, "the download asked for at launch was refused");
+    }
+}
+
+fn show_main_window<R: Runtime>(app: &AppHandle<R>) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
     }
 }
 
@@ -1028,6 +1088,65 @@ mod tests {
                 "updateAvailable": true
             })
         );
+    }
+
+    fn wait_for_downloads(h: &Harness, count: usize) -> Vec<Value> {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        loop {
+            let list = invoke(h, "list_downloads", json!({})).unwrap();
+            let list = list.as_array().unwrap().clone();
+            if list.len() >= count {
+                return list;
+            }
+            assert!(Instant::now() < deadline, "no download appeared");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A hand-off goes through the same channel as the app's own arguments.
+    #[test]
+    fn launch_arguments_start_the_named_download() {
+        let h = harness();
+        let url = h.server.file("/a.zip", server::Resource::new(1000));
+        let (launches, received) = mpsc::unbounded_channel();
+        spawn_launches(h.app.handle().clone(), received);
+
+        let request = LaunchRequest::parse(["-u", url.as_str(), "-o", "clip.zip", "-q"]);
+        launches.send((request, false)).unwrap();
+
+        let list = wait_for_downloads(&h, 1);
+        assert_eq!(
+            (&list[0]["url"], &list[0]["filename"]),
+            (&json!(url), &json!("clip"))
+        );
+    }
+
+    #[test]
+    fn refused_launch_link_starts_nothing() {
+        let h = harness();
+
+        tauri::async_runtime::block_on(handle_launch(
+            h.app.handle(),
+            &LaunchRequest::parse(["-u", "not a link"]),
+            true,
+        ));
+
+        assert_eq!(invoke(&h, "list_downloads", json!({})).unwrap(), json!([]));
+    }
+
+    #[test]
+    fn launch_before_the_manager_is_attached_is_ignored() {
+        let app = with_commands(mock_builder())
+            .build(mock_context(noop_assets()))
+            .unwrap();
+
+        tauri::async_runtime::block_on(handle_launch(
+            app.handle(),
+            &LaunchRequest::parse(["-u", "https://e.test/a.zip"]),
+            true,
+        ));
+
+        assert!(app.try_state::<Manager>().is_none());
     }
 
     #[test]

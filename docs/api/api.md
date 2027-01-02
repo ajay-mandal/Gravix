@@ -94,6 +94,15 @@ Byte counts and timestamps are plain `number`s, not `bigint`.
 - **`install_yt_dlp`** downloads the latest yt-dlp release's macOS build from GitHub, checks it against the release's `SHA2-256SUMS`, and installs it in the data folder's `bin`, which is searched before PATH (so it is used instead of a Homebrew yt-dlp). It is the install and the update: when the latest is installed already, nothing is downloaded. On any failure the yt-dlp in use stays as it was. It takes a while (about 55 MB), and sends no progress events yet. `invalid_settings` while settings name a `ytDlpPath`, which would still win; `network` also when the download doesn't match its checksum; `unavailable` when the release lacks the build or its checksum. Call it when `tool_missing` or `ready: false` says yt-dlp is missing, or when `check_yt_dlp_update` says an update is available.
 - **`check_yt_dlp_update`** reads the latest release's version (`latest`) and compares it with the yt-dlp in use (`installed`, `null` if none answered). `managed` is true when the one in use is the one `install_yt_dlp` installed. `updateAvailable` is true when `latest` is newer, or nothing is installed.
 
+## Launch arguments
+
+The app reads XDM's arguments: `-u <url>` downloads a link, `-o <file>` (`--output`) names it, `-q` (`--quiet`) downloads without asking, `-m` keeps the window hidden. A second launch hands its arguments to the running app and exits; the running app acts on them as on its own.
+
+- **`-o`**: the last part is the file name, whose extension gives way to the one the download resolves to (the server's, or yt-dlp's), as for any name the user gives. A folder before it is used as given when absolute, and inside the download folder when relative (XDM's rule; not the working directory). Without a folder, the download goes where any other would, category folders included.
+- **The window** shows unless `-m`; a quiet download handed to the running app doesn't show it either. On macOS the Dock icon shows a hidden window.
+- **The download** starts with or without `-q`: there is no new-download window yet. When there is one, a launch without `-q` should open it instead. `-q` is for that launch only (XDM saved it in its settings). A refused link (`invalid_url`, `tool_missing`, …) is logged with its error code only, since a link can carry a login; no event reports it yet.
+- Not read: XDM's `-i` (Windows installer) and `-s` (screen density). Other arguments are skipped.
+
 ## Events
 
 | Event | Payload | Sent when |

@@ -520,7 +520,7 @@ Still to do, in this order:
 | 4 | Done: site login for yt-dlp pages (`save_page_credentials`; user name and password through the config on stdin, per origin, Keychain or session) | 4.3 | M | core |
 | 5 | Done: yt-dlp manager (`install_yt_dlp`, `check_yt_dlp_update`): the latest release's one-folder macOS build in the data folder's `bin`, checked against `SHA2-256SUMS`. Follow-ups: progress events, GPG signature, Deno (§6) | 4.2 | M | core |
 | 6 | Start automatically / quiet mode / blocked hosts / editable file and video type lists (settings only; used by 5.x and 6.x) | §3 | M | with phases 5 and 6 |
-| 6a | CLI arguments (`-u -o -q -m`) and second-instance hand-off (Tauri single-instance plugin) | §3 | M | app, with a core entry point |
+| 6a | Done: launch arguments (`-u -o -q -m`, `LaunchRequest`, `Manager::start_launch`) and second-instance hand-off (Tauri single-instance plugin). Follow-ups: the new-download window for a launch without `-q`, an event for a refused launch link | §3 | M | app, with a core entry point |
 | 7 | HTTP/2-only fallback | 2.1 follow-up | – | core |
 | 8 | Multiple queues and scheduler; add to / take out of a queue, reorder | 2.10 | P | core |
 | 9 | Post-actions (run command, antivirus, shutdown), file time from the server (XDM `fetchTs`) | 2.11 | P | core |

@@ -23,6 +23,7 @@ use crate::credentials::{Credentials, Logins, parse_origin, proxy_key};
 use crate::error::{CoreError, ErrorCode, Result};
 use crate::http::engine::{self, FileJob};
 use crate::http::{self, Limiter, Probe, Target};
+use crate::launch::LaunchRequest;
 use crate::lifecycle::{Action, transition_allowed};
 use crate::model::{
     Category, CategoryFolders, CoreEvent, DEFAULT_QUEUE, Download, DownloadKind, DownloadOptions,
@@ -466,6 +467,22 @@ impl Manager {
         drop(reg);
         inner.kick.notify_one();
         Ok(download)
+    }
+
+    /// Start the download a launch asks for (`-u`, named by `-o`), if any.
+    /// There is no new-download window yet, so it starts with or without
+    /// `-q`.
+    ///
+    /// # Errors
+    /// As [`Manager::start_download`].
+    pub async fn start_launch(&self, request: &LaunchRequest) -> Result<Option<Download>> {
+        let Some(url) = request.url.as_deref() else {
+            return Ok(None);
+        };
+        let download_dir = self.inner.settings.read().await.download_dir.clone();
+        self.start_download(url, request.download_options(&download_dir))
+            .await
+            .map(Some)
     }
 
     /// Stop a queued or running download, keeping partial data.

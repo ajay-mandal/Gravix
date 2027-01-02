@@ -23,6 +23,7 @@ mod categories;
 mod credentials;
 mod error;
 mod http;
+mod launch;
 mod lifecycle;
 mod manager;
 mod model;
@@ -42,6 +43,7 @@ mod test_server;
 mod test_tls;
 
 pub use error::{CoreError, ErrorCode, Result};
+pub use launch::LaunchRequest;
 pub use manager::{Manager, read_downloads};
 pub use model::{
     AudioFormat, Category, CategoryFolders, CoreEvent, DEFAULT_QUEUE, Download, DownloadKind,
