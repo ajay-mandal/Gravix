@@ -1379,6 +1379,19 @@ mod page_logins {
         );
     }
 
+    #[rstest::rstest]
+    #[case::not_a_link("nowhere")]
+    #[case::ftp("ftp://e.test")]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn removing_a_page_login_for_no_site_is_refused(#[case] origin: &str) {
+        let env = env().await;
+
+        assert_eq!(
+            code(env.manager.remove_page_credentials(origin).await),
+            ErrorCode::InvalidUrl
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn page_login_is_refused_after_shutdown() {
         let env = env().await;
