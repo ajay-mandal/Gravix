@@ -473,6 +473,18 @@ Follow-ups (not in this phase):
     folder. The window starts hidden and is shown from code unless `-m`; the Dock shows it
     again. Follow-ups: the new-download window for a launch without `-q` (phase 6), an event
     for a refused launch link, and macOS's "open URL" events (deep links, phase 5).
+  - parallel pieces for yt-dlp downloads: deferred (2027-01-02). yt-dlp's `-N`
+    (`--concurrent-fragments`) only works on fragmented formats (native HLS and DASH);
+    YouTube's usual formats are plain HTTPS read in 10 MB chunks one after another, so `-N`
+    alone does nothing there. `--extractor-args youtube:formats=dashy` turns them into DASH
+    fragments (same format IDs), which `-N` fetches in parallel, video and audio at once.
+    Measured on a 130 MB format over a link that gives about 4 MiB/s: plain, dashy `-N 1`
+    and dashy `-N 8` all ran at about 4 MiB/s with identical files, since one connection
+    already fills that line. To check before building it: a faster link; formats without a
+    known size, which dashy drops; whether `--limit-rate` applies per fragment thread;
+    resuming a download paused before the change (a plain `.part`, no `.ytdl`); progress
+    lines of two formats interleaving. Item 13 (native streams in Gravix's own engine) is
+    the other route.
   - browser headers and cookies (Phase 5)
   - an HTTP/2-only fallback
 - **Live `maxSegments` changes.** Done: running downloads read it on every planning pass, kept
